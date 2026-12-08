@@ -3380,7 +3380,7 @@ struct InkCudaRunner {
         kv_desc[v].host_cap = 0;
     }
 
-    void init(int slots, int ctx, int chunk, InkKvDtype kvd = InkKvDtype::FP16, int kv_offload = 0) {
+    void init(int slots, int ctx, int chunk, InkKvDtype kvd = InkKvDtype::FP16, int kv_offload = 0, bool want_draft = true) {
         max_slots = std::max(1, slots);
         max_ctx = std::max(64, ctx);
         kv_req_ctx = max_ctx;
@@ -3408,10 +3408,14 @@ struct InkCudaRunner {
         INK_CUBLAS_CK(cublasCreate(&cublas));
         INK_CUBLAS_CK(cublasSetStream(cublas, st));
         INK_CUBLAS_CK(cublasSetMathMode(cublas, CUBLAS_DEFAULT_MATH));
-        if (m.all_sf4_vram) {
-            constexpr size_t kWsBytes = 4ull << 20;
-            d_cublas_ws = dalloc<uint8_t>(kWsBytes);
-            INK_CUBLAS_CK(cublasSetWorkspace(cublas, d_cublas_ws, kWsBytes));
+        {
+            size_t vf_cb = 0, vt_cb = 0;
+            const bool small_card_cb = (ink_cuda_mem_info(&vf_cb, &vt_cb, m.primary_gpu) == cudaSuccess && vt_cb <= (20ull << 30));
+            if ((m.all_sf4_vram || small_card_cb) && !m.ls_active) {
+                constexpr size_t kWsBytes = 4ull << 20;
+                d_cublas_ws = dalloc<uint8_t>(kWsBytes);
+                INK_CUBLAS_CK(cublasSetWorkspace(cublas, d_cublas_ws, kWsBytes));
+            }
         }
 
         // Auto-fit max_ctx & split Global KV across VRAM + zero-copy mapped pinned host RAM (--kv-offload auto|on|off)!
@@ -3743,14 +3747,14 @@ struct InkCudaRunner {
                                                (sm120_cfg(m.primary_gpu).tc_attn || tc_rule_possible()) ? (size_t)tree_cap * (size_t)(tcattn::splits_dev(m.primary_gpu) + 1) : (size_t)0);   // TC_ATTN: the card's slices + the verify tail per head (85 on a 5090, 18 on a 5060 Ti)
         const size_t x_bf16_elems = m.all_sf4_vram
             ? std::max<size_t>(MB * (size_t)(3 * kInkHidden), 256ull * kInkDsparkInter)
-            : (MB * (size_t)std::max(kInkDsparkInter, std::max(kInkQDim, kInkHidden)));
+            : (MB * (size_t)(want_draft ? std::max(kInkDsparkInter, std::max(kInkQDim, kInkHidden)) : std::max(kInkQDim, kInkHidden)));
         const size_t w_scr_elems = (m.all_sf4_vram && ink_rtx5060ti_cfg(m.primary_gpu).sm120_tc_smallm)
             ? (64ull * 64ull)
-            : (m.all_sf4_vram
+            : ((m.all_sf4_vram || !want_draft)
                 ? ((size_t)kInkQDim * kInkHidden)
                 : ((size_t)kInkDsparkInter * kInkHidden));
         const size_t mpad = (size_t)((max_batch + 7) / 8) * 8;
-        const bool skip_bf16_screen = m.all_sf4_vram && (m.tinfo("model.llm.unembed.weight").fmt == FMT_Q8ROW);
+        const bool skip_bf16_screen = (m.tinfo("model.llm.unembed.weight").fmt == FMT_Q8ROW);
 
         screen_cap = (rtx5090::dspark_opt_on() && max_slots <= 4) ? 24 : 8;   // 5090 drafting: 24-row screened argmax; shipped: 8
         size_t act_slab_off = 0;
@@ -3797,9 +3801,11 @@ struct InkCudaRunner {
             al(d_moe_raw, MB * kInkHidden);
             al(d_moe_conv, MB * kInkHidden);
             al(d_h_norm, MB * kInkHidden);
-            for (int i = 0; i < 4; ++i) {
-                al(d_taps[i], MB * kInkHidden);
-                al(d_taps_compact[i], (size_t)tree_cap * kInkHidden);
+            if (want_draft) {
+                for (int i = 0; i < 4; ++i) {
+                    al(d_taps[i], MB * kInkHidden);
+                    al(d_taps_compact[i], (size_t)tree_cap * kInkHidden);
+                }
             }
             al(d_ctrl_cat, (m.fp8_trunk.ready ? 48ull : (m.all_sf4_vram ? std::max<size_t>(48ull, MB) : (3ull * MB))) * 2 * kInkHidden);
             al(d_ctrl_gate, 3ull * MB * kInkGateRank);
@@ -3808,7 +3814,7 @@ struct InkCudaRunner {
             al(d_attn_pm, sp_cap * kInkHeads);
             al(d_attn_pl, sp_cap * kInkHeads);
             al(d_attn_po, sp_cap * kInkHeads * kInkHeadDim);
-            if (!(m.all_sf4_vram && !m.ls_active && max_slots >= 16)) {
+            if (want_draft && !(m.all_sf4_vram && !m.ls_active && max_slots >= 16)) {
                 al(d_stage_k, (size_t)kInkVisits * tree_cap * kInkKVDim);
                 al(d_stage_v, (size_t)kInkVisits * tree_cap * kInkKVDim);
                 al(d_stage_sconv, (size_t)kInkVisits * tree_cap * kInkSconvCh);
@@ -3881,6 +3887,10 @@ struct InkCudaRunner {
         moe_ws.sm120_tc_smallm = ink_rtx5060ti_cfg(m.primary_gpu).sm120_tc_smallm;
         moe_ws.sm120_dev = m.primary_gpu;
         moe_ws.alloc(max_batch, m.all_sf4_vram && moe_ws.sm120_tc_smallm);
+        if (use_slab) {
+            std::fprintf(stderr, "[InkCUDA] runner slabs (max_batch=%d, draft=%d): kv_slab=%.1f MiB, act_slab=%.1f MiB, moe_ws=%.1f MiB\n",
+                         max_batch, (int)want_draft, (double)kv_slab_off / 1048576.0, (double)act_slab_off / 1048576.0, (double)moe_ws.raw_bytes / 1048576.0);
+        }
         // Opt-in RTX 5090 pre-packed fused BF16 QKV+R+Gate & BF16 Loop Controllers (OFF by default!)
         if (rtx5090::pf_attn_on() && !m.ls_active) {
             constexpr size_t kRelElems = (size_t)kInkRelExtent * (kInkDRel / 2); // 1024 * 8 half2
