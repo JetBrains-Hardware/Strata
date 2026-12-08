@@ -3080,6 +3080,7 @@ struct InkCudaRunner {
     int      q8_argmax_vt_nom = 0;
     uint8_t *d_kv_slab = nullptr;
     uint8_t *d_act_slab = nullptr;
+    bool     kv_glob_in_slab = false;
     void    *d_cublas_ws = nullptr;
     InkC64KvPrefetch c64_kv_pf;
     bool     mc_kv_pf_active = false;
@@ -3578,17 +3579,20 @@ struct InkCudaRunner {
         }
 
         // Allocate KV caches & ShortConv state pools on each visit's owning GPU (+ mapped pinned host tail for global visits)!
-        // Under m.all_sf4_vram (opt-in STRATA_INK_RTX5060TI=1), sub-allocate all device KV + ShortConv buffers from ONE single
-        // 256-byte-aligned slab to eliminate ~240 separate 2 MiB cudaMalloc rounding slabs (~240+ MiB reclaimed)!
-        const bool use_slab = m.all_sf4_vram && !m.ls_active;
+        // On a single GPU (!m.ls_active), sub-allocate device SWA KV, ShortConv, static global KV, and activation buffers from
+        // contiguous 256-byte-aligned slabs to eliminate ~240 separate 2 MiB cudaMalloc rounding slabs (~240+ MiB reclaimed)!
+        static const bool slab_env = [] { const char* e = std::getenv("STRATA_INK_SLAB"); return !(e && e[0] == '0'); }();
+        const bool use_slab = (m.all_sf4_vram || slab_env) && !m.ls_active;
         kv_vmm = false;
-        if (max_slots == 1 && !m.ls_active && (!use_slab || ce_kv_vmm) && !elastic_kv.enabled && kv_host_ctx == 0 && kv_dev_ctx > 0 && kv_dev_ctx < max_ctx) {
+        if (max_slots == 1 && !m.ls_active && (!m.all_sf4_vram || ce_kv_vmm) && !elastic_kv.enabled && kv_host_ctx == 0 && kv_dev_ctx > 0 && kv_dev_ctx < max_ctx) {
             const char* vmm_env = std::getenv("STRATA_INK_KV_VMM");
             if (!(vmm_env && vmm_env[0] == '0')) {
                 cudaSetDevice(m.primary_gpu);
                 kv_vmm = strata::core::vmm_available();
             }
         }
+        // Global KV stays out of d_kv_slab if it will grow (either via kv_vmm or via cudaMalloc/cudaFree reallocation).
+        kv_glob_in_slab = use_slab && !kv_vmm && (kv_alloc_ctx >= max_ctx);
         size_t kv_slab_off = 0;
         auto kv_bump = [&](size_t bytes) -> size_t {
             const size_t o = kv_slab_off;
@@ -3600,7 +3604,7 @@ struct InkCudaRunner {
                 const int ip = ink_visit_phys(v);
                 const bool swa = m.man.c.is_swa[ip] != 0;
                 const int dcap = swa ? swa_ring : kv_dev_ctx;
-                if (dcap > 0 && !(swa && swa_in_host && !swa_pinned[v]) && !(kv_vmm && !swa)) {   // the global K/V of the COMPACT elastic pool is not in the slab
+                if (dcap > 0 && !(swa && swa_in_host && !swa_pinned[v]) && (swa || kv_glob_in_slab)) {
                     const size_t elems = (size_t)max_slots * dcap * kInkKVHeads * kInkHeadDim;
                     if (kv_dtype == InkKvDtype::FP16) {
                         kv_bump(elems * sizeof(__half));
@@ -3657,7 +3661,7 @@ struct InkCudaRunner {
                     if (!ok_sw) {
                         ink_alloc_failed(cudaErrorMemoryAllocation, elems, __FILE__, __LINE__);
                     }
-                } else if (use_slab && !(kv_vmm && !swa)) {
+                } else if (use_slab && (swa || kv_glob_in_slab)) {
                     if (kv_dtype == InkKvDtype::FP16) {
                         kv_desc[v].k_f16 = reinterpret_cast<__half*>(kv_slice(elems * sizeof(__half)));
                         kv_desc[v].v_f16 = reinterpret_cast<__half*>(kv_slice(elems * sizeof(__half)));
@@ -3796,7 +3800,7 @@ struct InkCudaRunner {
             al(d_attn_pm, sp_cap * kInkHeads);
             al(d_attn_pl, sp_cap * kInkHeads);
             al(d_attn_po, sp_cap * kInkHeads * kInkHeadDim);
-            if (!(use_slab && max_slots >= 16)) {
+            if (!(m.all_sf4_vram && !m.ls_active && max_slots >= 16)) {
                 al(d_stage_k, (size_t)kInkVisits * tree_cap * kInkKVDim);
                 al(d_stage_v, (size_t)kInkVisits * tree_cap * kInkKVDim);
                 al(d_stage_sconv, (size_t)kInkVisits * tree_cap * kInkSconvCh);
@@ -8153,11 +8157,14 @@ struct InkCudaRunner {
         moe_ws.free_all();
         const bool had_kv_slab = (d_kv_slab != nullptr);
         if (d_kv_slab) { cudaFree(d_kv_slab); d_kv_slab = nullptr; }
+        const bool had_glob_slab = kv_glob_in_slab;
+        kv_glob_in_slab = false;
         for (int v = 0; v < kInkVisits; ++v) {
             const int ip = ink_visit_phys(v);
             const int dev = m.ls_active ? m.stage_gpu[m.layer_owner[ip]] : m.primary_gpu;
             cudaSetDevice(dev);
-            if (had_kv_slab || (kv_desc[v].is_swa && swa_in_host) || (kv_vmm && !kv_desc[v].is_swa)) {
+            const bool in_slab = had_kv_slab && (kv_desc[v].is_swa || had_glob_slab);
+            if (in_slab || (kv_desc[v].is_swa && swa_in_host) || (kv_vmm && !kv_desc[v].is_swa)) {
                 kv_desc[v].k_f16 = nullptr; kv_desc[v].v_f16 = nullptr;
                 kv_desc[v].k_f8  = nullptr; kv_desc[v].v_f8  = nullptr;
                 kv_desc[v].k_sc  = nullptr; kv_desc[v].v_sc  = nullptr;
