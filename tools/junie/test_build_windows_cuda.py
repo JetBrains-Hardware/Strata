@@ -217,6 +217,7 @@ class TestCMakeConfigureCommands(unittest.TestCase):
         self.assertIn(f"-DCMAKE_CUDA_ARCHITECTURES={expected_arch}", strata_cmd)
         self.assertIn("-DCMAKE_CUDA_COMPILER=C:/CUDA/v13.5/bin/nvcc.exe", strata_cmd)
         self.assertIn("-DCUDAToolkit_ROOT=C:/CUDA/v13.5", strata_cmd)
+        self.assertNotIn("-DSTRATA_KEEP_SYMBOLS=ON", strata_cmd)
         self.assertEqual(strata_cmd[strata_cmd.index("-S") + 1], str(self.repo / "engine"))
 
         ink_cmd = bwc.inkling_configure_cmd("cmake", self.repo, Path(r"C:\b\inkling"), self.cuda, spec)
@@ -243,6 +244,8 @@ class TestCMakeConfigureCommands(unittest.TestCase):
             self.assertIn("-DCMAKE_CXX_COMPILER_LAUNCHER=ccache", cmd)
             self.assertIn("-DCMAKE_CUDA_COMPILER_LAUNCHER=ccache", cmd)
             self.assertIn("-DCMAKE_CUDA_ARCHITECTURES=native", cmd)
+        strata_cmd = bwc.strata_configure_cmd("cmake", self.repo, Path(r"C:\b\x"), self.cuda, spec, ccache_exe="ccache")
+        self.assertIn("-DSTRATA_KEEP_SYMBOLS=ON", strata_cmd)
         ink_cmd = bwc.inkling_configure_cmd("cmake", self.repo, Path(r"C:\b\x"), self.cuda, spec, ccache_exe="ccache")
         self.assertIn("-DSTRATA_INK_CUDA_ARCHS=native", ink_cmd)
 

@@ -492,6 +492,9 @@ def strata_configure_cmd(
     """Build the CMake configure command for `strata.exe` (Qwen4-35B-A3B `q4_lite` geometry)."""
     cu = cuda.root.as_posix()
     nvcc = cuda.nvcc.as_posix()
+    # When ccache is enabled, turn on STRATA_KEEP_SYMBOLS so engine/cmake/strata_symbols.cmake
+    # emits MSVC /Z7 instead of /Zi (engine/CMakeLists.txt), allowing ccache to cache host C++ TUs.
+    ccache_extra = ["-DSTRATA_KEEP_SYMBOLS=ON"] if ccache_exe else []
     return [
         cmake,
         "-G", "Ninja",
@@ -509,6 +512,7 @@ def strata_configure_cmd(
         f"-DCMAKE_CUDA_ARCHITECTURES={arch_spec.cmake_archs}",
         f"-DCMAKE_CUDA_COMPILER={nvcc}",
         f"-DCUDAToolkit_ROOT={cu}",
+        *ccache_extra,
         *ccache_cmake_args(ccache_exe),
     ]
 
