@@ -1308,20 +1308,25 @@ inline void launch_kvq_score_topk(
     const int n_col_grps = a.N / 8;
     k_kvq_attn_prep<<<dim3(a.n_chunk * kKvqG, n_col_grps + 1), kKvqD, 0, st>>>(a, false);
 
-    // 2. Pass A: compute global coarse normalizers (pmc, pzc) across all chunks (no scp write)
-    __half* saved_scp = a.scp;
-    a.scp = nullptr;
-    kvq_launch_coarse_dispatch<false, true>(a, 0, a.n_chunk, st);
-    k_kvq_attn_final<false, true><<<dim3(a.cols, kKvqG), kKvqD, 0, st>>>(a);
-    a.scp = saved_scp;
+    // 2. Single-pass when all chunks fit in stripe_chunks (saves 2x K reads!); else 2-pass striped
+    if (a.n_chunk <= stripe_chunks) {
+        kvq_launch_coarse_dispatch<false, true>(a, 0, a.n_chunk, st);
+        k_kvq_attn_final<false, true><<<dim3(a.cols, kKvqG), kKvqD, 0, st>>>(a);
+        k_kvq_score_stripe_max<<<dim3((a.n_coarse + 255) / 256, kKvqG), 256, 0, st>>>(a, 0, a.n_coarse, true);
+    } else {
+        __half* saved_scp = a.scp;
+        a.scp = nullptr;
+        kvq_launch_coarse_dispatch<false, true>(a, 0, a.n_chunk, st);
+        k_kvq_attn_final<false, true><<<dim3(a.cols, kKvqG), kKvqD, 0, st>>>(a);
+        a.scp = saved_scp;
 
-    // 3. Pass B: striped score weights -> full scores [8, n_coarse]
-    for (int c0 = 0; c0 < a.n_chunk; c0 += stripe_chunks) {
-        const int nc = std::min(stripe_chunks, a.n_chunk - c0);
-        const int r0 = c0 * kKvqChunkRows;
-        const int n_rows_st = std::min(nc * kKvqChunkRows, a.n_coarse - r0);
-        kvq_launch_coarse_dispatch<false, true>(a, c0, nc, st);
-        k_kvq_score_stripe_max<<<dim3((n_rows_st + 255) / 256, kKvqG), 256, 0, st>>>(a, c0, n_rows_st, true);
+        for (int c0 = 0; c0 < a.n_chunk; c0 += stripe_chunks) {
+            const int nc = std::min(stripe_chunks, a.n_chunk - c0);
+            const int r0 = c0 * kKvqChunkRows;
+            const int n_rows_st = std::min(nc * kKvqChunkRows, a.n_coarse - r0);
+            kvq_launch_coarse_dispatch<false, true>(a, c0, nc, st);
+            k_kvq_score_stripe_max<<<dim3((n_rows_st + 255) / 256, kKvqG), 256, 0, st>>>(a, c0, n_rows_st, true);
+        }
     }
 
     // 4. Exact 4-pass radix-select top-K per KV head
