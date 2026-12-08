@@ -3141,6 +3141,15 @@ struct InkCudaRunner {
     int32_t *d_q8_tile_id = nullptr;
     int      q8_argmax_cap_M = 0;
     int      q8_argmax_vt_nom = 0;
+    bool flash_pf_attn_enabled() const noexcept {
+        if (m.ls_active) return false;
+        if (rtx5090::pf_attn_on()) return true;
+        if (m.sm_cc < 80 || rtx5090::exact_mode_on()) return false;
+        const char* e = std::getenv("STRATA_INK_SM120_PF_ATTN");
+        if (e && e[0] == '0') return false;
+        return m.sm_cc >= 120;
+    }
+
     uint8_t *d_kv_slab = nullptr;
     uint8_t *d_act_slab = nullptr;
     bool     kv_glob_in_slab = false;
@@ -3848,7 +3857,10 @@ struct InkCudaRunner {
             al(d_v_dyn, MB * kInkKVHeads * 4);
             al(d_sinks, MB * kInkHeads);
             al(d_gate_attn, MB * kInkQDim);
-            al(d_rel_table, ((m.fp8_trunk.ready && !m.ls_active && max_slots == 1) ? 32ull : MB) * kInkHeads * (kInkRelExtent + 1));
+            const size_t rel_rows = (m.fp8_trunk.ready && !m.ls_active && max_slots == 1)
+                ? 32ull
+                : ((flash_pf_attn_enabled() && max_slots == 1) ? std::min<size_t>(MB, 128ull) : MB);
+            al(d_rel_table, rel_rows * kInkHeads * (kInkRelExtent + 1));
             al(d_attn_out, MB * kInkQDim);
             al(d_wo_raw, MB * kInkHidden);
             al(d_wo_conv, MB * kInkHidden);
@@ -3946,8 +3958,8 @@ struct InkCudaRunner {
             std::fprintf(stderr, "[InkCUDA] runner slabs (max_batch=%d, draft=%d): kv_slab=%.1f MiB, act_slab=%.1f MiB, moe_ws=%.1f MiB\n",
                          max_batch, (int)want_draft, (double)kv_slab_off / 1048576.0, (double)act_slab_off / 1048576.0, (double)moe_ws.raw_bytes / 1048576.0);
         }
-        // Opt-in RTX 5090 pre-packed fused BF16 QKV+R+Gate & BF16 Loop Controllers (OFF by default!)
-        if (rtx5090::pf_attn_on() && !m.ls_active) {
+        // Zero-DRAM FlashAttention prefill (saves 114 MiB pf_attn scratch + 36-180 MiB d_rel_table, faster prefill)
+        if (flash_pf_attn_enabled()) {
             constexpr size_t kRelElems = (size_t)kInkRelExtent * (kInkDRel / 2); // 1024 * 8 half2
             d_rtx_rel_proj_pool = dalloc<__half2>((size_t)m.man.c.n_phys * kRelElems);
             for (int ip = 0; ip < m.man.c.n_phys; ++ip) {
@@ -4025,8 +4037,8 @@ struct InkCudaRunner {
             }
             INK_CK(cudaStreamSynchronize(st));
         }
-        // Pre-allocate O(1)-VRAM Tensor Core prefill attention workspace (~114 MiB fixed forever!)
-        if (!rtx5090::pf_attn_on() && m.sm_cc >= 60 && max_slots <= 4 && max_batch >= 128) {
+        // Pre-allocate O(1)-VRAM Tensor Core prefill attention workspace (~114 MiB) only when zero-DRAM FlashAttention prefill is off
+        if (!flash_pf_attn_enabled() && m.sm_cc >= 60 && max_slots <= 4 && max_batch >= 128) {
             size_t vf = 0, vt = 0;
             INK_CK(ink_cuda_mem_info(&vf, &vt, m.primary_gpu));
             if (vf > (m.all_sf4_vram ? (160ull << 20) : (320ull << 20))) ensure_pf_attn(kInkPfKvTile);
@@ -5867,7 +5879,7 @@ struct InkCudaRunner {
             const int cur_cc = m.ls_active ? m.stage_cc[cur_stage] : m.sm_cc;
             dim3 gr(kInkHeads, M);
             const bool t2_attn = (!is_swa && elastic_kv.tier2_active_for_pos(cur_max_pos));
-            const bool use_rtx_pf_attn = (mode == 0 && M >= 128 && !t2_attn && rtx5090::pf_attn_on() && d_rtx_rel_proj_T[ip] != nullptr);
+            const bool use_rtx_pf_attn = (mode == 0 && M >= 128 && !t2_attn && flash_pf_attn_enabled() && d_rtx_rel_proj_T[ip] != nullptr);
             const int wo_h2_m_cap = (max_slots == 1 && ink_5090_draftpol_on(m.primary_gpu)) ? 16 : 8;
             const bool want_wo_h2 = (M <= wo_h2_m_cap && !t2_attn && fp8_eng.cache_ready && !m.ls_active && fp8_eng.w_attn[ip][5] != nullptr);
             const bool use_fp16_flash = (mode == 0 && M >= 32 && fp8_sm.ready && cur_cc >= 80 && !t2_attn);
