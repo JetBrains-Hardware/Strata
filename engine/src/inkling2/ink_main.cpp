@@ -1158,13 +1158,14 @@ int main(int argc, char** argv) {
             cfg.bopts.chunk_auto = false;
         } else if (a == "--kv-dtype" || a == "--kv") {
             std::string kv = next();
-            if (kv == "fp8" || kv == "fp8_e4m3") { cfg.bopts.kv_dtype = KvDtype::FP8_E4M3; cfg.bopts.kv_dtype_auto = false; }
-            else if (kv == "fp16" || kv == "f16") { cfg.bopts.kv_dtype = KvDtype::FP16; cfg.bopts.kv_dtype_auto = false; }
-            else if (kv == "k8v8" || kv == "i8" || kv == "q8") { cfg.bopts.kv_dtype = KvDtype::K8V8; cfg.bopts.kv_dtype_auto = false; }
-            else if (kv == "k8v4") { cfg.bopts.kv_dtype = KvDtype::K8V4; cfg.bopts.kv_dtype_auto = false; }
-            else if (kv == "auto") { cfg.bopts.kv_dtype_auto = true; }
+            if (kv == "fp8" || kv == "fp8_e4m3") { cfg.bopts.kv_dtype = KvDtype::FP8_E4M3; cfg.bopts.kv_dtype_auto = false; cfg.bopts.kvq = false; }
+            else if (kv == "fp16" || kv == "f16") { cfg.bopts.kv_dtype = KvDtype::FP16; cfg.bopts.kv_dtype_auto = false; cfg.bopts.kvq = false; }
+            else if (kv == "k8v8" || kv == "i8" || kv == "q8") { cfg.bopts.kv_dtype = KvDtype::K8V8; cfg.bopts.kv_dtype_auto = false; cfg.bopts.kvq = false; }
+            else if (kv == "k8v4") { cfg.bopts.kv_dtype = KvDtype::K8V4; cfg.bopts.kv_dtype_auto = false; cfg.bopts.kvq = false; }
+            else if (kv == "kvq") { cfg.bopts.kv_dtype = KvDtype::FP8_E4M3; cfg.bopts.kv_dtype_auto = false; cfg.bopts.kvq = true; }
+            else if (kv == "auto") { cfg.bopts.kv_dtype_auto = true; cfg.bopts.kvq = false; }
             else {
-                fprintf(stderr, "unknown --kv value '%s' (expected: auto, fp8, fp16, k8v8, k8v4)\n", kv.c_str());
+                fprintf(stderr, "unknown --kv value '%s' (expected: auto, fp8, fp16, k8v8, k8v4, kvq)\n", kv.c_str());
                 std::exit(2);
             }
         } else if (a == "--kv-offload") {
@@ -1300,6 +1301,12 @@ int main(int argc, char** argv) {
                 cfg.bopts.gpus = std::max(1, std::atoi(g_env));
             }
         }
+    }
+
+    if (const char* kvq_e = std::getenv("STRATA_INK_KVQ"); kvq_e && kvq_e[0] == '1') {
+        cfg.bopts.kvq = true;
+        cfg.bopts.kv_dtype = KvDtype::FP8_E4M3;
+        cfg.bopts.kv_dtype_auto = false;
     }
 
     // --turbo / --turbo-max: the preset goes through the same environment switch as STRATA_INK_TAIL_SKIP=turbo (a value the person set wins)

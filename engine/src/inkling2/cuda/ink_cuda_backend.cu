@@ -192,7 +192,8 @@ static VramPlan plan_vram_reserve(const VramPlanIn& in) {
                                    : (size_t)(strata::ink::kInkSwaWin + std::max(p.eff_chunk, 64));
     p.per_visit_pos = strata::ink::InkCudaRunner::kv_bytes_per_visit_pos(p.cuda_kvd);
     p.c64_host_kv = (opt5060.c64_spec && in.max_slots >= 16);
-    p.init_glob = (in.kv_offload_mode == 1 || p.c64_host_kv)
+    const bool kvq_req = (opts.kvq || (std::getenv("STRATA_INK_KVQ") && std::getenv("STRATA_INK_KVQ")[0] == '1')) && in.max_slots == 1;
+    p.init_glob = (in.kv_offload_mode == 1 || p.c64_host_kv || kvq_req)
         ? 0
         : (opt5060.pack && in.max_slots == 1)
             ? std::min(std::max(256, opts.max_ctx), 2048)
@@ -203,9 +204,11 @@ static VramPlan plan_vram_reserve(const VramPlanIn& in) {
     // the C64_SPEC part: the plan must not hold 5.7 GB of VRAM back for them at 64 slots (the 12 / 8 GB hybrid rows have no C64_SPEC and kept 0 experts on the card: PLAN-0225 item 23).
     const bool swa_host = (in.max_slots >= 16) && (p.c64_host_kv || opt5060.compact_vram);
     p.swa_host_bytes = swa_host ? (size_t)40 * in.max_slots * p.swa_r * p.per_visit_pos : 0ull;
+    const size_t kvq_fixed_bytes = kvq_req ? strata::ink::kvq::InkKvqStore::estimate_vram_bytes(std::max(p.eff_chunk, 64)) : 0ull;
     p.min_kv_bytes = (swa_host ? 0ull : (size_t)40 * in.max_slots * p.swa_r * p.per_visit_pos)
                    + (size_t)strata::ink::kInkVisits * in.max_slots * 3 * strata::ink::kInkSconvCh * 4
-                   + (size_t)8 * in.max_slots * p.init_glob * p.per_visit_pos;
+                   + (size_t)8 * in.max_slots * p.init_glob * p.per_visit_pos
+                   + kvq_fixed_bytes;
     // Include O(1) prefill ws (~114 MiB) + DSpark (~224 MiB when enabled) + activation ws (WDDM floor added inside loader!)
     // Note: unembed_screen (441 MiB) is allocated INSIDE load_from_model_file BEFORE expert packing.
     p.dspark_pad = in.build_screen ? (opt5060.pack ? (540ull << 20) : (224ull << 20)) : 0ull;
@@ -830,7 +833,8 @@ public:
             }
             try {
                 const bool want_draft_runner = opts.enable_dspark && ((mf.m.dspark.present && strata::ink::df2_dspark_selected()) || strata::ink::df2_replaces_dspark(mf.path));
-                runner_->init(max_slots_, std::max(256, opts.max_ctx), chunk_try, cuda_kvd, kv_offload_mode, want_draft_runner);
+                const bool want_kvq = (opts.kvq || (std::getenv("STRATA_INK_KVQ") && std::getenv("STRATA_INK_KVQ")[0] == '1')) && max_slots_ == 1 && !model_.ls_active && !model_.ep2_active;
+                runner_->init(max_slots_, std::max(256, opts.max_ctx), chunk_try, cuda_kvd, kv_offload_mode, want_draft_runner, want_kvq);
                 break;
             } catch (const strata::ink::InkAllocFailure& ex) {
                 runner_->free_all();
@@ -1304,9 +1308,9 @@ public:
         }
         return true;
     }
-    bool can_park() const override { return initialized_ && !model_.ls_active; }
+    bool can_park() const override { return initialized_ && !model_.ls_active && !(runner_ && runner_->kvq.enabled); }
     std::unique_ptr<ParkedState> park_slot(int slot, int seq_len) override {
-        if (!initialized_ || model_.ls_active || slot < 0 || slot >= max_slots_ || seq_len <= 0 || slot >= (int)prompt_ckpts_.size()) return nullptr;
+        if (!initialized_ || model_.ls_active || (runner_ && runner_->kvq.enabled) || slot < 0 || slot >= max_slots_ || seq_len <= 0 || slot >= (int)prompt_ckpts_.size()) return nullptr;
         auto& ck = prompt_ckpts_[slot];
         if (!ck.valid || ck.seq_len != seq_len) return nullptr;
         auto parked = std::make_unique<CudaParked>();
@@ -1806,6 +1810,9 @@ public:
                         runner_->d_kv_desc_arr, runner_->d_stage_k, runner_->d_stage_v, runner_->d_acc_path, p0, M, slot, runner_->tree_cap);
                     runner_->elastic_kv.commit_tier2_tree(
                         runner_->d_stage_k, runner_->d_stage_v, runner_->d_acc_path, p0, M, slot, runner_->tree_cap, runner_->st);
+                    if (runner_->kvq.enabled && slot == 0) {
+                        runner_->kvq.commit_tree(runner_->d_stage_k, runner_->d_stage_v, runner_->d_acc_path, p0, M, runner_->tree_cap, runner_->st);
+                    }
                     snap_p0_[slot] = p0;
                     snap_M_[slot] = M;
                 } else {
@@ -2158,6 +2165,9 @@ public:
                 runner_->d_kv_desc_arr, runner_->d_stage_k, runner_->d_stage_v, runner_->d_acc_path, anchor_pos, n_emit, 0, runner_->tree_cap);
             runner_->elastic_kv.commit_tier2_tree(
                 runner_->d_stage_k, runner_->d_stage_v, runner_->d_acc_path, anchor_pos, n_emit, 0, runner_->tree_cap, runner_->st);
+            if (runner_->kvq.enabled) {
+                runner_->kvq.commit_tree(runner_->d_stage_k, runner_->d_stage_v, runner_->d_acc_path, anchor_pos, n_emit, runner_->tree_cap, runner_->st);
+            }
             int32_t ing_sl[strata::ink::kInkMaxTree] = {};
             int32_t ing_ps[strata::ink::kInkMaxTree] = {};
             for (int i = 0; i < n_emit; ++i) { ing_sl[i] = 0; ing_ps[i] = anchor_pos + i; }
@@ -2529,6 +2539,9 @@ public:
             runner_->d_kv_desc_arr, runner_->d_stage_k, runner_->d_stage_v, runner_->d_acc_path, anchor_pos, n_emit, 0, runner_->tree_cap);
         runner_->elastic_kv.commit_tier2_tree(
             runner_->d_stage_k, runner_->d_stage_v, runner_->d_acc_path, anchor_pos, n_emit, 0, runner_->tree_cap, runner_->st);
+        if (runner_->kvq.enabled) {
+            runner_->kvq.commit_tree(runner_->d_stage_k, runner_->d_stage_v, runner_->d_acc_path, anchor_pos, n_emit, runner_->tree_cap, runner_->st);
+        }
         for (int t = 0; t < 4; ++t) {
             strata::ink::k_ink_compact_taps<<<n_emit, 256, 0, runner_->st>>>(
                 runner_->d_taps[t], runner_->d_taps_compact[t], runner_->d_acc_path, n_emit);

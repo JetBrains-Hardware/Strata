@@ -19,6 +19,7 @@
 #include "ink_manifest.hpp"
 #include "ink_moe_cuda.cuh"
 #include "ink_rtx5090_kernels.cuh"
+#include "ink_kvq_store.cuh"     // opt-in --kv kvq / STRATA_INK_KVQ=1: two-tier KVQ for 8 global visits
 #include "ink_rtx5090_fp8.cuh"
 #include "ink_rtx5090_bspec_kernels.cuh"
 #include "ink_pdl_kernels.cuh"   // PERF-STEP: programmatic dependent launch of the decode graphs
@@ -3255,6 +3256,7 @@ struct InkCudaRunner {
     int     bspec_m_cap = 0;
     int     bspec_k_slot = 0;
     InkElasticKvSsd elastic_kv;
+    kvq::InkKvqStore kvq;          // Opt-in --kv kvq / STRATA_INK_KVQ=1: two-tier KVQ for 8 global visits
     int cur_max_pos = 0;
 
     // Opt-in RTX 5060 Ti (STRATA_INK_RTX5060TI=1) Layer-Major / All-VRAM Macro Prefill + FP8 Engine + C64 Mapped SWA + Mode-3 Batched Speculative Verify state
@@ -3451,7 +3453,7 @@ struct InkCudaRunner {
         kv_desc[v].host_cap = 0;
     }
 
-    void init(int slots, int ctx, int chunk, InkKvDtype kvd = InkKvDtype::FP16, int kv_offload = 0, bool want_draft = true) {
+    void init(int slots, int ctx, int chunk, InkKvDtype kvd = InkKvDtype::FP16, int kv_offload = 0, bool want_draft = true, bool want_kvq = false) {
         max_slots = std::max(1, slots);
         max_ctx = std::max(64, ctx);
         kv_req_ctx = max_ctx;
@@ -3597,8 +3599,13 @@ struct InkCudaRunner {
                     vram_fit_ctx = (safe_dev >= 768) ? std::min(max_ctx - 1, safe_dev * 4 / 3) : 0;
                 }
             }
+            const bool kvq_active = want_kvq && max_slots == 1 && !m.ls_active && !m.ep2_active;
             const int eff_kv_offload_mode = swa_in_host ? 1 : kv_offload_mode;
-            if (ink_elastic_1m_enabled(m.primary_gpu) && !m.ls_active) {
+            if (kvq_active) {
+                kv_dev_ctx = 0;
+                kv_host_ctx = 0;
+                kv_alloc_ctx = max_ctx;
+            } else if (ink_elastic_1m_enabled(m.primary_gpu) && !m.ls_active) {
                 elastic_kv.plan(m.primary_gpu, max_slots, max_ctx, kv_dtype, vram_fit_ctx, eff_kv_offload_mode,
                                 host_avail, kv_dev_ctx, kv_host_ctx, max_ctx);
                 kv_alloc_ctx = kv_dev_ctx + kv_host_ctx;
@@ -3981,7 +3988,7 @@ struct InkCudaRunner {
                          max_batch, (int)want_draft, (double)kv_slab_off / 1048576.0, (double)act_slab_off / 1048576.0, (double)moe_ws.raw_bytes / 1048576.0);
         }
         // Zero-DRAM FlashAttention prefill (saves 114 MiB pf_attn scratch + 36-180 MiB d_rel_table, faster prefill)
-        if (flash_pf_attn_enabled()) {
+        if (flash_pf_attn_enabled() || (want_kvq && max_slots == 1 && !m.ls_active && m.sm_cc >= 80)) {
             constexpr size_t kRelElems = (size_t)kInkRelExtent * (kInkDRel / 2); // 1024 * 8 half2
             d_rtx_rel_proj_pool = dalloc<__half2>((size_t)m.man.c.n_phys * kRelElems);
             for (int ip = 0; ip < m.man.c.n_phys; ++ip) {
@@ -3991,6 +3998,11 @@ struct InkCudaRunner {
                     (const float*)m.trunk_ptr(rn), d_rtx_rel_proj_T[ip]);
             }
             INK_CK(cudaStreamSynchronize(st));
+        }
+        if (want_kvq && max_slots == 1 && !m.ls_active && !m.ep2_active) {
+            if (!kvq.init(max_ctx, max_batch, m.man.c.is_swa)) {
+                ink_alloc_failed(cudaErrorMemoryAllocation, kvq::InkKvqStore::estimate_vram_bytes(max_batch), __FILE__, __LINE__);
+            }
         }
         if (rtx5090::fp8_trunk_on() && !m.ls_active) {
             // the FP8 copy is built only when what comes after it still fits: DFlash 2's weights, rings and scratch (the drafter is built after the runner) and a 256 MiB crash margin
@@ -4541,6 +4553,7 @@ struct InkCudaRunner {
 
     void reset_slot(int slot) {
         elastic_kv.reset_slot(slot);
+        if (slot == 0 && kvq.enabled) kvq.reset_seq();
         if (slot == 0 && max_slots == 1 && kv_vmm && m.elastic_sec4.active() && kv_dev_ctx > 8192) {
             kv_vmm_trim_and_regrow_experts(8192);
         }
@@ -5807,6 +5820,7 @@ struct InkCudaRunner {
         const int qc_elems = (int)(ti_qc.bytes / 4);
         const int rc_elems = (int)(ti_rc.bytes / 4);
         const bool t2_write = (!is_swa && elastic_kv.tier2_active_for_pos(cur_max_pos));
+        const bool kvq_visit = (!is_swa && kvq.enabled);
         const bool cur_mc_pf = (mode == 3 && mc_kv_pf_active && mc_pf_slot[visit] >= 0);
         InkKvVisitDesc cur_mc_sdesc{};
         if (mode == 3 && d_bspec_k && d_bspec_v && d_bspec_sconv) {
@@ -5822,7 +5836,7 @@ struct InkCudaRunner {
                 d_bspec_v + (size_t)visit * bspec_m_cap * kInkKVDim,
                 d_bspec_sconv + (size_t)visit * bspec_m_cap * kInkSconvCh,
                 !is_swa, bspec_k_slot, M);
-        } else if ((mode == 0 && M == 1) || (mode == 1 && !t2_write) || mode == 2) {
+        } else if ((!kvq_visit && ((mode == 0 && M == 1) || (mode == 1 && !t2_write))) || mode == 2) {
             float* hk_pool = d_sconv_pool[visit];
             float* hv_pool = d_sconv_pool[visit] + (size_t)kInkKVDim * 3 * max_slots;
             InkKvVisitDesc wdesc = (mode == 0 && M == 1 && t2_write)
@@ -5839,7 +5853,7 @@ struct InkCudaRunner {
                 (mode == 2) ? (d_stage_v + (size_t)visit * tree_cap * kInkKVDim) : nullptr,
                 (mode == 2) ? (d_stage_sconv + (size_t)visit * tree_cap * kInkSconvCh) : nullptr,
                 wdesc, !is_swa, mode, M);
-        } else if (qkv_bf16_io && !t2_write) {
+        } else if (qkv_bf16_io && !t2_write && !kvq_visit) {
             float* hk_slot = d_sconv_pool[visit] + (size_t)slot0 * 3 * kInkKVDim;
             float* hv_slot = d_sconv_pool[visit] + (size_t)kInkKVDim * 3 * max_slots + (size_t)slot0 * 3 * kInkKVDim;
             rtx5090::k_ink_post_qkv_prefill_sm120_bf16<<<M, 256, 0, st>>>(
@@ -5852,7 +5866,7 @@ struct InkCudaRunner {
             rtx5090::k_ink_save_kv_hist_2x_bf16<<<1, 256, 0, st>>>(
                 reinterpret_cast<const __nv_bfloat16*>(d_k_raw), reinterpret_cast<const __nv_bfloat16*>(d_v_raw),
                 hk_slot, hv_slot, M);
-        } else if (mode == 0 && M > 16 && rtx5090::dense_opt_on() && kv_desc[visit].kv_fmt == 0 && kv_desc[visit].host_cap == 0 && !t2_write) {
+        } else if (mode == 0 && M > 16 && rtx5090::dense_opt_on() && kv_desc[visit].kv_fmt == 0 && kv_desc[visit].host_cap == 0 && !t2_write && !kvq_visit) {
             float* hk_slot = d_sconv_pool[visit] + (size_t)slot0 * 3 * kInkKVDim;
             float* hv_slot = d_sconv_pool[visit] + (size_t)kInkKVDim * 3 * max_slots + (size_t)slot0 * 3 * kInkKVDim;
             rtx5090::k_ink_post_qkv_prefill_sm120<<<M, 256, 0, st>>>(
@@ -5885,11 +5899,16 @@ struct InkCudaRunner {
                 d_q, p_qc, qc_elems,
                 d_k, d_v, d_r, p_rc, rc_elems,
                 d_pos, !is_swa, M);
-            k_ink_kv_write<<<dim3(kInkKVHeads, M), 128, 0, st>>>(d_k, d_v, (mode == 1 || mode == 3) ? d_slots : nullptr, slot0, d_pos, kv_desc[visit], M);
-            if (t2_write) {
-                const int p_min = (mode == 1 || mode == 3) ? 0 : p0_val;
-                const int p_max = (mode == 1 || mode == 3) ? cur_max_pos : (p0_val + M - 1);
-                elastic_kv.write_tier2_kv_batch(visit, d_k, d_v, (mode == 1 || mode == 3) ? d_slots : nullptr, slot0, d_pos, p_min, p_max, M, st);
+            if (kvq_visit) {
+                const int wp0 = (mode == 1) ? cur_max_pos : p0_val;
+                kvq.write_kv_batch(visit, d_k, d_v, wp0, M, st);
+            } else {
+                k_ink_kv_write<<<dim3(kInkKVHeads, M), 128, 0, st>>>(d_k, d_v, (mode == 1 || mode == 3) ? d_slots : nullptr, slot0, d_pos, kv_desc[visit], M);
+                if (t2_write) {
+                    const int p_min = (mode == 1 || mode == 3) ? 0 : p0_val;
+                    const int p_max = (mode == 1 || mode == 3) ? cur_max_pos : (p0_val + M - 1);
+                    elastic_kv.write_tier2_kv_batch(visit, d_k, d_v, (mode == 1 || mode == 3) ? d_slots : nullptr, slot0, d_pos, p_min, p_max, M, st);
+                }
             }
         }
 
@@ -5897,7 +5916,21 @@ struct InkCudaRunner {
         prof_mark_end(2); prof_mark_start();
         bool has_attn_amax = false;
         bool wo_h2_ready = false;
-        {
+        if (kvq_visit) {
+            dim3 gr(kInkHeads, M);
+            if (mode == 0 && M >= 32 && d_rtx_rel_proj_T[ip] != nullptr) {
+                kvq.prefill_attn(visit, d_q, d_r, d_rtx_rel_proj_T[ip], d_sinks, d_gate_attn,
+                                 p0_val, M, false, d_attn_out, nullptr, st);
+            } else {
+                k_ink_rel_table<<<gr, 256, 0, st>>>(d_r, (const float*)m.trunk_ptr_stage(cur_stage, p + ".attn.rel_logits_proj.proj"), d_rel_table, M);
+                const bool deep = (mode == 2 && d_tree_anc32 != nullptr);
+                kvq.exact_decode_attn(
+                    visit, d_q, d_rel_table, d_sinks, d_gate_attn, d_pos, p0_val, cur_max_pos, M, mode,
+                    (mode == 2) ? d_k : nullptr, (mode == 2) ? d_v : nullptr,
+                    (mode == 2) ? (deep ? d_tree_anc32 : d_tree_anc) : nullptr,
+                    deep ? (int)kInkMaxTree : (int)kInkMaxTreeDepth, d_attn_out, st);
+            }
+        } else {
             const int cur_cc = m.ls_active ? m.stage_cc[cur_stage] : m.sm_cc;
             dim3 gr(kInkHeads, M);
             const bool t2_attn = (!is_swa && elastic_kv.tier2_active_for_pos(cur_max_pos));
@@ -7500,7 +7533,7 @@ struct InkCudaRunner {
         INK_CK(cudaMemcpyAsync(d_tok_ids, slot_buf, (size_t)M * 4, cudaMemcpyHostToDevice, st));
         INK_CK(cudaMemcpyAsync(d_pos, h_pos, (size_t)M * 4, cudaMemcpyHostToDevice, st));
 
-        if (use_cuda_graph && !swa_in_host && !m.ls_active && !has_img_step && max_passes_override == 0 && M == 1 && slot0 == 0 && !m.hybrid.needs_eager() && !elastic_kv.needs_eager_for_pos(cur_max_pos)) {
+        if (use_cuda_graph && !kvq.enabled && !swa_in_host && !m.ls_active && !has_img_step && max_passes_override == 0 && M == 1 && slot0 == 0 && !m.hybrid.needs_eager() && !elastic_kv.needs_eager_for_pos(cur_max_pos)) {
             GraphKey key{M, 0, want_taps ? 1 : 0, (int)kv_dtype};
             cudaGraphExec_t exec = nullptr;
             for (const auto& e : graph_cache) if (e.key == key) { exec = e.exec; break; }
@@ -7677,7 +7710,7 @@ struct InkCudaRunner {
         }
 
         dpol_short_kv = false;
-        if (use_cuda_graph && !m.ls_active && max_passes_override == 0 && slot0 == 0 && M <= tree_cap && m.n_host_experts == 0 && !elastic_kv.needs_eager_for_pos(cur_max_pos)) {
+        if (use_cuda_graph && !kvq.enabled && !m.ls_active && max_passes_override == 0 && slot0 == 0 && M <= tree_cap && m.n_host_experts == 0 && !elastic_kv.needs_eager_for_pos(cur_max_pos)) {
             GraphKey key{M, 2, want_taps ? 1 : 0, (int)kv_dtype};
             cudaGraphExec_t exec = nullptr;
             for (const auto& e : graph_cache) if (e.key == key) { exec = e.exec; break; }
@@ -7726,7 +7759,7 @@ struct InkCudaRunner {
             return;
         }
         // Opt-in RTX 5060 Ti 42/43-Visit Prefix+Core CUDA Graph even when Coda layers live in Host RAM!
-        if (ink_rtx5060ti_cfg(m.primary_gpu).core_graph && use_cuda_graph && !m.ls_active && max_passes_override == 0 &&
+        if (ink_rtx5060ti_cfg(m.primary_gpu).core_graph && use_cuda_graph && !kvq.enabled && !m.ls_active && max_passes_override == 0 &&
             slot0 == 0 && M <= tree_cap && m.n_host_experts > 0 && !m.hybrid.tier_on && !elastic_kv.needs_eager_for_pos(cur_max_pos)) {
             const int fhc = first_host_coda_layer();
             if (fhc >= m.man.c.core_end && fhc < m.man.c.n_phys) {
@@ -7791,7 +7824,7 @@ struct InkCudaRunner {
         INK_CK(cudaMemcpyAsync(d_slots, slot_buf + B, (size_t)B * 4, cudaMemcpyHostToDevice, st));
         INK_CK(cudaMemcpyAsync(d_pos, slot_buf + 2 * B, (size_t)B * 4, cudaMemcpyHostToDevice, st));
 
-        if (use_cuda_graph && !swa_in_host && !m.ls_active && B <= 64 && (m.n_host_experts == 0 || (B == 1 && !m.hybrid.needs_eager())) && !elastic_kv.needs_eager_for_pos(cur_max_pos)) {
+        if (use_cuda_graph && !kvq.enabled && !swa_in_host && !m.ls_active && B <= 64 && (m.n_host_experts == 0 || (B == 1 && !m.hybrid.needs_eager())) && !elastic_kv.needs_eager_for_pos(cur_max_pos)) {
             GraphKey key{B, 10, want_taps ? 1 : 0, (int)kv_dtype};
             cudaGraphExec_t exec = nullptr;
             for (const auto& e : graph_cache) if (e.key == key) { exec = e.exec; break; }
@@ -8324,6 +8357,7 @@ struct InkCudaRunner {
         if (ev_p1) { cudaEventDestroy(ev_p1); ev_p1 = nullptr; }
         if (cublas) { cublasDestroy(cublas); cublas = nullptr; }
         if (d_cublas_ws) { cudaFree(d_cublas_ws); d_cublas_ws = nullptr; }
+        kvq.destroy();
         if (st) { cudaStreamDestroy(st); st = nullptr; }
     }
 };

@@ -183,6 +183,9 @@ inline int ink_spec_step_block8(
         runner.d_sconv_pool_arr, runner.d_stage_sconv, runner.d_acc_path, n_acc_nodes, 0, runner.max_slots, runner.tree_cap);
     k_ink_commit_kv_all48<<<dim3(kInkVisits, kInkKVHeads), 128, 0, runner.st>>>(
         runner.d_kv_desc_arr, runner.d_stage_k, runner.d_stage_v, runner.d_acc_path, pos, n_acc_nodes, 0, runner.tree_cap);
+    if (runner.kvq.enabled) {
+        runner.kvq.commit_tree(runner.d_stage_k, runner.d_stage_v, runner.d_acc_path, pos, n_acc_nodes, runner.tree_cap, runner.st);
+    }
     for (int t = 0; t < 4; ++t) {
         k_ink_compact_taps<<<n_acc_nodes, 256, 0, runner.st>>>(runner.d_taps[t], runner.d_taps_compact[t], runner.d_acc_path, n_acc_nodes);
     }
@@ -283,6 +286,9 @@ inline int ink_spec_step_tree(
         runner.d_sconv_pool_arr, runner.d_stage_sconv, runner.d_acc_path, n_acc_nodes, 0, runner.max_slots, runner.tree_cap);
     k_ink_commit_kv_all48<<<dim3(kInkVisits, kInkKVHeads), 128, 0, runner.st>>>(
         runner.d_kv_desc_arr, runner.d_stage_k, runner.d_stage_v, runner.d_acc_path, pos, n_acc_nodes, 0, runner.tree_cap);
+    if (runner.kvq.enabled) {
+        runner.kvq.commit_tree(runner.d_stage_k, runner.d_stage_v, runner.d_acc_path, pos, n_acc_nodes, runner.tree_cap, runner.st);
+    }
     for (int t = 0; t < 4; ++t) {
         k_ink_compact_taps<<<n_acc_nodes, 256, 0, runner.st>>>(runner.d_taps[t], runner.d_taps_compact[t], runner.d_acc_path, n_acc_nodes);
     }
@@ -349,6 +355,9 @@ inline int ink_spec_step_beam_tree(
         runner.d_sconv_pool_arr, runner.d_stage_sconv, runner.d_acc_path, n_acc_nodes, 0, runner.max_slots, runner.tree_cap);
     k_ink_commit_kv_all48<<<dim3(kInkVisits, kInkKVHeads), 128, 0, runner.st>>>(
         runner.d_kv_desc_arr, runner.d_stage_k, runner.d_stage_v, runner.d_acc_path, pos, n_acc_nodes, 0, runner.tree_cap);
+    if (runner.kvq.enabled) {
+        runner.kvq.commit_tree(runner.d_stage_k, runner.d_stage_v, runner.d_acc_path, pos, n_acc_nodes, runner.tree_cap, runner.st);
+    }
     for (int t = 0; t < 4; ++t) {
         k_ink_compact_taps<<<n_acc_nodes, 256, 0, runner.st>>>(runner.d_taps[t], runner.d_taps_compact[t], runner.d_acc_path, n_acc_nodes);
     }
