@@ -215,14 +215,15 @@ static VramPlan plan_vram_reserve(const VramPlanIn& in) {
         if (strata::ink::df2_5090_c1_mix_wanted(in.gpu_id, in.max_slots)) { dv.attn = 1; dv.ffn = 3; }
         p.dspark_pad += (strata::ink::sm120_cfg(in.gpu_id).fast ? (strata::ink::df2_total_mib(dv, in.max_slots) - 200ull) : (strata::ink::df2_f32_path() ? strata::ink::df2_total_mib(dv, in.max_slots) - 100ull : 42ull * (size_t)std::min(in.max_slots, 8))) << 20;   // NV-OLDER (below sm_80): the whole drafter (FP32 matrices, block weights, scratch, rings), as the RTX 50 fast branch counts it: with 4 slots the planned K/V + workspace side exceeds the 1850 MiB figure below, and the drafter then took the last MiB (2080 Ti, --parallel 4: out of memory at the first request)   // the compact (pack) loader leaves DSpark's weights off the card
     }
-    // Single-slot <=20 GiB slab runs with no drafter use contiguous KV/act slabs + 4 MiB cuBLAS workspace (~1.24 GiB total runner+KV at chunk 512).
+    // Single-slot <=20 GiB slab runs (no-draft or DSpark) use contiguous KV/act slabs + 4 MiB cuBLAS workspace (~1.10-1.28 GiB total runner+KV+DSpark at chunk 512).
     static const bool slab_res_on = [] { const char* e = std::getenv("STRATA_INK_SLAB"); return !(e && e[0] == '0'); }();
-    const bool tight_slab_16g = slab_res_on && !opt5060.pack && in.max_slots == 1 && !in.build_screen &&
+    const bool tight_slab_16g = slab_res_on && !opt5060.pack && in.max_slots == 1 &&
+                                !(in.build_screen && strata::ink::InkDFlash2::requested()) &&
                                 in.total_vram > (13ull << 30) && in.total_vram <= (20ull << 30);
     p.ws_pad = opt5060.pack
         ? ((in.max_slots >= 16 ? (700ull << 20) : (420ull << 20)) + p.dspark_pad)
         : (tight_slab_16g
-            ? (448ull << 20)
+            ? ((448ull << 20) + (in.build_screen ? (192ull << 20) : 0ull))
             : (((in.max_slots >= 8) ? (1280ull << 20)
                : ((in.total_vram >= (20ull << 30)) ? (960ull << 20)
                 : (in.total_vram <= (13ull << 30)) ? (512ull << 20)
@@ -256,7 +257,8 @@ static VramPlan plan_vram_reserve(const VramPlanIn& in) {
     // RTX 50 fast path (the big-card rows, not the 16 GB compact mode, which has its own precheck with the same margin): the start must end with a crash margin free. The reserve above
     // is what the K/V, workspaces and drafter are PLANNED to take; the real runner, K/V and DFlash 2 took ~370 MiB more, which left 24-32 MiB free on a 5090 whose other programs held
     // 11.8-12.7 GB, and the first graph capture / top-k / tier swap then died (CUDA error 1 or out of memory). The old path keeps its sizing (same memory as main).
-    if (strata::ink::sm120_cfg(in.gpu_id).fast && !opt5060.compact_vram && !opt5060.pack && in.max_slots <= 8) {
+    const auto& s120_res = strata::ink::sm120_cfg(in.gpu_id);
+    if (s120_res.fast && (s120_res.fp8_cache || s120_res.dspark_opt) && !opt5060.compact_vram && !opt5060.pack && in.max_slots <= 8) {
         p.min_reserve_bytes += (size_t)256 << 20;
     }
     if (opts.vram_reserve_mib >= 0) {
