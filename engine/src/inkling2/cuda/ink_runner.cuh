@@ -4000,9 +4000,40 @@ struct InkCudaRunner {
             INK_CK(cudaStreamSynchronize(st));
         }
         if (want_kvq && max_slots == 1 && !m.ls_active && !m.ep2_active) {
-            if (!kvq.init(max_ctx, max_batch, m.man.c.is_swa)) {
-                ink_alloc_failed(cudaErrorMemoryAllocation, kvq::InkKvqStore::estimate_vram_bytes(max_batch), __FILE__, __LINE__);
+            cudaDeviceProp kvq_prop{};
+            cudaGetDeviceProperties(&kvq_prop, m.primary_gpu);
+            if (!kvq.init(max_ctx, max_batch, m.man.c.is_swa, kvq_prop.multiProcessorCount)) {
+                ink_alloc_failed(cudaErrorMemoryAllocation, kvq::InkKvqStore::estimate_vram_bytes(max_batch, max_ctx), __FILE__, __LINE__);
             }
+            // Precompute static Wo_h^T Wo_h [128, 128] grams for the 4 physical global layers (~5 ms once at startup)
+            const int phys_done[4] = { kvq.gv_to_phys[0], kvq.gv_to_phys[1], kvq.gv_to_phys[2], kvq.gv_to_phys[3] };
+            std::vector<float> h_eye((size_t)kInkHeadDim * kInkQDim, 0.0f);
+            float* d_gram128 = dalloc<float>((size_t)kInkHeadDim * kInkHeadDim);
+            for (int pi = 0; pi < 4; ++pi) {
+                const int ip = phys_done[pi];
+                const std::string wo_name = "model.llm.layers." + std::to_string(ip) + ".attn.wo_ud.weight";
+                kvq.wo_gram[pi].assign((size_t)kInkHeads * kInkHeadDim * kInkHeadDim, 0.0f);
+                for (int h = 0; h < kInkHeads; ++h) {
+                    std::fill(h_eye.begin(), h_eye.end(), 0.0f);
+                    for (int d = 0; d < kInkHeadDim; ++d) {
+                        h_eye[(size_t)d * kInkQDim + (size_t)h * kInkHeadDim + d] = 1.0f;
+                    }
+                    INK_CK(cudaMemcpyAsync(d_attn_out, h_eye.data(), h_eye.size() * sizeof(float), cudaMemcpyHostToDevice, st));
+                    linear(wo_name, d_attn_out, d_wo_raw, kInkHeadDim);
+                    // d_wo_raw is [128, 2304] row-major = [2304, 128] col-major -> Y^T Y = [128, 128] col-major (symmetric)
+                    const float one = 1.0f, zero = 0.0f;
+                    INK_CUBLAS_CK(cublasSgemm(cublas, CUBLAS_OP_T, CUBLAS_OP_N,
+                        kInkHeadDim, kInkHeadDim, kInkHidden,
+                        &one, d_wo_raw, kInkHidden, d_wo_raw, kInkHidden,
+                        &zero, d_gram128, kInkHeadDim));
+                    INK_CK(cudaMemcpyAsync(kvq.wo_gram[pi].data() + (size_t)h * kInkHeadDim * kInkHeadDim,
+                                           d_gram128, (size_t)kInkHeadDim * kInkHeadDim * sizeof(float),
+                                           cudaMemcpyDeviceToHost, st));
+                }
+            }
+            INK_CK(cudaStreamSynchronize(st));
+            cudaFree(d_gram128);
+            kvq.wo_gram_ready = true;
         }
         if (rtx5090::fp8_trunk_on() && !m.ls_active) {
             // the FP8 copy is built only when what comes after it still fits: DFlash 2's weights, rings and scratch (the drafter is built after the runner) and a 256 MiB crash margin
@@ -5902,6 +5933,7 @@ struct InkCudaRunner {
             if (kvq_visit) {
                 const int wp0 = (mode == 1) ? cur_max_pos : p0_val;
                 kvq.write_kv_batch(visit, d_k, d_v, wp0, M, st);
+                kvq.accum_stats(visit, d_q, d_gate_attn, wp0, M, cublas, st);
             } else {
                 k_ink_kv_write<<<dim3(kInkKVHeads, M), 128, 0, st>>>(d_k, d_v, (mode == 1 || mode == 3) ? d_slots : nullptr, slot0, d_pos, kv_desc[visit], M);
                 if (t2_write) {
@@ -5924,11 +5956,11 @@ struct InkCudaRunner {
             } else {
                 k_ink_rel_table<<<gr, 256, 0, st>>>(d_r, (const float*)m.trunk_ptr_stage(cur_stage, p + ".attn.rel_logits_proj.proj"), d_rel_table, M);
                 const bool deep = (mode == 2 && d_tree_anc32 != nullptr);
-                kvq.exact_decode_attn(
+                kvq.decode_attn(
                     visit, d_q, d_rel_table, d_sinks, d_gate_attn, d_pos, p0_val, cur_max_pos, M, mode,
                     (mode == 2) ? d_k : nullptr, (mode == 2) ? d_v : nullptr,
                     (mode == 2) ? (deep ? d_tree_anc32 : d_tree_anc) : nullptr,
-                    deep ? (int)kInkMaxTree : (int)kInkMaxTreeDepth, d_attn_out, st);
+                    deep ? (int)kInkMaxTree : (int)kInkMaxTreeDepth, d_attn_out, cublas, st);
             }
         } else {
             const int cur_cc = m.ls_active ? m.stage_cc[cur_stage] : m.sm_cc;

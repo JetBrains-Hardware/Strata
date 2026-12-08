@@ -204,7 +204,7 @@ static VramPlan plan_vram_reserve(const VramPlanIn& in) {
     // the C64_SPEC part: the plan must not hold 5.7 GB of VRAM back for them at 64 slots (the 12 / 8 GB hybrid rows have no C64_SPEC and kept 0 experts on the card: PLAN-0225 item 23).
     const bool swa_host = (in.max_slots >= 16) && (p.c64_host_kv || opt5060.compact_vram);
     p.swa_host_bytes = swa_host ? (size_t)40 * in.max_slots * p.swa_r * p.per_visit_pos : 0ull;
-    const size_t kvq_fixed_bytes = kvq_req ? strata::ink::kvq::InkKvqStore::estimate_vram_bytes(std::max(p.eff_chunk, 64)) : 0ull;
+    const size_t kvq_fixed_bytes = kvq_req ? strata::ink::kvq::InkKvqStore::estimate_vram_bytes(std::max(p.eff_chunk, 64), opts.max_ctx) : 0ull;
     p.min_kv_bytes = (swa_host ? 0ull : (size_t)40 * in.max_slots * p.swa_r * p.per_visit_pos)
                    + (size_t)strata::ink::kInkVisits * in.max_slots * 3 * strata::ink::kInkSconvCh * 4
                    + (size_t)8 * in.max_slots * p.init_glob * p.per_visit_pos
