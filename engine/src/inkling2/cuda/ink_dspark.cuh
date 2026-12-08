@@ -1101,9 +1101,12 @@ struct InkDSpark {
     float last_deepest_logp = -1e30f;
     int K_cand = 256;  // reduced-vocab L2-cached candidate pool for Markov RNN
 
-    // Context KV cache for 3 DSpark layers (layers 0 & 2 = compact SWA-1025 rings; layer 1 = elastic global!) + compact f_rnn ring!
+    // Context KV cache for 3 DSpark layers (layers 0 & 2 = compact SWA-1025 rings; layer 1 = elastic global or capped ring!) + compact f_rnn ring!
     int ctx_cap[3] = {0, 0, 0};
+    int glob_kv_cap = 0;   // >0: cap DSpark global layer(s) to a sliding ring of glob_kv_cap tokens (STRATA_INK_DSPARK_KV_CAP)
     int frnn_cap = 64;
+    bool layer_is_ring(int il) const noexcept { return (m.man.c.dspark_is_swa[il] != 0) || (glob_kv_cap > 0); }
+    int  layer_win(int il) const noexcept     { return (m.man.c.dspark_is_swa[il] != 0) ? m.man.c.dspark_swa_win : glob_kv_cap; }
     __half* d_ctx_k[3] = {};
     __half* d_ctx_v[3] = {};
     float*  d_f_rnn = nullptr;  // [frnn_cap, 2304] (fixed < 5 MiB regardless of max_ctx!)
@@ -1298,10 +1301,26 @@ struct InkDSpark {
         max_ctx = ctx;
         K_cand = m.all_sf4_vram ? std::min(k_cand, 128) : k_cand;
         const int swa_cap = std::min(max_ctx, m.man.c.dspark_swa_win + std::max(r.max_batch, 64));
-        const int def_glob = rtx5090::dspark_opt_on() ? 32768
-                           : ((ink_rtx5060ti_cfg(m.primary_gpu).c64_spec && r.max_slots >= 16) ? 256 : 8192);
-        const int glob_init = (init_glob_ctx > 0) ? std::min(max_ctx, std::max(256, init_glob_ctx)) : std::min(max_ctx, def_glob);
+        {
+            size_t vf_c = 0, vt_c = 0;
+            const bool small_card = (ink_cuda_mem_info(&vf_c, &vt_c, m.primary_gpu) == cudaSuccess && vt_c <= (20ull << 30));
+            const char* ce = std::getenv("STRATA_INK_DSPARK_KV_CAP");
+            if (ce && *ce) glob_kv_cap = std::max(0, std::atoi(ce));
+            else           glob_kv_cap = (small_card && !m.all_sf4_vram) ? 8192 : 0;
+            if (glob_kv_cap > 0 && glob_kv_cap >= max_ctx) glob_kv_cap = 0;
+        }
+        const int def_glob = (glob_kv_cap > 0)
+            ? std::min(max_ctx, glob_kv_cap + std::max(r.max_batch, 64))
+            : (rtx5090::dspark_opt_on() ? 32768
+               : ((ink_rtx5060ti_cfg(m.primary_gpu).c64_spec && r.max_slots >= 16) ? 256 : 8192));
+        const int glob_init = (glob_kv_cap > 0)
+            ? def_glob
+            : ((init_glob_ctx > 0) ? std::min(max_ctx, std::max(256, init_glob_ctx)) : std::min(max_ctx, def_glob));
         frnn_cap = std::max(64, r.max_batch + 32);
+        if (glob_kv_cap > 0) {
+            std::fprintf(stderr, "[InkDSpark] global KV capped to %d-token sliding ring (cap=%d, %.1f MiB fixed; STRATA_INK_DSPARK_KV_CAP=0 disables)\n",
+                         glob_kv_cap, glob_init, (double)((size_t)glob_init * kInkKVHeads * kInkHeadDim * 4) / 1048576.0);
+        }
 
         // Pre-check free VRAM so DSpark NEVER crashes with CUDA error 2 (exit 3) on tight 4-16 GB GPUs!
         // Shrink initial global DSpark KV cap (8192 -> 2048 -> 512) before giving up (#6633)!
@@ -1364,7 +1383,7 @@ struct InkDSpark {
             }
             ctx_is_host[il] = false;
             ctx_cap[il] = is_swa_l ? swa_cap : eff_glob_init;
-            if (!is_swa_l && r.kv_vmm && max_ctx > ctx_cap[il]) {
+            if (!is_swa_l && glob_kv_cap == 0 && r.kv_vmm && max_ctx > ctx_cap[il]) {
                 const uint64_t span = (uint64_t)std::max(max_ctx, r.kv_req_ctx) * kInkKVHeads * kInkHeadDim * sizeof(__half);
                 ctx_vmm[il] = ctx_vr_k[il].reserve(span) && ctx_vr_v[il].reserve(span) && ctx_vmm_map(il, ctx_cap[il]);
                 if (ctx_vmm[il]) {
@@ -2043,7 +2062,7 @@ struct InkDSpark {
         const int target = std::min(max_ctx, std::max(needed_pos, ((needed_pos + 8191) / 8192) * 8192));
         bool grew = false;
         for (int il = 0; il < 3; ++il) {
-            if (m.man.c.dspark_is_swa[il] != 0) continue;
+            if (layer_is_ring(il)) continue;
             if (target <= ctx_cap[il]) continue;
             if (ctx_is_host[il]) {
                 // the COMPACT drafter keeps this layer's context in mapped host memory with a fixed capacity: it cannot grow (the code below would cudaFree a mapped
@@ -2123,7 +2142,7 @@ struct InkDSpark {
             desc.k_f16 = d_ctx_k[il];
             desc.v_f16 = d_ctx_v[il];
             desc.cap_pos = ctx_cap[il];
-            desc.is_swa = (m.man.c.dspark_is_swa[il] != 0);
+            desc.is_swa = layer_is_ring(il);
             desc.kv_fmt = 0;
             k_ink_kv_write<<<g, 128, 0, r.st>>>(d_kc_tmp, d_vc_tmp, nullptr, 0, d_pos, desc, M);
         }
@@ -2174,12 +2193,12 @@ struct InkDSpark {
             if (ctx_is_host[il]) {
                 k_dspark_block_attn_batch<<<dim3(kInkKVHeads, 1), 128, 0, r.st>>>(
                     d_q, d_k, d_v, d_ctx_k[il], d_ctx_v[il], nullptr, d_apos,
-                    m.man.c.dspark_is_swa[il] != 0, m.man.c.dspark_swa_win, ctx_cap[il], 1, d_attn_out);
+                    layer_is_ring(il), layer_win(il), ctx_cap[il], 1, d_attn_out);
             } else {
                 // fast only (TC_ATTN): the drafter's global layers read the whole committed context for every block row (4.5 ms a call at 128K, one block per head and row): the
                 // tensor-core kernel in block mode (no bias, no sink, every row sees the whole block) reads each K/V tile once for the 8 rows
                 bool tc_done = false;
-                if (m.man.c.dspark_is_swa[il] == 0 && sm120_cfg(m.primary_gpu).tc_attn && tcattn::force_ref() != 0 && B <= 10 && B <= r.tree_cap) {
+                if (!layer_is_ring(il) && sm120_cfg(m.primary_gpu).tc_attn && tcattn::force_ref() != 0 && B <= 10 && B <= r.tree_cap) {
                     InkKvVisitDesc cd{};
                     cd.k_f16 = const_cast<__half*>(reinterpret_cast<const __half*>(d_ctx_k[il])); cd.v_f16 = const_cast<__half*>(reinterpret_cast<const __half*>(d_ctx_v[il]));
                     cd.cap_pos = ctx_cap[il]; cd.dev_cap = ctx_cap[il]; cd.host_cap = 0; cd.is_swa = false; cd.kv_fmt = 0;
@@ -2190,7 +2209,7 @@ struct InkDSpark {
                 if (!tc_done)
                 k_dspark_block_attn<<<dim3(kInkHeads, B), 128, 0, r.st>>>(
                     d_q, d_k, d_v, d_ctx_k[il], d_ctx_v[il], d_apos,
-                    m.man.c.dspark_is_swa[il] != 0, m.man.c.dspark_swa_win, ctx_cap[il], B, d_attn_out);
+                    layer_is_ring(il), layer_win(il), ctx_cap[il], B, d_attn_out);
             }
             dspark_linear_b8(p + ".self_attn.o_proj.weight", d_attn_out, d_proj, B, false);
             k_ink_add<<<(B * kInkHidden + 255) / 256, 256, 0, r.st>>>(d_cur, d_cur, d_proj, B * kInkHidden);
