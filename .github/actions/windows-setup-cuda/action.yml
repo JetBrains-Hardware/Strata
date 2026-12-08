@@ -1,0 +1,181 @@
+name: "Windows - Setup CUDA Toolkit"
+description: "Install CUDA Toolkit 13.5 for Windows x64 from NVIDIA redistributable archives"
+inputs:
+  cuda_version:
+    description: "CUDA toolkit version (supported: 13.5)"
+    required: false
+    default: "13.5"
+  cuda_arch:
+    description: "CUDA target architecture (supported: x64)"
+    required: false
+    default: "x64"
+
+runs:
+  using: "composite"
+  steps:
+    - name: Install CUDA Toolkit 13.5 (x64)
+      shell: pwsh
+      env:
+        INPUT_CUDA_VERSION: ${{ inputs.cuda_version }}
+        INPUT_CUDA_ARCH: ${{ inputs.cuda_arch }}
+      run: |
+        Set-StrictMode -Version Latest
+        $ErrorActionPreference = 'Stop'
+
+        $cudaVersion = ([string]$env:INPUT_CUDA_VERSION).Trim()
+        $cudaArch = ([string]$env:INPUT_CUDA_ARCH).Trim().ToLowerInvariant()
+        if ($cudaVersion -ne '13.5' -or $cudaArch -ne 'x64') {
+          throw "Unsupported CUDA setup request: cuda_version='$cudaVersion', cuda_arch='$cudaArch'. Only cuda_version='13.5' and cuda_arch='x64' are supported."
+        }
+
+        function Test-Cuda135Install {
+          param([Parameter(Mandatory = $true)][string]$Root)
+          $nvcc = Join-Path $Root 'bin\nvcc.exe'
+          if (-not (Test-Path -LiteralPath $nvcc -PathType Leaf)) {
+            return $false
+          }
+          $prevEap = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          try {
+            $verOut = (& $nvcc --version 2>&1) -join "`n"
+            $exitCode = $LASTEXITCODE
+          } finally {
+            $ErrorActionPreference = $prevEap
+          }
+          if ($exitCode -ne 0 -or $verOut -notmatch 'release\s+13\.5\b') {
+            return $false
+          }
+          foreach ($hdr in @('include\cuda_runtime.h', 'include\cublas_v2.h', 'include\nvml.h')) {
+            if (-not (Test-Path -LiteralPath (Join-Path $Root $hdr) -PathType Leaf)) {
+              return $false
+            }
+          }
+          $dllDirs = @((Join-Path $Root 'bin\x64'), (Join-Path $Root 'bin'))
+          foreach ($dll in @('cudart64_13.dll', 'cublas64_13.dll', 'cublasLt64_13.dll')) {
+            $found = $false
+            foreach ($dir in $dllDirs) {
+              if (Test-Path -LiteralPath (Join-Path $dir $dll) -PathType Leaf) {
+                $found = $true
+                break
+              }
+            }
+            if (-not $found) {
+              return $false
+            }
+          }
+          return $true
+        }
+
+        $cudaRoot = 'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.5'
+        $existingCandidate = $null
+        if (-not [string]::IsNullOrWhiteSpace($env:CUDA_PATH_V13_5) -and (Test-Cuda135Install -Root $env:CUDA_PATH_V13_5)) {
+          $existingCandidate = $env:CUDA_PATH_V13_5
+        } elseif (Test-Cuda135Install -Root $cudaRoot) {
+          $existingCandidate = $cudaRoot
+        }
+
+        if ($null -ne $existingCandidate) {
+          $cudaRoot = $existingCandidate
+          Write-Host "Reusing existing CUDA 13.5 installation at: $cudaRoot"
+        } else {
+          New-Item -ItemType Directory -Force -Path $cudaRoot | Out-Null
+
+          # Exact NVIDIA redistrib archive URLs mirroring JetBrains-Hardware/llama.cpp
+          $urls = @(
+            'https://developer.download.nvidia.com/compute/cuda/redist/cuda_crt/windows-x86_64/cuda_crt-windows-x86_64-13.5.37-archive.zip'
+            'https://developer.download.nvidia.com/compute/cuda/redist/cuda_cudart/windows-x86_64/cuda_cudart-windows-x86_64-13.5.37-archive.zip'
+            'https://developer.download.nvidia.com/compute/cuda/redist/cuda_nvcc/windows-x86_64/cuda_nvcc-windows-x86_64-13.5.37-archive.zip'
+            'https://developer.download.nvidia.com/compute/cuda/redist/cuda_nvrtc/windows-x86_64/cuda_nvrtc-windows-x86_64-13.5.37-archive.zip'
+            'https://developer.download.nvidia.com/compute/cuda/redist/libcublas/windows-x86_64/libcublas-windows-x86_64-13.10.0.20-archive.zip'
+            'https://developer.download.nvidia.com/compute/cuda/redist/libnvvm/windows-x86_64/libnvvm-windows-x86_64-13.5.37-archive.zip'
+            'https://developer.download.nvidia.com/compute/cuda/redist/cuda_nvtx/windows-x86_64/cuda_nvtx-windows-x86_64-13.5.25-archive.zip'
+            'https://developer.download.nvidia.com/compute/cuda/redist/cuda_profiler_api/windows-x86_64/cuda_profiler_api-windows-x86_64-13.5.25-archive.zip'
+            'https://developer.download.nvidia.com/compute/cuda/redist/visual_studio_integration/windows-x86_64/visual_studio_integration-windows-x86_64-13.5.25-archive.zip'
+            'https://developer.download.nvidia.com/compute/cuda/redist/cccl/windows-x86_64/cccl-windows-x86_64-13.3.5.0.6-archive.zip'
+            'https://developer.download.nvidia.com/compute/cuda/redist/cuda_nvml_dev/windows-x86_64/cuda_nvml_dev-windows-x86_64-13.5.37-archive.zip'
+          )
+
+          $tempBase = if (-not [string]::IsNullOrWhiteSpace($env:RUNNER_TEMP)) { $env:RUNNER_TEMP } else { [System.IO.Path]::GetTempPath() }
+          $workDir = Join-Path $tempBase ("cuda-13.5-setup-" + [System.Guid]::NewGuid().ToString('N'))
+          $downloadDir = Join-Path $workDir 'downloads'
+          $extractRoot = Join-Path $workDir 'extract'
+          New-Item -ItemType Directory -Force -Path $downloadDir, $extractRoot | Out-Null
+
+          $sevenZip = Get-Command -Name '7z' -ErrorAction SilentlyContinue
+          $tarCmd = Get-Command -Name 'tar.exe' -ErrorAction SilentlyContinue
+
+          try {
+            foreach ($url in $urls) {
+              $fileName = [System.IO.Path]::GetFileName(([System.Uri]$url).AbsolutePath)
+              $archiveStem = [System.IO.Path]::GetFileNameWithoutExtension($fileName)
+              $zipPath = Join-Path $downloadDir $fileName
+              $extractDir = Join-Path $extractRoot $archiveStem
+              New-Item -ItemType Directory -Force -Path $extractDir | Out-Null
+
+              Write-Host "Downloading $fileName ..."
+              & curl.exe -fsSL --retry 3 --retry-delay 5 -o $zipPath $url
+              if ($LASTEXITCODE -ne 0) {
+                throw "curl.exe failed with exit code $LASTEXITCODE downloading $url"
+              }
+
+              Write-Host "Extracting $fileName ..."
+              if ($null -ne $sevenZip) {
+                & $sevenZip.Source x -y "-o$extractDir" $zipPath | Out-Null
+                if ($LASTEXITCODE -ne 0) {
+                  throw "7z failed with exit code $LASTEXITCODE extracting $zipPath"
+                }
+              } elseif ($null -ne $tarCmd) {
+                & $tarCmd.Source -xf $zipPath -C $extractDir
+                if ($LASTEXITCODE -ne 0) {
+                  throw "tar.exe failed with exit code $LASTEXITCODE extracting $zipPath"
+                }
+              } else {
+                Expand-Archive -LiteralPath $zipPath -DestinationPath $extractDir -Force
+              }
+
+              $innerDir = Join-Path $extractDir $archiveStem
+              if (Test-Path -LiteralPath $innerDir -PathType Container) {
+                $srcDir = $innerDir
+              } else {
+                $topDirs = @(Get-ChildItem -LiteralPath $extractDir -Directory)
+                $topFiles = @(Get-ChildItem -LiteralPath $extractDir -File)
+                if ($topDirs.Count -eq 1 -and $topFiles.Count -eq 0) {
+                  $srcDir = $topDirs[0].FullName
+                } else {
+                  $srcDir = $extractDir
+                }
+              }
+
+              & robocopy.exe $srcDir $cudaRoot /E /R:3 /W:2 /NFL /NDL /NJH /NJS /NC /NS /NP | Out-Null
+              if ($LASTEXITCODE -ge 8) {
+                throw "robocopy.exe failed with exit code $LASTEXITCODE copying $srcDir to $cudaRoot"
+              }
+
+              Remove-Item -LiteralPath $zipPath -Force -ErrorAction SilentlyContinue
+              Remove-Item -LiteralPath $extractDir -Recurse -Force -ErrorAction SilentlyContinue
+            }
+          } finally {
+            Remove-Item -LiteralPath $workDir -Recurse -Force -ErrorAction SilentlyContinue
+          }
+
+          if (-not (Test-Cuda135Install -Root $cudaRoot)) {
+            throw "CUDA 13.5 installation verification failed under '$cudaRoot'."
+          }
+        }
+
+        Write-Host "Verifying nvcc in $cudaRoot ..."
+        & (Join-Path $cudaRoot 'bin\nvcc.exe') --version
+        if ($LASTEXITCODE -ne 0) {
+          throw "nvcc.exe --version failed with exit code $LASTEXITCODE"
+        }
+
+        $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+        [System.IO.File]::AppendAllText($env:GITHUB_ENV, "CUDA_PATH=$cudaRoot`n", $utf8NoBom)
+        [System.IO.File]::AppendAllText($env:GITHUB_ENV, "CUDA_PATH_V13_5=$cudaRoot`n", $utf8NoBom)
+
+        foreach ($binSub in @('bin', 'bin\x64')) {
+          $binPath = Join-Path $cudaRoot $binSub
+          if (Test-Path -LiteralPath $binPath -PathType Container) {
+            [System.IO.File]::AppendAllText($env:GITHUB_PATH, "$binPath`n", $utf8NoBom)
+          }
+        }

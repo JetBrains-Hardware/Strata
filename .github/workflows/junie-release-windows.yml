@@ -1,0 +1,307 @@
+name: Junie Windows CUDA Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      archs:
+        description: "CUDA SM architectures (semicolon-separated, e.g. 75;80;86;89;120)"
+        required: false
+        default: "75;80;86;89;120"
+        type: string
+      jobs:
+        description: "Parallel Ninja build jobs (4 is safe for 16 GB hosted runners; self-hosted can pass higher)"
+        required: false
+        default: "4"
+        type: string
+      build_id:
+        description: "Optional build identifier (defaults to git describe --tags --always --dirty)"
+        required: false
+        default: ""
+        type: string
+      skip_vision:
+        description: "Skip building and packaging strata-vision.exe"
+        required: false
+        default: false
+        type: boolean
+      publish_release:
+        description: "Create a GitHub release from the built artifacts"
+        required: false
+        default: false
+        type: boolean
+      release_tag:
+        description: "Optional explicit GitHub release tag (when publish_release is true; otherwise derived from build-summary.json)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  windows-cuda:
+    name: windows-cuda (13.5, x64)
+    runs-on: ${{ vars.RUNNER_WIN_X64 || 'windows-2022' }}
+    timeout-minutes: 360
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run junie build & server unit tests
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          & python -m unittest discover -s tools/junie -p "test_*.py" -v
+          if ($LASTEXITCODE -ne 0) {
+            throw "Unit tests failed with exit code $LASTEXITCODE"
+          }
+
+      - name: Setup CUDA Toolkit 13.5
+        uses: ./.github/actions/windows-setup-cuda
+        with:
+          cuda_version: "13.5"
+          cuda_arch: "x64"
+
+      - name: Ensure Ninja is installed
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          if (Get-Command -Name 'ninja' -ErrorAction SilentlyContinue) {
+            & ninja --version
+            if ($LASTEXITCODE -eq 0) {
+              Write-Host "Ninja is already installed."
+              exit 0
+            }
+          }
+          Write-Host "Installing Ninja via Chocolatey..."
+          & choco install ninja -y --no-progress
+          if ($LASTEXITCODE -ne 0) {
+            throw "choco install ninja failed with exit code $LASTEXITCODE"
+          }
+          $chocoBin = Join-Path $env:ProgramData 'chocolatey\bin'
+          if (Test-Path -LiteralPath $chocoBin -PathType Container) {
+            $env:PATH = "$chocoBin;$env:PATH"
+            $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+            [System.IO.File]::AppendAllText($env:GITHUB_PATH, "$chocoBin`n", $utf8NoBom)
+          }
+          & ninja --version
+          if ($LASTEXITCODE -ne 0) {
+            throw "ninja --version failed after installation with exit code $LASTEXITCODE"
+          }
+
+      # Note on ccache + MSVC /Z7:
+      # When -UseCcache is passed, tools/junie/build_windows_cuda.py configures engine/ with
+      # -DSTRATA_KEEP_SYMBOLS=ON so engine/cmake/strata_symbols.cmake emits /Z7 (embedded debug
+      # info) instead of /Zi (shared PDB), enabling ccache hits for MSVC host C++ TUs as well as
+      # .cu device compilations, strata-inkling, and strata-vision targets.
+      - name: Setup ccache
+        uses: ggml-org/ccache-action@v1.2.24
+        with:
+          key: junie-win-cuda-13.5-x64
+          evict-old-files: 1d
+          max-size: "3G"
+
+      - name: Build Windows x64 CUDA artifacts
+        shell: pwsh
+        env:
+          INPUT_ARCHS: ${{ inputs.archs }}
+          INPUT_JOBS: ${{ inputs.jobs }}
+          INPUT_BUILD_ID: ${{ inputs.build_id }}
+          INPUT_SKIP_VISION: ${{ inputs.skip_vision }}
+          CCACHE_SLOPPINESS: time_macros
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+
+          $archs = if ([string]::IsNullOrWhiteSpace($env:INPUT_ARCHS)) { '75;80;86;89;120' } else { $env:INPUT_ARCHS.Trim() }
+          $jobsRaw = if ([string]::IsNullOrWhiteSpace($env:INPUT_JOBS)) { '4' } else { $env:INPUT_JOBS.Trim() }
+          $jobs = 0
+          if (-not [int]::TryParse($jobsRaw, [ref]$jobs) -or $jobs -lt 1) {
+            throw "Invalid jobs input '$jobsRaw': expected a positive integer."
+          }
+
+          $buildArgs = @{
+            CudaVersion   = '13.5'
+            Archs         = $archs
+            Jobs          = $jobs
+            OutDir        = 'dist'
+            SummaryJson   = 'dist\build-summary.json'
+            SkipSmokeTest = $true
+          }
+          if (-not [string]::IsNullOrWhiteSpace($env:INPUT_BUILD_ID)) {
+            $buildArgs['BuildId'] = $env:INPUT_BUILD_ID.Trim()
+          }
+          if ($env:INPUT_SKIP_VISION -eq 'true') {
+            $buildArgs['SkipVision'] = $true
+          }
+          if (Get-Command -Name 'ccache' -ErrorAction SilentlyContinue) {
+            $buildArgs['UseCcache'] = $true
+          }
+
+          & .\tools\junie\build_windows_cuda.ps1 @buildArgs
+          if ($LASTEXITCODE -ne 0) {
+            throw "build_windows_cuda.ps1 failed with exit code $LASTEXITCODE"
+          }
+
+      - name: Print build summary
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          if (-not (Test-Path -LiteralPath 'dist\build-summary.json' -PathType Leaf)) {
+            throw 'dist\build-summary.json was not produced.'
+          }
+          Get-Content -LiteralPath 'dist\build-summary.json' -Raw
+          Write-Host ''
+          Write-Host 'Packaged artifacts:'
+          Get-ChildItem -LiteralPath 'dist' | Format-Table Name, Length -AutoSize
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: junie-win-cuda-13.5-x64
+          path: |
+            dist/*.zip
+            dist/*.sha256
+            dist/build-summary.json
+          if-no-files-found: error
+          retention-days: 30
+
+  publish-release:
+    name: publish-release
+    needs: [windows-cuda]
+    if: ${{ inputs.publish_release }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: junie-win-cuda-13.5-x64
+          path: dist
+
+      - name: Verify SHA-256 checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! -f dist/build-summary.json ]]; then
+            echo "::error::Missing dist/build-summary.json"
+            exit 1
+          fi
+          cd dist
+          shopt -s nullglob
+          zip_files=(*.zip)
+          sha_files=(*.sha256)
+          if [[ ${#zip_files[@]} -eq 0 || ${#sha_files[@]} -eq 0 ]]; then
+            echo "::error::Expected .zip and .sha256 artifacts in dist/"
+            exit 1
+          fi
+          for zip_file in "${zip_files[@]}"; do
+            if [[ ! -f "${zip_file}.sha256" ]]; then
+              echo "::error::Missing checksum file for ${zip_file}"
+              exit 1
+            fi
+          done
+          for sha_file in "${sha_files[@]}"; do
+            # Normalize Windows CRLF line endings so GNU sha256sum -c works cleanly on Linux.
+            sed -i 's/\r$//' "${sha_file}"
+            echo "Verifying ${sha_file}..."
+            sha256sum -c "${sha_file}"
+          done
+
+      - name: Derive release tag and notes
+        id: meta
+        shell: bash
+        env:
+          INPUT_RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          from pathlib import Path
+
+          summary = json.loads(Path("dist/build-summary.json").read_text(encoding="utf-8"))
+          build_id = str(summary.get("build_id") or "").strip()
+          explicit_tag = os.environ.get("INPUT_RELEASE_TAG", "").strip()
+
+          if explicit_tag:
+              tag = explicit_tag
+          else:
+              if not build_id:
+                  raise SystemExit("build-summary.json is missing build_id and release_tag was not provided")
+              tag = build_id if build_id.startswith("junie-") else f"junie-{build_id}"
+
+          if (
+              not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]{0,127}", tag)
+              or ".." in tag
+              or "//" in tag
+              or "/." in tag
+              or tag.endswith("/")
+              or tag.endswith(".")
+              or tag.endswith(".lock")
+          ):
+              raise SystemExit(f"Invalid release tag {tag!r}")
+
+          github_output = Path(os.environ["GITHUB_OUTPUT"])
+          with github_output.open("a", encoding="utf-8") as fh:
+              fh.write(f"tag={tag}\n")
+
+          binaries = ", ".join(f"`{b}`" for b in summary.get("binaries", []))
+          lines = [
+              f"## Strata Junie Windows x64 CUDA {summary.get('cuda_version', '13.5')}",
+              "",
+              f"- **Build ID:** `{build_id}`",
+              f"- **Git SHA:** `{summary.get('git_sha', 'unknown')}`",
+              f"- **Engine version:** `{summary.get('engine_version', 'unknown')}`",
+              f"- **Inkling version:** `{summary.get('inkling_version', 'unknown')}`",
+              f"- **CUDA architectures:** `{summary.get('cuda_archs', 'unknown')}`",
+              f"- **Binaries:** {binaries}",
+              "",
+              "### SHA-256 Checksums",
+              "",
+              "```text",
+          ]
+          for sha_file in sorted(Path("dist").glob("*.sha256")):
+              lines.append(sha_file.read_text(encoding="utf-8").strip())
+          lines.append("```")
+          Path("release-notes.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+          print(f"Derived release tag: {tag}")
+          PY
+
+      - name: Publish GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          TARGET_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          assets=(dist/*.zip dist/*.sha256 dist/build-summary.json)
+          if [[ ${#assets[@]} -eq 0 ]]; then
+            echo "::error::No release assets found in dist/"
+            exit 1
+          fi
+          gh release create "$RELEASE_TAG" \
+            --repo "$GH_REPO" \
+            --target "$TARGET_SHA" \
+            --title "Strata Junie Windows CUDA 13.5 ($RELEASE_TAG)" \
+            --notes-file release-notes.md \
+            --prerelease \
+            "${assets[@]}"
