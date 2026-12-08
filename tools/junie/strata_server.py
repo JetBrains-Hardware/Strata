@@ -50,6 +50,10 @@ QWEN4_PROFILE_FILES = ("expert-profile-40x256.bin", "profile.bin")
 QWEN4_MTP_DIRS = ("mtp-rt", "mtp-rt-blk40")
 QWEN4_DEFAULT_SPEC_K = 3
 QWEN4_VISION_MAX_TOKENS = 300
+OPENAI_INPUT_TOKENS_PATH = "/v1/chat/completions/input_tokens"
+OPENAI_INPUT_TOKENS_ALIASES = {
+    "/v1/v1/chat/completions/input_tokens": OPENAI_INPUT_TOKENS_PATH,
+}
 
 # Canonical KV cache values verified against engine/src/inkling2/ink_main.cpp
 # (auto, fp8, fp16, k8v8, k8v4) and engine/src/program/generate.cpp
@@ -1017,19 +1021,131 @@ def build_server_argv(
     return argv
 
 
+def wrap_make_handler(
+    orig_make_handler: Callable[[Any], type],
+    serve_module: Any,
+) -> Callable[[Any], type]:
+    """Wrap `serve.server.make_handler(svc)` so the returned HTTP handler also serves
+    `POST /v1/chat/completions/input_tokens` (and `/v1/v1/chat/completions/input_tokens`)
+    without modifying `serve.server`."""
+    def wrapped_make_handler(svc: Any):
+        base_handler = orig_make_handler(svc)
+
+        class StrataInputTokensHandler(base_handler):
+            def do_POST(self):
+                raw_path = self.path.split("?")[0].rstrip("/")
+                v1_aliases = getattr(serve_module, "V1_V1_ALIASES", {})
+                path = v1_aliases.get(raw_path, OPENAI_INPUT_TOKENS_ALIASES.get(raw_path, raw_path))
+                if path != OPENAI_INPUT_TOKENS_PATH:
+                    return super().do_POST()
+                try:
+                    self._post_openai_input_tokens()
+                except serve_module.BadBody as exc:
+                    self._json(exc.status, {"error": {"type": "invalid_request_error", "message": str(exc)}})
+
+            def _post_openai_input_tokens(self):
+                if not self._authorized():
+                    return
+                if self._foreign_page():
+                    return
+                try:
+                    req = json.loads(self._body() or b"{}")
+                    if not isinstance(req, dict):
+                        raise ValueError("send a JSON object")
+                    self._openai_input_tokens(req)
+                except ValueError as exc:
+                    print(f"[strata] 400 invalid request: {exc}", flush=True)
+                    self._json(400, {"error": {"type": "invalid_request_error", "message": str(exc)}})
+                except (TypeError, KeyError, AttributeError, IndexError, UnicodeError) as exc:
+                    if getattr(self, "answer_started", False):
+                        raise
+                    import traceback
+                    print(
+                        f"[strata] 400 malformed request ({type(exc).__name__}: {exc}):\n"
+                        + traceback.format_exc(),
+                        flush=True,
+                    )
+                    self._json(
+                        400,
+                        {
+                            "error": {
+                                "type": "invalid_request_error",
+                                "message": f"the request is malformed ({type(exc).__name__}: {exc})",
+                            }
+                        },
+                    )
+                except (ConnectionError, TimeoutError):
+                    self._note(outcome="disconnected")
+                    raise
+                except serve_module.BadBody:
+                    raise
+                except Exception as exc:
+                    if getattr(self, "answer_started", False):
+                        raise
+                    import traceback
+                    print(
+                        f"[strata] 500 internal error ({type(exc).__name__}: {exc}):\n"
+                        + traceback.format_exc(),
+                        flush=True,
+                    )
+                    self._note(error=f"{type(exc).__name__}: {exc}")
+                    self._json(
+                        500,
+                        {
+                            "error": {
+                                "type": "server_error",
+                                "message": f"internal server error ({type(exc).__name__}: {exc})",
+                            }
+                        },
+                    )
+
+            def _openai_input_tokens(self, req: dict[str, Any]) -> None:
+                req = svc.with_shared(req, "openai")
+                messages, tools, kw = serve_module.openai_to_messages(req)
+                serve_module.require_messages(messages)
+                self._no_local_images(messages)
+                if serve_module.tool_choice_of(req.get("tool_choice"))[0] == "none":
+                    tools = None
+                messages, _validator = serve_module.prepare_format(
+                    req.get("response_format"),
+                    messages,
+                    with_tools=bool(tools),
+                )
+                serve_module.stop_strings(req)
+                serve_module.check_request_sampling(req)
+                prompt_ids = svc.encode_prompt(messages, tools, kw, store=False)
+                self._json(200, {"input_tokens": len(prompt_ids)})
+
+        return StrataInputTokensHandler
+
+    return wrapped_make_handler
+
+
 def _invoke_server_main(
     server_main: Callable[[list[str]], int],
     server_argv: list[str],
     *,
     no_api_key: bool,
+    serve_module: Any = None,
 ) -> int:
-    """Invoke `serve.server.main`, temporarily clearing an empty `STRATA_API_KEY` env var when `--no-api-key` is active."""
+    """Invoke `serve.server.main`, temporarily wrapping `serve.server.make_handler` for
+    `POST /v1/chat/completions/input_tokens` and clearing an empty `STRATA_API_KEY` env var
+    when `--no-api-key` is active."""
     saved_empty_key: str | None = None
     if no_api_key and "STRATA_API_KEY" in os.environ and not os.environ["STRATA_API_KEY"].strip():
         saved_empty_key = os.environ.pop("STRATA_API_KEY")
+
+    target_mod = serve_module if serve_module is not None else sys.modules.get("serve.server")
+    orig_make_handler = getattr(target_mod, "make_handler", None) if target_mod is not None else None
+    patched = orig_make_handler is not None
+    if patched:
+        target_mod.make_handler = wrap_make_handler(orig_make_handler, target_mod)
+
     try:
         return int(server_main(server_argv) or 0)
     finally:
+        if patched:
+            target_mod.make_handler = orig_make_handler
         if saved_empty_key is not None:
             os.environ["STRATA_API_KEY"] = saved_empty_key
 
@@ -1198,11 +1314,17 @@ def main(
                 print(json.dumps(data, indent=2))
                 return 0
             server_argv = build_server_argv(cfg_path, args, environ=environ)
+            serve_server = None
             if server_main is None:
                 ensure_import_paths(layout.server_root)
                 from serve import server as serve_server
                 server_main = serve_server.main
-            return _invoke_server_main(server_main, server_argv, no_api_key=bool(args.no_api_key))
+            return _invoke_server_main(
+                server_main,
+                server_argv,
+                no_api_key=bool(args.no_api_key),
+                serve_module=serve_server,
+            )
 
         if not args.model:
             raise ConfigError("Either --model PATH or --config PATH is required (or pass --version)")
@@ -1237,11 +1359,17 @@ def main(
                 json.dump(cfg, fh, indent=2)
 
             server_argv = build_server_argv(tmp_cfg_path, args, environ=environ)
+            serve_server = None
             if server_main is None:
                 ensure_import_paths(layout.server_root)
                 from serve import server as serve_server
                 server_main = serve_server.main
-            return _invoke_server_main(server_main, server_argv, no_api_key=bool(args.no_api_key))
+            return _invoke_server_main(
+                server_main,
+                server_argv,
+                no_api_key=bool(args.no_api_key),
+                serve_module=serve_server,
+            )
         finally:
             if tmp_cfg_path is not None:
                 shared_settings_path = Path(str(tmp_cfg_path.with_suffix("")) + ".shared-settings.json")

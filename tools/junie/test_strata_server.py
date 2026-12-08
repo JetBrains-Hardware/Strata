@@ -1,6 +1,8 @@
 """Unit tests for tools/junie/strata_server.py."""
 from __future__ import annotations
 
+import http.client
+import importlib.util
 import io
 import json
 import os
@@ -8,8 +10,11 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
+import types
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from http.server import ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -923,6 +928,425 @@ class TestServerForwardingAndCleanup(unittest.TestCase):
                 )
             self.assertEqual(rc, 0)
             self.assertEqual(seen_cfg["tokenizer"], str(explicit_tok.resolve()))
+
+
+def _import_real_serve_server():
+    """Import real `serve.server` from `terminal/`, stubbing only missing optional
+    third-party packages (jinja2/regex/numpy) when running in a stdlib-only interpreter."""
+    strata_server.ensure_import_paths(REPO_ROOT / "terminal")
+    if importlib.util.find_spec("jinja2") is None and "jinja2" not in sys.modules:
+        j = types.ModuleType("jinja2")
+        j.__path__ = []
+        jexc = types.ModuleType("jinja2.exceptions")
+        jexc.TemplateError = type("TemplateError", (Exception,), {})
+        jexc.UndefinedError = type("UndefinedError", (jexc.TemplateError,), {})
+        j.exceptions = jexc
+        j.TemplateError = jexc.TemplateError
+        j.UndefinedError = jexc.UndefinedError
+        j.StrictUndefined = object
+        je = types.ModuleType("jinja2.ext")
+        je.Extension = object
+        js = types.ModuleType("jinja2.sandbox")
+        js.ImmutableSandboxedEnvironment = object
+        j.ext = je
+        j.sandbox = js
+        for name, mod in (
+            ("jinja2", j),
+            ("jinja2.exceptions", jexc),
+            ("jinja2.ext", je),
+            ("jinja2.sandbox", js),
+        ):
+            sys.modules[name] = mod
+    if importlib.util.find_spec("regex") is None and "regex" not in sys.modules:
+        r = types.ModuleType("regex")
+        r.compile = lambda pat, *a, **kw: pat
+        sys.modules["regex"] = r
+    if importlib.util.find_spec("numpy") is None and "numpy" not in sys.modules:
+        sys.modules["numpy"] = types.ModuleType("numpy")
+    from serve import server as serve_server
+    return serve_server
+
+
+class _DeterministicTemplate:
+    """Minimal ChatTemplate stand-in that deterministically reflects messages, tools, and kwargs."""
+
+    def render(self, messages, tools=None, add_generation_prompt=True, **kwargs) -> str:
+        payload = {
+            "messages": messages,
+            "tools": tools,
+            "add_generation_prompt": add_generation_prompt,
+            "kwargs": kwargs,
+        }
+        return json.dumps(payload, sort_keys=True, ensure_ascii=False)
+
+
+class TestOpenAIInputTokensEndpoint(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.serve_server = _import_real_serve_server()
+
+    def _make_service(self, *, api_key: str = "", config_effort: str | None = None, cors_origins: list[str] | None = None):
+        S = self.serve_server
+        tok = S.ByteTokenizer()
+        engine = S.MockEngine(tok, ["Thinking.</think>\n\nHello from mock."])
+        svc = S.Service(engine, tok, _DeterministicTemplate(), model_name="test-model")
+        svc.api_key = api_key
+        svc.config_effort = config_effort
+        if cors_origins is not None:
+            svc.cors_origins = list(cors_origins)
+        return svc
+
+    @contextmanager
+    def _running_server(self, handler_cls):
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield httpd.server_address[1]
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            thread.join(timeout=5)
+
+    def _request(
+        self,
+        port: int,
+        method: str,
+        path: str,
+        body: bytes | dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> tuple[int, dict[str, str], dict[str, Any] | bytes]:
+        req_headers = {"Host": f"127.0.0.1:{port}"}
+        if isinstance(body, dict):
+            raw = json.dumps(body).encode("utf-8")
+            req_headers.setdefault("Content-Type", "application/json")
+        else:
+            raw = body
+        if headers:
+            req_headers.update(headers)
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+        try:
+            conn.request(method, path, body=raw, headers=req_headers)
+            resp = conn.getresponse()
+            data = resp.read()
+            resp_headers = {k.lower(): v for k, v in resp.getheaders()}
+            parsed: dict[str, Any] | bytes
+            try:
+                parsed = json.loads(data.decode("utf-8")) if data else {}
+            except ValueError:
+                parsed = data
+            return resp.status, resp_headers, parsed
+        finally:
+            conn.close()
+
+    def test_input_tokens_basic_tools_reasoning_and_no_load(self):
+        S = self.serve_server
+        svc = self._make_service(config_effort="high")
+        svc.load = mock.Mock(side_effect=AssertionError("svc.load() must not be called for input_tokens"))
+
+        calls: list[dict[str, Any]] = []
+        orig_encode_prompt = svc.encode_prompt
+
+        def spy_encode_prompt(messages, tools, kwargs, store: bool = True):
+            ids = orig_encode_prompt(messages, tools, kwargs, store=store)
+            calls.append({"messages": messages, "tools": tools, "kwargs": dict(kwargs), "store": store, "n": len(ids)})
+            return ids
+
+        svc.encode_prompt = spy_encode_prompt
+        wrapped = strata_server.wrap_make_handler(S.make_handler, S)
+
+        with self._running_server(wrapped(svc)) as port:
+            # 1) Basic OpenAI messages (also inherits svc.config_effort="high" via with_shared)
+            base_req = {"model": "test-model", "messages": [{"role": "user", "content": "Hello world"}]}
+            status, _, data = self._request(port, "POST", "/v1/chat/completions/input_tokens", base_req)
+            self.assertEqual(status, 200, data)
+            self.assertEqual(set(data.keys()), {"input_tokens"})
+            self.assertIsInstance(data["input_tokens"], int)
+            self.assertEqual(data["input_tokens"], calls[-1]["n"])
+            self.assertIs(calls[-1]["store"], False)
+            _, _, expected_base_kw = S.openai_to_messages(svc.with_shared(base_req, "openai"))
+            self.assertEqual(calls[-1]["kwargs"], expected_base_kw)
+            self.assertEqual(calls[-1]["kwargs"].get("reasoning_effort"), "xhigh")
+            base_tokens = data["input_tokens"]
+
+            # 2) /v1/v1 alias and query string return identical count
+            status_alias, _, data_alias = self._request(
+                port,
+                "POST",
+                "/v1/v1/chat/completions/input_tokens?beta=true",
+                base_req,
+            )
+            self.assertEqual(status_alias, 200, data_alias)
+            self.assertEqual(data_alias, {"input_tokens": base_tokens})
+            self.assertIs(calls[-1]["store"], False)
+
+            # 3) Tools increase token count; tool_choice="none" removes tools like _openai
+            tools = [
+                {
+                    "type": "function",
+                    "function": {
+                        "name": "read_file",
+                        "description": "Read a file from disk",
+                        "parameters": {"type": "object", "properties": {"path": {"type": "string"}}},
+                    },
+                }
+            ]
+            status_t, _, data_t = self._request(
+                port,
+                "POST",
+                "/v1/chat/completions/input_tokens",
+                {**base_req, "tools": tools},
+            )
+            self.assertEqual(status_t, 200, data_t)
+            self.assertGreater(data_t["input_tokens"], base_tokens)
+            self.assertIsNotNone(calls[-1]["tools"])
+            self.assertIs(calls[-1]["store"], False)
+
+            status_tn, _, data_tn = self._request(
+                port,
+                "POST",
+                "/v1/chat/completions/input_tokens",
+                {**base_req, "tools": tools, "tool_choice": "none"},
+            )
+            self.assertEqual(status_tn, 200, data_tn)
+            self.assertEqual(data_tn["input_tokens"], base_tokens)
+            self.assertIsNone(calls[-1]["tools"])
+
+            # 4) Explicit reasoning_effort overrides shared config_effort
+            status_re, _, data_re = self._request(
+                port,
+                "POST",
+                "/v1/chat/completions/input_tokens",
+                {**base_req, "reasoning_effort": "low"},
+            )
+            self.assertEqual(status_re, 200, data_re)
+            self.assertEqual(calls[-1]["kwargs"].get("reasoning_effort"), "low")
+            self.assertEqual(data_re["input_tokens"], calls[-1]["n"])
+
+            # 5) chat_template_kwargs.enable_thinking=False disables thinking (same as _openai)
+            status_ctk, _, data_ctk = self._request(
+                port,
+                "POST",
+                "/v1/chat/completions/input_tokens",
+                {**base_req, "chat_template_kwargs": {"enable_thinking": False}},
+            )
+            self.assertEqual(status_ctk, 200, data_ctk)
+            self.assertEqual(calls[-1]["kwargs"], {"enable_thinking": False})
+            self.assertEqual(data_ctk["input_tokens"], calls[-1]["n"])
+
+            # 6) Top-level enable_thinking matches _openai (ignored; shared config_effort applies)
+            top_req = {**base_req, "enable_thinking": False}
+            status_top, _, data_top = self._request(
+                port,
+                "POST",
+                "/v1/chat/completions/input_tokens",
+                top_req,
+            )
+            self.assertEqual(status_top, 200, data_top)
+            expected_req = svc.with_shared(top_req, "openai")
+            exp_msgs, exp_tools, exp_kw = S.openai_to_messages(expected_req)
+            self.assertEqual(calls[-1]["kwargs"], exp_kw)
+            self.assertEqual(data_top["input_tokens"], len(orig_encode_prompt(exp_msgs, exp_tools, exp_kw, store=False)))
+
+            # 7) response_format json_object injects format directive just like _openai
+            status_rf, _, data_rf = self._request(
+                port,
+                "POST",
+                "/v1/chat/completions/input_tokens",
+                {**base_req, "response_format": {"type": "json_object"}},
+            )
+            self.assertEqual(status_rf, 200, data_rf)
+            self.assertGreater(data_rf["input_tokens"], base_tokens)
+
+        svc.load.assert_not_called()
+
+    def test_input_tokens_validation_errors(self):
+        S = self.serve_server
+        svc = self._make_service()
+        wrapped = strata_server.wrap_make_handler(S.make_handler, S)
+
+        with self._running_server(wrapped(svc)) as port:
+            bad_cases: list[tuple[str, bytes | dict[str, Any]]] = [
+                ("empty_messages", {"messages": []}),
+                ("missing_messages", {}),
+                ("non_list_messages", {"messages": 5}),
+                ("bad_chat_template_kwargs", {"messages": [{"role": "user", "content": "hi"}], "chat_template_kwargs": "bad"}),
+                ("bad_stop", {"messages": [{"role": "user", "content": "hi"}], "stop": 123}),
+                ("bad_sampling", {"messages": [{"role": "user", "content": "hi"}], "temperature": "hot"}),
+                ("invalid_json", b"{not-json"),
+                ("non_object_json", b"[]"),
+            ]
+            for label, payload in bad_cases:
+                status, _, data = self._request(
+                    port,
+                    "POST",
+                    "/v1/chat/completions/input_tokens",
+                    payload,
+                    headers={"Content-Type": "application/json"},
+                )
+                self.assertEqual(status, 400, f"{label}: {data}")
+                self.assertEqual(data["error"]["type"], "invalid_request_error", f"{label}: {data}")
+
+            # Oversized body -> 413 via serve.server.BadBody
+            with mock.patch.object(S, "body_limit", return_value=32):
+                st_big, _, d_big = self._request(
+                    port,
+                    "POST",
+                    "/v1/chat/completions/input_tokens",
+                    {"messages": [{"role": "user", "content": "x" * 100}]},
+                )
+                self.assertEqual(st_big, 413, d_big)
+                self.assertEqual(d_big["error"]["type"], "invalid_request_error")
+
+    def test_input_tokens_auth_foreign_page_cors_and_delegation(self):
+        S = self.serve_server
+        req_body = {"model": "test-model", "messages": [{"role": "user", "content": "ping"}]}
+
+        # 1) API key required -> 401 without/wrong key, 200 with Bearer or x-api-key
+        svc_auth = self._make_service(api_key="top-secret")
+        wrapped = strata_server.wrap_make_handler(S.make_handler, S)
+        with self._running_server(wrapped(svc_auth)) as port:
+            st_no, _, d_no = self._request(port, "POST", "/v1/chat/completions/input_tokens", req_body)
+            self.assertEqual(st_no, 401, d_no)
+            self.assertEqual(d_no["error"]["type"], "authentication_error")
+
+            st_bad, _, d_bad = self._request(
+                port,
+                "POST",
+                "/v1/chat/completions/input_tokens",
+                req_body,
+                headers={"Authorization": "Bearer wrong-key"},
+            )
+            self.assertEqual(st_bad, 401, d_bad)
+
+            st_bearer, _, d_bearer = self._request(
+                port,
+                "POST",
+                "/v1/chat/completions/input_tokens",
+                req_body,
+                headers={"Authorization": "Bearer top-secret"},
+            )
+            self.assertEqual(st_bearer, 200, d_bearer)
+            self.assertGreater(d_bearer["input_tokens"], 0)
+
+            st_xkey, _, d_xkey = self._request(
+                port,
+                "POST",
+                "/v1/chat/completions/input_tokens",
+                req_body,
+                headers={"x-api-key": "top-secret"},
+            )
+            self.assertEqual(st_xkey, 200, d_xkey)
+            self.assertEqual(d_xkey, d_bearer)
+
+        # 2) Foreign page check + CORS + delegation of other routes
+        svc_open = self._make_service(cors_origins=["https://allowed.example"])
+        with self._running_server(wrapped(svc_open)) as port:
+            st_evil, _, d_evil = self._request(
+                port,
+                "POST",
+                "/v1/chat/completions/input_tokens",
+                req_body,
+                headers={"Origin": "https://evil.example"},
+            )
+            self.assertEqual(st_evil, 403, d_evil)
+
+            st_opt, h_opt, _ = self._request(
+                port,
+                "OPTIONS",
+                "/v1/chat/completions/input_tokens",
+                headers={"Origin": "https://allowed.example"},
+            )
+            self.assertEqual(st_opt, 204)
+            self.assertEqual(h_opt.get("access-control-allow-origin"), "https://allowed.example")
+
+            st_ct, _, _ = self._request(
+                port,
+                "POST",
+                "/v1/chat/completions/input_tokens",
+                json.dumps(req_body).encode("utf-8"),
+                headers={"Origin": "https://allowed.example", "Content-Type": "text/plain"},
+            )
+            self.assertEqual(st_ct, 415)
+
+            st_ok, h_ok, d_ok = self._request(
+                port,
+                "POST",
+                "/v1/chat/completions/input_tokens",
+                req_body,
+                headers={"Origin": "https://allowed.example"},
+            )
+            self.assertEqual(st_ok, 200, d_ok)
+            self.assertEqual(h_ok.get("access-control-allow-origin"), "https://allowed.example")
+
+            # Other routes delegate unchanged to super().do_POST()
+            st_anth, _, d_anth = self._request(
+                port,
+                "POST",
+                "/v1/messages/count_tokens",
+                {"model": "test-model", "messages": [{"role": "user", "content": "ping"}]},
+            )
+            self.assertEqual(st_anth, 200, d_anth)
+            self.assertIn("input_tokens", d_anth)
+
+            st_chat, _, d_chat = self._request(
+                port,
+                "POST",
+                "/v1/chat/completions",
+                {**req_body, "stream": False},
+            )
+            self.assertEqual(st_chat, 200, d_chat)
+            self.assertEqual(d_chat["choices"][0]["message"]["content"], "Hello from mock.")
+            self.assertEqual(d_chat["usage"]["prompt_tokens"], d_ok["input_tokens"])
+
+            st_404, _, _ = self._request(port, "POST", "/v1/does-not-exist", req_body)
+            self.assertEqual(st_404, 404)
+
+    def test_invoke_server_main_wraps_and_restores_make_handler(self):
+        S = self.serve_server
+        orig_make_handler = S.make_handler
+        svc = self._make_service()
+
+        # 1) Normal return: wrapped during server_main, restored afterwards
+        seen_during: list[Any] = []
+
+        def fake_server_main(_argv: list[str]) -> int:
+            seen_during.append(S.make_handler)
+            self.assertIsNot(S.make_handler, orig_make_handler)
+            with self._running_server(S.make_handler(svc)) as port:
+                status, _, data = self._request(
+                    port,
+                    "POST",
+                    "/v1/chat/completions/input_tokens",
+                    {"messages": [{"role": "user", "content": "inside invoke"}]},
+                )
+                self.assertEqual(status, 200, data)
+                self.assertGreater(data["input_tokens"], 0)
+            return 0
+
+        rc = strata_server._invoke_server_main(fake_server_main, [], no_api_key=False)
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(seen_during), 1)
+        self.assertIs(S.make_handler, orig_make_handler)
+
+        # Verify restored original make_handler returns 404 for the wrapped-only route
+        with self._running_server(S.make_handler(svc)) as port:
+            st_after, _, _ = self._request(
+                port,
+                "POST",
+                "/v1/chat/completions/input_tokens",
+                {"messages": [{"role": "user", "content": "after restore"}]},
+            )
+            self.assertEqual(st_after, 404)
+
+        # 2) Exception raised inside server_main: still restored in finally
+        def crashing_server_main(_argv: list[str]) -> int:
+            self.assertIsNot(S.make_handler, orig_make_handler)
+            raise RuntimeError("server crashed")
+
+        with self.assertRaises(RuntimeError):
+            strata_server._invoke_server_main(crashing_server_main, [], no_api_key=False)
+        self.assertIs(S.make_handler, orig_make_handler)
 
 
 if __name__ == "__main__":
