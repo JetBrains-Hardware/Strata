@@ -95,13 +95,16 @@ struct InkMoeWorkspace {
     bool     sm120_tc_smallm = false;  // the table row asks for the sm_120 NVFP4 TC from M >= 4 (OFF by default; set from the card decision)
     int      sm120_dev = -1;           // device ordinal whose table row supplies the MoE tile / variant choice
 
-    void alloc(int max_M, bool compact_sf4_only = false) {
+    void alloc(int max_M, bool compact_sf4_only = false, bool need_mx8 = true, bool need_sk = true, bool need_gguf = true) {
         if (max_M <= cap_M && raw_buf) return;
         free_all();
         cap_M = max_M;
         const size_t M = (size_t)max_M;
         const size_t P = M * kInkTopK;
         const size_t MT = (size_t)ink_moe_max_tiles(max_M);
+        const bool alloc_mx8  = !compact_sf4_only && need_mx8;
+        const bool alloc_sk   = !compact_sf4_only && need_sk;
+        const bool alloc_gguf = !compact_sf4_only && need_gguf;
         size_t off = 0;
         auto bump = [&](size_t bytes) -> size_t {
             size_t o = off;
@@ -123,14 +126,14 @@ struct InkMoeWorkspace {
         const size_t o_ypair   = bump(P * kInkHidden * 4);
         const size_t o_xafp4   = bump(M * (kInkHidden / 64) * sm120::kActFp4SlotBytes);
         const size_t o_hafp4   = bump(P * (kInkInter / 64) * sm120::kActFp4SlotBytes);
-        const size_t o_xqmx8   = bump(compact_sf4_only ? 256u : (M * kInkHidden));
-        const size_t o_xscmx8  = bump(compact_sf4_only ? 256u : (M * (kInkHidden / 32)));
-        const size_t o_hqmx8   = bump(compact_sf4_only ? 256u : (P * kInkInter));
-        const size_t o_hscmx8  = bump(compact_sf4_only ? 256u : (P * (kInkInter / 32)));
-        const size_t o_xqsk    = bump((compact_sf4_only ? (size_t)64u : M) * (kInkHidden / 64) * sizeof(InkQ8_1_G64));
-        const size_t o_hqsk    = bump(compact_sf4_only ? 256u : (P * (kInkInter / 64) * sizeof(InkQ8_1_G64)));
-        const size_t o_xqg32   = bump(compact_sf4_only ? 256u : (M * (kInkHidden / 32) * sizeof(InkQ8_1_G32)));
-        const size_t o_hqg32   = bump(compact_sf4_only ? 256u : (P * (kInkInter / 32) * sizeof(InkQ8_1_G32)));
+        const size_t o_xqmx8   = bump(alloc_mx8  ? (M * kInkHidden) : 256u);
+        const size_t o_xscmx8  = bump(alloc_mx8  ? (M * (kInkHidden / 32)) : 256u);
+        const size_t o_hqmx8   = bump(alloc_mx8  ? (P * kInkInter) : 256u);
+        const size_t o_hscmx8  = bump(alloc_mx8  ? (P * (kInkInter / 32)) : 256u);
+        const size_t o_xqsk    = bump((alloc_sk  ? M : (size_t)64u) * (kInkHidden / 64) * sizeof(InkQ8_1_G64));
+        const size_t o_hqsk    = bump(alloc_sk   ? (P * (kInkInter / 64) * sizeof(InkQ8_1_G64)) : 256u);
+        const size_t o_xqg32   = bump(alloc_gguf ? (M * (kInkHidden / 32) * sizeof(InkQ8_1_G32)) : 256u);
+        const size_t o_hqg32   = bump(alloc_gguf ? (P * (kInkInter / 32) * sizeof(InkQ8_1_G32)) : 256u);
 
         raw_bytes = off;
         {

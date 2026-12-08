@@ -3969,7 +3969,13 @@ struct InkCudaRunner {
 
         moe_ws.sm120_tc_smallm = ink_rtx5060ti_cfg(m.primary_gpu).sm120_tc_smallm;
         moe_ws.sm120_dev = m.primary_gpu;
-        moe_ws.alloc(max_batch, m.all_sf4_vram && moe_ws.sm120_tc_smallm);
+        bool any_mx8 = false, any_sk = false, any_gguf = false;
+        for (int il = 0; il < m.man.c.n_phys; ++il) {
+            if (m.moe_info[il].has_mx8)  any_mx8  = true;
+            if (m.moe_info[il].has_sk)   any_sk   = true;
+            if (m.moe_info[il].has_gguf) any_gguf = true;
+        }
+        moe_ws.alloc(max_batch, m.all_sf4_vram && moe_ws.sm120_tc_smallm, any_mx8, any_sk, any_gguf);
         if (use_slab) {
             std::fprintf(stderr, "[InkCUDA] runner slabs (max_batch=%d, draft=%d): kv_slab=%.1f MiB, act_slab=%.1f MiB, moe_ws=%.1f MiB\n",
                          max_batch, (int)want_draft, (double)kv_slab_off / 1048576.0, (double)act_slab_off / 1048576.0, (double)moe_ws.raw_bytes / 1048576.0);
