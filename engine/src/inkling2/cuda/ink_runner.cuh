@@ -4221,6 +4221,7 @@ struct InkCudaRunner {
     bool elastic_guard_started = false;
     void elastic_guard_init() {
         if (!m.elastic_sec4.active()) return;
+        if (ink_emulate_vram_bytes() > 0) return;   // emulated VRAM cap: elastic_make_room uses capped ink_cuda_mem_info instead of real DXGI 32 GB counters
         strata::platform::VramGuardConfig c = strata::platform::make_cuda_config(m.primary_gpu);
         c.chunk_bytes = strata::core::vmm_granularity();
         if (m.elastic_compact) { c.low_mib = 96; c.target_mib = 144; c.high_mib = 320; }   // COMPACT starts with ~175 MiB free by design and lazy allocations of the first requests take ~60 MiB of it (117 MiB measured): the general 192 / 352 / 512 shed 350 MiB of experts at the first poll, 128 / 176 / 352 still 160 MiB, and the first request paid the arming (3 GiB pinned host copy, ~3 s: decode 89 -> 38 tok/s on a 128-token reply)
