@@ -3490,11 +3490,20 @@ struct InkCudaRunner {
             max_batch = std::max(max_batch, tree_cap);
             const auto& opt5060_r = ink_rtx5060ti_cfg(m.primary_gpu);
             if (!m.all_sf4_vram) {
-                if (vfree < (2200ull << 20) && max_batch > 512) {
+                const bool slim_pf = flash_pf_attn_enabled() && max_slots == 1 && !want_draft;
+                // vfree is measured after cublasCreate (~470 MiB already taken); with slabs + flash prefill,
+                // max_batch=1024 needs ~997 MiB (kv_slab 169 + act_slab 540 + moe_ws 156 + 8k KV 132).
+                const size_t lim1024 = slim_pf ? (2000ull << 20) : (2200ull << 20);
+                const size_t lim512  = slim_pf ? (1150ull << 20) : (2200ull << 20);
+                if (vfree < lim1024 && max_batch > 1024) {
+                    max_batch = 1024;
+                    swa_ring = (max_slots >= 16) ? (kInkSwaWin + 32) : (kInkSwaWin + max_batch);
+                }
+                if (vfree < lim512 && max_batch > 512) {
                     max_batch = 512;
                     swa_ring = (max_slots >= 16) ? (kInkSwaWin + 32) : (kInkSwaWin + max_batch);
                 }
-                if (vfree < (1200ull << 20) && max_batch > 256) {
+                if (vfree < (900ull << 20) && max_batch > 256) {
                     max_batch = 256;
                     swa_ring = (max_slots >= 16) ? (kInkSwaWin + 32) : (kInkSwaWin + max_batch);
                 }
