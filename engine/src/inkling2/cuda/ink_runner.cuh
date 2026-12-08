@@ -2057,10 +2057,15 @@ struct InkCudaModel {
         size_t vf0 = 0, vt0 = 0, vf1 = 0, vt1 = 0;
         INK_CK(ink_cuda_mem_info(&vf0, &vt0, primary_gpu));
         const size_t wddm_floor0 = wddm_safety_floor(vt0);
+        // When single-slot elastic VMM is active on a <=20 GiB card, elastic_sec4 + VRAM guard maintain free headroom dynamically.
+        const bool elastic_cap_ok = !ls_active && !ep2_active && InkElasticSec4Pool::env_enabled() &&
+                                    InkElasticSec4Pool::slots_allowed(sm120_plan_slots_ref().load()) && strata::core::vmm_available() &&
+                                    vt0 <= (20ull << 30) && vt0 > (13ull << 30);
+        const size_t eff_wddm0 = elastic_cap_ok ? std::min<size_t>(wddm_floor0, 896ull << 20) : wddm_floor0;
         const size_t base_res0 = ((vt0 >= (20ull << 30)) ? (1600ull << 20)
                                 : (vt0 <= (13ull << 30)) ? (960ull << 20) : (1280ull << 20))
-                               + (wddm_floor0 > (512ull << 20) ? (wddm_floor0 - (512ull << 20)) : 0ull);
-        const size_t res0 = std::max(base_res0, extra_reserve_bytes + wddm_floor0);
+                               + (eff_wddm0 > (512ull << 20) ? (eff_wddm0 - (512ull << 20)) : 0ull);
+        const size_t res0 = std::max(base_res0, extra_reserve_bytes + eff_wddm0);
         const size_t bud0 = (vf0 > res0) ? (vf0 - res0) : 0;
         size_t bud1 = 0;
         if (ep2_active) {

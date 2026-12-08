@@ -215,12 +215,18 @@ static VramPlan plan_vram_reserve(const VramPlanIn& in) {
         if (strata::ink::df2_5090_c1_mix_wanted(in.gpu_id, in.max_slots)) { dv.attn = 1; dv.ffn = 3; }
         p.dspark_pad += (strata::ink::sm120_cfg(in.gpu_id).fast ? (strata::ink::df2_total_mib(dv, in.max_slots) - 200ull) : (strata::ink::df2_f32_path() ? strata::ink::df2_total_mib(dv, in.max_slots) - 100ull : 42ull * (size_t)std::min(in.max_slots, 8))) << 20;   // NV-OLDER (below sm_80): the whole drafter (FP32 matrices, block weights, scratch, rings), as the RTX 50 fast branch counts it: with 4 slots the planned K/V + workspace side exceeds the 1850 MiB figure below, and the drafter then took the last MiB (2080 Ti, --parallel 4: out of memory at the first request)   // the compact (pack) loader leaves DSpark's weights off the card
     }
+    // Single-slot <=20 GiB slab runs with no drafter use contiguous KV/act slabs + 4 MiB cuBLAS workspace (~1.24 GiB total runner+KV at chunk 512).
+    static const bool slab_res_on = [] { const char* e = std::getenv("STRATA_INK_SLAB"); return !(e && e[0] == '0'); }();
+    const bool tight_slab_16g = slab_res_on && !opt5060.pack && in.max_slots == 1 && !in.build_screen &&
+                                in.total_vram > (13ull << 30) && in.total_vram <= (20ull << 30);
     p.ws_pad = opt5060.pack
         ? ((in.max_slots >= 16 ? (700ull << 20) : (420ull << 20)) + p.dspark_pad)
-        : (((in.max_slots >= 8) ? (1280ull << 20)
-           : ((in.total_vram >= (20ull << 30)) ? (960ull << 20)
-            : (in.total_vram <= (13ull << 30)) ? (512ull << 20)
-                                               : (832ull << 20))) + p.dspark_pad);
+        : (tight_slab_16g
+            ? (448ull << 20)
+            : (((in.max_slots >= 8) ? (1280ull << 20)
+               : ((in.total_vram >= (20ull << 30)) ? (960ull << 20)
+                : (in.total_vram <= (13ull << 30)) ? (512ull << 20)
+                                                   : (832ull << 20))) + p.dspark_pad));
     // LCTX (PERF-LONGCTX), "K/V before experts" (STRATA_INK_KV_FIRST=1, off by default): on a card whose experts do not all fit, the K/V of the WHOLE chosen context, the
     // DSpark state of every context token and a growth margin are set aside before the experts get the rest, so the global K/V stays in VRAM (no host tail: 64K 9.9 -> 28.5 tok/s,
     // 128K 5.6 -> 23.0 on a 5060 Ti 16 GB, f-lctx RESULTS-LCTX.md section 3). The rule keeps at least 1.5 GiB for the experts; when the K/V does not fit with that, the shipped
