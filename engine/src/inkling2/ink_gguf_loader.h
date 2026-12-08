@@ -948,10 +948,37 @@ struct GgufAdapter {
                             std::memcpy(sec1_arena.data() + off, v.data(), nb);
                             ti.fmt = 101;
                         } else {
-                            sec1_arena.resize(off + nb, 0);
-                            uint16_t* dst = reinterpret_cast<uint16_t*>(sec1_arena.data() + off);
-                            for (size_t k = 0; k < v.size(); ++k) dst[k] = f32_to_bf16(v[k]);
-                            ti.fmt = 102;
+                            static const bool dspark_bf16 = [] {
+                                const char* e = std::getenv("STRATA_INK_DSPARK_BF16");
+                                return e && e[0] == '1';
+                            }();
+                            if (!dspark_bf16 && sh.size() == 2 && sh[0] > 0 && sh[1] > 0 && (sh[1] % 4 == 0)) {
+                                // Keep 2D DSpark GGUF weights quantized as FMT_Q8ROW (~301 MiB vs ~601 MiB BF16)
+                                const int64_t nr = sh[0], nc = sh[1];
+                                nb = static_cast<size_t>(nr) * 4u + static_cast<size_t>(nr) * static_cast<size_t>(nc);
+                                sec1_arena.resize(off + nb, 0);
+                                float* sc = reinterpret_cast<float*>(sec1_arena.data() + off);
+                                int8_t* qd = reinterpret_cast<int8_t*>(sec1_arena.data() + off + static_cast<size_t>(nr) * 4u);
+                                for (int64_t r = 0; r < nr; ++r) {
+                                    const float* src_r = v.data() + static_cast<size_t>(r) * static_cast<size_t>(nc);
+                                    float amax = 0.0f;
+                                    for (int64_t j = 0; j < nc; ++j) amax = std::max(amax, std::fabs(src_r[j]));
+                                    const float s = amax > 0.0f ? amax * (1.0f / 127.0f) : 0.0f;
+                                    const float inv = s > 0.0f ? 1.0f / s : 0.0f;
+                                    sc[r] = s;
+                                    int8_t* qr = qd + static_cast<size_t>(r) * static_cast<size_t>(nc);
+                                    for (int64_t j = 0; j < nc; ++j) {
+                                        const float q = std::nearbyint(src_r[j] * inv);
+                                        qr[j] = static_cast<int8_t>(std::max(-127.0f, std::min(127.0f, q)));
+                                    }
+                                }
+                                ti.fmt = 100;   // F_Q8ROW
+                            } else {
+                                sec1_arena.resize(off + nb, 0);
+                                uint16_t* dst = reinterpret_cast<uint16_t*>(sec1_arena.data() + off);
+                                for (size_t k = 0; k < v.size(); ++k) dst[k] = f32_to_bf16(v[k]);
+                                ti.fmt = 102;
+                            }
                         }
                         ti.bytes = nb;
                         m.dspark_tensors[ti.name] = std::move(ti);
