@@ -5,6 +5,7 @@
 .DESCRIPTION
     Locates Python 3 and invokes tools/junie/build_windows_cuda.py to build
     strata.exe (q4_lite), strata-inkling.exe, and optional strata-vision.exe,
+    bundle standalone CPython + hash-locked server wheels into python/,
     audit DLL dependencies, and package the Strata runtime and cudart ZIP archives.
 #>
 [CmdletBinding()]
@@ -16,9 +17,11 @@ param(
     [string]$OutDir,
     [string]$BuildId,
     [string]$Python,
+    [string]$PythonCacheDir,
     [string]$SummaryJson,
     [switch]$SkipVision,
     [switch]$SkipCudart,
+    [switch]$SkipPython,
     [switch]$SkipSmokeTest,
     [switch]$UseCcache,
     [switch]$DryRun
@@ -113,6 +116,10 @@ if (-not [string]::IsNullOrWhiteSpace($BuildId)) {
     $argsList.Add('--build-id')
     $argsList.Add($BuildId)
 }
+if (-not [string]::IsNullOrWhiteSpace($PythonCacheDir)) {
+    $argsList.Add('--python-cache-dir')
+    $argsList.Add($PythonCacheDir)
+}
 if (-not [string]::IsNullOrWhiteSpace($SummaryJson)) {
     $argsList.Add('--summary-json')
     $argsList.Add($SummaryJson)
@@ -122,6 +129,9 @@ if ($SkipVision.IsPresent) {
 }
 if ($SkipCudart.IsPresent) {
     $argsList.Add('--skip-cudart')
+}
+if ($SkipPython.IsPresent) {
+    $argsList.Add('--skip-python')
 }
 if ($SkipSmokeTest.IsPresent) {
     $argsList.Add('--skip-smoke-test')

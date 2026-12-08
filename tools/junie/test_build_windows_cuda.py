@@ -8,12 +8,14 @@ if sys.platform == "win32":
 
 from contextlib import redirect_stdout
 import hashlib
+import http.client
 import io
 import json
 import os
 import shutil
 import struct
 import subprocess
+import tarfile
 import tempfile
 import unittest
 import zipfile
@@ -595,8 +597,297 @@ class TestDllClassificationAndBundling(unittest.TestCase):
             bwc.audit_combined_dlls(strata_stage, cudart_stage)
 
 
+def _make_fake_python_tarball(dest_path: Path, *, include_non_x64_runtime: bool = False) -> tuple[Path, str]:
+    """Build a synthetic standalone CPython `.tar.gz` with PE32+ x64 binaries plus prunable bloat/stubs."""
+    with tempfile.TemporaryDirectory() as td:
+        src = Path(td)
+        py = src / "python"
+        _write_minimal_pe(py / "python.exe", ["KERNEL32.dll", "python312.dll", "VCRUNTIME140.dll"])
+        _write_minimal_pe(py / "pythonw.exe", ["KERNEL32.dll", "python312.dll", "VCRUNTIME140.dll"])
+        _write_minimal_pe(py / "python312.dll", ["KERNEL32.dll", "VCRUNTIME140.dll"])
+        _write_minimal_pe(py / "vcruntime140.dll", ["KERNEL32.dll", "ucrtbase.dll"])
+        _write_minimal_pe(py / "vcruntime140_1.dll", ["KERNEL32.dll", "vcruntime140.dll"])
+        _write_minimal_pe(py / "DLLs" / "_ssl.pyd", ["KERNEL32.dll", "python312.dll", "VCRUNTIME140.dll", "libssl-3.dll", "libcrypto-3.dll"])
+        _write_minimal_pe(py / "DLLs" / "_msi.pyd", ["KERNEL32.dll", "python312.dll", "Cabinet.dll", "msi.dll"])
+        _write_minimal_pe(py / "DLLs" / "libssl-3.dll", ["KERNEL32.dll", "libcrypto-3.dll", "VCRUNTIME140.dll"])
+        _write_minimal_pe(py / "DLLs" / "libcrypto-3.dll", ["KERNEL32.dll", "VCRUNTIME140.dll"])
+        # Dangling Tcl/Tk files that prune_bundled_python must remove
+        _write_minimal_pe(py / "DLLs" / "_tkinter.pyd", ["KERNEL32.dll", "python312.dll", "tcl86t.dll", "tk86t.dll"])
+        _write_minimal_pe(py / "DLLs" / "tcl86t.dll", ["KERNEL32.dll"])
+        _write_minimal_pe(py / "DLLs" / "tk86t.dll", ["KERNEL32.dll"])
+        # Non-runtime directories & PE32 stubs that prune_bundled_python must strip
+        _write_minimal_pe(py / "Lib" / "site-packages" / "pip" / "_vendor" / "distlib" / "t32.exe", ["KERNEL32.dll"], pe32=True)
+        (py / "Lib" / "site-packages" / "pip-24.2.dist-info" / "METADATA").parent.mkdir(parents=True, exist_ok=True)
+        (py / "Lib" / "site-packages" / "pip-24.2.dist-info" / "METADATA").write_text("Name: pip\n", encoding="utf-8")
+        _write_minimal_pe(py / "Lib" / "site-packages" / "setuptools" / "cli-32.exe", ["KERNEL32.dll"], pe32=True)
+        (py / "Lib" / "site-packages" / "wheel" / "__init__.py").parent.mkdir(parents=True, exist_ok=True)
+        (py / "Lib" / "site-packages" / "wheel" / "__init__.py").write_text("", encoding="utf-8")
+        _write_minimal_pe(py / "Lib" / "venv" / "scripts" / "nt" / "venvlauncher.exe", ["KERNEL32.dll"], pe32=True)
+        (py / "Lib" / "ensurepip" / "_bundled" / "pip.whl").parent.mkdir(parents=True, exist_ok=True)
+        (py / "Lib" / "ensurepip" / "_bundled" / "pip.whl").write_bytes(b"zip")
+        (py / "Lib" / "test" / "test_all.py").parent.mkdir(parents=True, exist_ok=True)
+        (py / "Lib" / "test" / "test_all.py").write_text("", encoding="utf-8")
+        (py / "Lib" / "idlelib" / "idle.py").parent.mkdir(parents=True, exist_ok=True)
+        (py / "Lib" / "idlelib" / "idle.py").write_text("", encoding="utf-8")
+        (py / "Lib" / "tkinter" / "__init__.py").parent.mkdir(parents=True, exist_ok=True)
+        (py / "Lib" / "tkinter" / "__init__.py").write_text("", encoding="utf-8")
+        (py / "Lib" / "turtledemo" / "__init__.py").parent.mkdir(parents=True, exist_ok=True)
+        (py / "Lib" / "turtledemo" / "__init__.py").write_text("", encoding="utf-8")
+        (py / "Lib" / "lib2to3" / "__init__.py").parent.mkdir(parents=True, exist_ok=True)
+        (py / "Lib" / "lib2to3" / "__init__.py").write_text("", encoding="utf-8")
+        (py / "Lib" / "__pycache__" / "os.cpython-312.pyc").parent.mkdir(parents=True, exist_ok=True)
+        (py / "Lib" / "__pycache__" / "os.cpython-312.pyc").write_bytes(b"pyc")
+        (py / "tcl" / "init.tcl").parent.mkdir(parents=True, exist_ok=True)
+        (py / "tcl" / "init.tcl").write_text("", encoding="utf-8")
+        _write_minimal_pe(py / "Scripts" / "pip.exe", ["KERNEL32.dll"])
+        (py / "include" / "Python.h").parent.mkdir(parents=True, exist_ok=True)
+        (py / "include" / "Python.h").write_text("/* h */\n", encoding="utf-8")
+        (py / "libs" / "python312.lib").parent.mkdir(parents=True, exist_ok=True)
+        (py / "libs" / "python312.lib").write_bytes(b"lib")
+        (py / "python312.pdb").write_bytes(b"pdb")
+        if include_non_x64_runtime:
+            _write_minimal_pe(py / "DLLs" / "bad32.pyd", ["KERNEL32.dll"], pe32=True)
+
+        dest_path.parent.mkdir(parents=True, exist_ok=True)
+        with tarfile.open(dest_path, "w:gz") as tf:
+            tf.add(py, arcname="python")
+    return dest_path, bwc.sha256_file(dest_path)
+
+
+class TestBundledPythonHelpers(unittest.TestCase):
+    def test_filter_requirements_lock_real_file(self):
+        real_lock = REPO_ROOT / bwc.PYTHON_LOCK_REL
+        filtered = bwc.filter_requirements_lock(real_lock, bwc.SERVER_PYTHON_PACKAGES)
+        specs = bwc.parse_lock_package_specs(filtered)
+        names = [s.split("==")[0] for s in specs]
+        self.assertEqual(names, list(bwc.SERVER_PYTHON_PACKAGES))
+
+        # Every selected package block carries a 64-hex SHA-256 hash
+        self.assertEqual(len(specs), 6)
+        self.assertGreaterEqual(filtered.count("--hash=sha256:"), 6)
+
+        # Non-server TUI/CLI packages must be excluded
+        low = filtered.lower()
+        for excluded in ("textual==", "rich==", "numpy==", "requests==", "tqdm==", "pyyaml==", "colorama=="):
+            self.assertNotIn(excluded, low)
+
+        # Missing required package raises BuildError clearly
+        with self.assertRaises(bwc.BuildError) as ctx:
+            bwc.filter_requirements_lock(real_lock, (*bwc.SERVER_PYTHON_PACKAGES, "nonexistent-pkg"))
+        self.assertIn("nonexistent-pkg", str(ctx.exception))
+
+        # Entry without --hash=sha256 raises BuildError
+        with tempfile.TemporaryDirectory() as td:
+            bad_lock = Path(td) / "bad.txt"
+            bad_lock.write_text("jinja2==3.1.6\n", encoding="utf-8")
+            with self.assertRaises(bwc.BuildError) as ctx2:
+                bwc.filter_requirements_lock(bad_lock, ("jinja2",))
+            self.assertIn("--hash=sha256", str(ctx2.exception))
+
+    def test_fetch_standalone_python_atomic_download_cache_reuse_and_mismatch(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            src_tar, digest = _make_fake_python_tarball(root / "src.tar.gz")
+            payload = src_tar.read_bytes()
+            cache_dir = root / "cache"
+            pin = {
+                "file": "cpython-3.12.15+20261009-x86_64-pc-windows-msvc-install_only.tar.gz",
+                "sha256": digest,
+                "url": "https://example.invalid/cpython.tar.gz",
+            }
+            calls = {"n": 0}
+
+            def fake_urlopen(req, timeout=None, context=None):
+                calls["n"] += 1
+                self.assertEqual(req.full_url, pin["url"])
+                self.assertIsNotNone(context)
+                return io.BytesIO(payload)
+
+            with redirect_stdout(io.StringIO()):
+                p1 = bwc.fetch_standalone_python(cache_dir, pin=pin, urlopen_fn=fake_urlopen)
+                self.assertEqual(calls["n"], 1)
+                self.assertTrue(p1.is_file())
+                self.assertEqual(bwc.sha256_file(p1), digest)
+                # No leftover .part files
+                self.assertEqual([p for p in cache_dir.iterdir() if ".part" in p.name], [])
+
+                # Second call reuses verified cached tarball without network!
+                p2 = bwc.fetch_standalone_python(cache_dir, pin=pin, urlopen_fn=fake_urlopen)
+                self.assertEqual(p2, p1)
+                self.assertEqual(calls["n"], 1)
+
+                # Bad SHA-256 fails and removes .part file
+                bad_pin = {**pin, "sha256": "0" * 64}
+                with self.assertRaises(bwc.BuildError) as ctx:
+                    bwc.fetch_standalone_python(root / "cache_bad", pin=bad_pin, urlopen_fn=fake_urlopen)
+                self.assertIn("SHA-256 mismatch", str(ctx.exception))
+                self.assertEqual(list((root / "cache_bad").iterdir()), [])
+
+                # HTTPException during streaming read is converted cleanly to BuildError and cleans up .part
+                class _TruncatedResp:
+                    def __enter__(self):
+                        return self
+                    def __exit__(self, *_a):
+                        return False
+                    def read(self, _n=-1):
+                        raise http.client.IncompleteRead(b"partial")
+
+                with self.assertRaises(bwc.BuildError) as ctx_http:
+                    bwc.fetch_standalone_python(
+                        root / "cache_http_err",
+                        pin=pin,
+                        urlopen_fn=lambda *_a, **_kw: _TruncatedResp(),
+                    )
+                self.assertIn("Failed to download standalone CPython", str(ctx_http.exception))
+                self.assertEqual(list((root / "cache_http_err").iterdir()), [])
+
+    def test_extract_standalone_python_safe_and_rejects_traversal_and_symlinks(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            good_tar, _ = _make_fake_python_tarball(root / "good.tar.gz")
+            out_ok = root / "ok"
+            out_ok.mkdir()
+            py_exe = bwc.extract_standalone_python(good_tar, out_ok)
+            self.assertEqual(py_exe, out_ok / "python" / "python.exe")
+            self.assertTrue(py_exe.is_file())
+
+            # Traversal member rejected
+            trav_tar = root / "trav.tar.gz"
+            with tarfile.open(trav_tar, "w:gz") as tf:
+                ti = tarfile.TarInfo(name="python/../../escape.txt")
+                data = b"pwn"
+                ti.size = len(data)
+                tf.addfile(ti, io.BytesIO(data))
+            with self.assertRaises(bwc.BuildError):
+                bwc.extract_standalone_python(trav_tar, root / "out_trav")
+
+            # Outside python/ member rejected
+            outside_tar = root / "outside.tar.gz"
+            with tarfile.open(outside_tar, "w:gz") as tf:
+                ti = tarfile.TarInfo(name="strata.exe")
+                ti.size = 3
+                tf.addfile(ti, io.BytesIO(b"bad"))
+            with self.assertRaises(bwc.BuildError):
+                bwc.extract_standalone_python(outside_tar, root / "out_out")
+
+            # Symlink member rejected
+            sym_tar = root / "sym.tar.gz"
+            with tarfile.open(sym_tar, "w:gz") as tf:
+                ti = tarfile.TarInfo(name="python/link.txt")
+                ti.type = tarfile.SYMTYPE
+                ti.linkname = "../secret.txt"
+                tf.addfile(ti)
+            with self.assertRaises(bwc.BuildError):
+                bwc.extract_standalone_python(sym_tar, root / "out_sym")
+
+    def test_prune_bundled_python_strips_bloat_and_catches_non_x64(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            tar_path, _ = _make_fake_python_tarball(root / "py.tar.gz")
+            stage = root / "stage"
+            stage.mkdir()
+            bwc.extract_standalone_python(tar_path, stage)
+            py_dir = stage / "python"
+
+            # Add a valid x64 wheel .pyd and a __pycache__ inside site-packages
+            _write_minimal_pe(
+                py_dir / "Lib" / "site-packages" / "regex" / "_regex.cp312-win_amd64.pyd",
+                ["KERNEL32.dll", "python312.dll", "VCRUNTIME140.dll"],
+            )
+            (py_dir / "Lib" / "site-packages" / "regex" / "__pycache__").mkdir(parents=True)
+            (py_dir / "Lib" / "site-packages" / "regex" / "__pycache__" / "r.pyc").write_bytes(b"x")
+
+            pruned = bwc.prune_bundled_python(py_dir)
+            self.assertTrue(len(pruned) > 0)
+
+            for gone in (
+                "Lib/site-packages/pip",
+                "Lib/site-packages/pip-24.2.dist-info",
+                "Lib/site-packages/setuptools",
+                "Lib/site-packages/wheel",
+                "Lib/ensurepip",
+                "Lib/venv",
+                "Lib/test",
+                "Lib/idlelib",
+                "Lib/tkinter",
+                "Lib/turtledemo",
+                "Lib/lib2to3",
+                "tcl",
+                "Scripts",
+                "include",
+                "libs",
+                "DLLs/_tkinter.pyd",
+                "DLLs/tcl86t.dll",
+                "DLLs/tk86t.dll",
+                "python312.pdb",
+            ):
+                self.assertFalse((py_dir / gone).exists(), f"Expected pruned path to be gone: {gone}")
+            self.assertEqual(list(py_dir.rglob("__pycache__")), [])
+            self.assertEqual(list(py_dir.rglob("*.pdb")), [])
+            self.assertTrue((py_dir / "python.exe").is_file())
+            self.assertTrue((py_dir / "Lib" / "site-packages" / "regex" / "_regex.cp312-win_amd64.pyd").is_file())
+
+            # Any leftover non-x64 .exe, .dll, or .pyd must raise BuildError
+            for bad_rel in ("DLLs/bad32.pyd", "DLLs/bad32.dll", "bad32.exe"):
+                bad_path = py_dir / bad_rel
+                _write_minimal_pe(bad_path, ["KERNEL32.dll"], pe32=True)
+                with self.subTest(bad_rel=bad_rel), self.assertRaises(bwc.BuildError) as ctx:
+                    bwc.prune_bundled_python(py_dir)
+                self.assertIn(bad_rel, str(ctx.exception))
+                bad_path.unlink()
+
+    def test_audit_combined_dlls_with_bundled_python_and_pyd_checks(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            strata_stage = root / "strata"
+            cudart_stage = root / "cudart"
+            strata_stage.mkdir()
+            cudart_stage.mkdir()
+
+            _write_minimal_pe(strata_stage / "strata.exe", ["KERNEL32.dll", "cudart64_13.dll", "vcruntime140.dll"])
+            _write_minimal_pe(strata_stage / "vcruntime140.dll", ["KERNEL32.dll", "ucrtbase.dll"])
+            _write_minimal_pe(cudart_stage / "cudart64_13.dll", ["KERNEL32.dll"])
+
+            tar_path, _ = _make_fake_python_tarball(root / "py.tar.gz")
+            bwc.extract_standalone_python(tar_path, strata_stage)
+            _write_minimal_pe(
+                strata_stage / "python" / "Lib" / "site-packages" / "PIL" / "_imaging.cp312-win_amd64.pyd",
+                ["KERNEL32.dll", "python312.dll", "VCRUNTIME140.dll"],
+            )
+            bwc.prune_bundled_python(strata_stage / "python")
+
+            # Clean pass with engine + cudart + bundled python (including DLLs/*.pyd, _msi.pyd -> Cabinet.dll, site-packages/*.pyd)
+            bwc.audit_combined_dlls(strata_stage, cudart_stage)
+
+            # Non-x64 .pyd in site-packages fails audit_combined_dlls
+            bad_pyd = strata_stage / "python" / "Lib" / "site-packages" / "PIL" / "_bad32.pyd"
+            _write_minimal_pe(bad_pyd, ["KERNEL32.dll", "python312.dll"], pe32=True)
+            with self.assertRaises(bwc.BuildError) as ctx:
+                bwc.audit_combined_dlls(strata_stage, cudart_stage)
+            self.assertIn("_bad32.pyd", str(ctx.exception))
+            bad_pyd.unlink()
+
+            # Uncovered DLL imported by a .pyd fails audit_combined_dlls
+            missing_dep_pyd = strata_stage / "python" / "Lib" / "site-packages" / "PIL" / "_missing.pyd"
+            _write_minimal_pe(missing_dep_pyd, ["KERNEL32.dll", "python312.dll", "mystery_missing.dll"])
+            with self.assertRaises(bwc.BuildError) as ctx2:
+                bwc.audit_combined_dlls(strata_stage, cudart_stage)
+            self.assertIn("mystery_missing.dll", str(ctx2.exception))
+            missing_dep_pyd.unlink()
+
+            # Top-level engine binary must NOT pass by relying on vcruntime140.dll inside python/
+            (strata_stage / "vcruntime140.dll").unlink()
+            with self.assertRaises(bwc.BuildError) as ctx3:
+                bwc.audit_combined_dlls(strata_stage, cudart_stage)
+            self.assertIn("vcruntime140.dll", str(ctx3.exception).lower())
+
+
 class TestEndToEndMockedPackaging(unittest.TestCase):
-    def _run_mocked_build(self, root: Path, extra_argv: list[str] | None = None) -> tuple[dict, list[dict]]:
+    def _run_mocked_build(
+        self,
+        root: Path,
+        extra_argv: list[str] | None = None,
+    ) -> tuple[dict, list[dict], list[dict], int]:
         cuda_root = root / "cuda135"
         (cuda_root / "bin").mkdir(parents=True)
         (cuda_root / "bin" / "nvcc.exe").write_bytes(b"stub")
@@ -612,10 +903,19 @@ class TestEndToEndMockedPackaging(unittest.TestCase):
         _write_minimal_pe(crt / "vcruntime140_1.dll", ["KERNEL32.dll"])
         _write_minimal_pe(omp / "vcomp140.dll", ["KERNEL32.dll"])
 
+        fake_py_tar, fake_py_sha = _make_fake_python_tarball(root / "fake_cpython.tar.gz")
+        fake_py_bytes = fake_py_tar.read_bytes()
+
         build_dir = root / "build"
         out_dir = root / "dist"
         summary_path = root / "summary.json"
         smoke_calls: list[dict] = []
+        pip_calls: list[dict] = []
+        download_count = {"n": 0}
+
+        def fake_urlopen(req, timeout=None, context=None):
+            download_count["n"] += 1
+            return io.BytesIO(fake_py_bytes)
 
         def fake_runner(cmd, **kwargs):
             if isinstance(cmd, list) and cmd and str(cmd[0]).endswith("nvcc.exe"):
@@ -626,11 +926,34 @@ class TestEndToEndMockedPackaging(unittest.TestCase):
                 if "rev-parse" in cmd:
                     return SimpleNamespace(returncode=0, stdout="deadbeef1234\n", stderr="")
                 return SimpleNamespace(returncode=0, stdout="", stderr="")
-            if isinstance(cmd, list) and len(cmd) >= 2 and str(cmd[0]) == sys.executable and "--version" in cmd:
+            if isinstance(cmd, list) and len(cmd) >= 4 and cmd[1:4] == ["-m", "pip", "install"]:
+                pip_calls.append({"cmd": list(cmd), "env": dict(kwargs.get("env") or {})})
+                py_dir = Path(cmd[0]).parent
+                sp = py_dir / "Lib" / "site-packages"
+                _write_minimal_pe(
+                    sp / "regex" / "_regex.cp312-win_amd64.pyd",
+                    ["KERNEL32.dll", "python312.dll", "VCRUNTIME140.dll"],
+                )
+                _write_minimal_pe(
+                    sp / "PIL" / "_imaging.cp312-win_amd64.pyd",
+                    ["KERNEL32.dll", "python312.dll", "VCRUNTIME140.dll"],
+                )
+                (sp / "jinja2" / "__init__.py").parent.mkdir(parents=True, exist_ok=True)
+                (sp / "jinja2" / "__init__.py").write_text("__version__ = '3.1.6'\n", encoding="utf-8")
+                (sp / "jinja2" / "__pycache__").mkdir(parents=True, exist_ok=True)
+                (sp / "jinja2" / "__pycache__" / "__init__.cpython-312.pyc").write_bytes(b"pyc")
+                return SimpleNamespace(returncode=0, stdout="Successfully installed\n", stderr="")
+            if isinstance(cmd, list) and len(cmd) >= 3 and ("--version" in cmd or "-c" in cmd):
                 smoke_calls.append({"cmd": list(cmd), "env": dict(kwargs.get("env") or {})})
+                if "--version" in cmd:
+                    return SimpleNamespace(
+                        returncode=0,
+                        stdout="strata_server test-build (packaged)\nstrata-inkling: 0.1.74\nstrata geometry: q4_lite\n",
+                        stderr="",
+                    )
                 return SimpleNamespace(
                     returncode=0,
-                    stdout="strata_server test-build (packaged)\nstrata-inkling: 0.1.74\nstrata geometry: q4_lite\n",
+                    stdout="bundled imports ok: jinja2=3.1.6 regex=2026.9.10 PIL=13.0.0 psutil=7.2.2 zstandard=0.25.0\n",
                     stderr="",
                 )
             if isinstance(cmd, list) and "--build" in cmd:
@@ -667,6 +990,13 @@ class TestEndToEndMockedPackaging(unittest.TestCase):
             "CUDA_PATH_V13_5": str(cuda_root),
             "VCTOOLSREDISTDIR": str(redist_root),
             "PATH": str(cuda_root / "bin" / "x64") + os.pathsep + r"C:\Windows\System32",
+            "PIP_USER": "1",
+            "PIP_TARGET": r"C:\bad-target",
+            "PIP_PREFIX": r"C:\bad-prefix",
+            "PIP_NO_INDEX": "1",
+            "PIP_FIND_LINKS": r"C:\bad-links",
+            "PIP_CONSTRAINT": r"C:\bad-constraints.txt",
+            "PIP_BUILD_CONSTRAINT": r"C:\bad-build-constraints.txt",
         }
         argv = [
             "--cuda", "13.5",
@@ -676,25 +1006,92 @@ class TestEndToEndMockedPackaging(unittest.TestCase):
             "--summary-json", str(summary_path),
             *(extra_argv or []),
         ]
-        with mock.patch.object(os, "name", "nt"), redirect_stdout(io.StringIO()):
-            rc = bwc.main(argv, repo=REPO_ROOT, environ=env, runner=fake_runner, which_fn=fake_which)
+        patched_pin = {**bwc.BUNDLED_PYTHON_PIN, "sha256": fake_py_sha}
+        with (
+            mock.patch.object(os, "name", "nt"),
+            mock.patch.object(bwc, "BUNDLED_PYTHON_PIN", patched_pin),
+            redirect_stdout(io.StringIO()),
+        ):
+            rc = bwc.main(
+                argv,
+                repo=REPO_ROOT,
+                environ=env,
+                runner=fake_runner,
+                which_fn=fake_which,
+                urlopen_fn=fake_urlopen,
+            )
         self.assertEqual(rc, 0)
         summary = json.loads(summary_path.read_text(encoding="utf-8"))
-        return summary, smoke_calls
+        return summary, smoke_calls, pip_calls, download_count["n"]
 
     def test_full_mocked_packaging_zips_sha256_build_info_and_summary(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            summary, smoke_calls = self._run_mocked_build(root)
+            summary, smoke_calls, pip_calls, downloads = self._run_mocked_build(root)
 
             self.assertFalse(summary["dry_run"])
+            self.assertFalse(summary["skip_python"])
             self.assertEqual(summary["build_id"], "test-build")
             self.assertEqual(summary["cuda_version"], "13.5")
             self.assertEqual(summary["binaries"], ["strata.exe", "strata-inkling.exe", "strata-vision.exe"])
-            self.assertEqual(len(smoke_calls), 1)
-            self.assertEqual(smoke_calls[0]["env"].get("PYTHONDONTWRITEBYTECODE"), "1")
-            # CUDA toolkit dir must be stripped from smoke-test PATH so staged cudart is actually tested
-            self.assertNotIn("cuda135", smoke_calls[0]["env"].get("PATH", "").lower())
+            self.assertEqual(summary["bundled_python"], bwc.BUNDLED_PYTHON_VERSION)
+            self.assertEqual(
+                [p.split("==")[0] for p in summary["bundled_python_packages"]],
+                list(bwc.SERVER_PYTHON_PACKAGES),
+            )
+            self.assertEqual(downloads, 1)
+
+            # Verify pip install command flags and isolated env
+            self.assertEqual(len(pip_calls), 1)
+            pip_cmd = pip_calls[0]["cmd"]
+            self.assertTrue(pip_cmd[0].replace("\\", "/").endswith("python/python.exe"))
+            for flag in ("--require-hashes", "--no-deps", "--only-binary=:all:", "--no-warn-script-location", "--cache-dir"):
+                self.assertIn(flag, pip_cmd)
+            pip_env = pip_calls[0]["env"]
+            self.assertEqual(pip_env.get("PYTHONNOUSERSITE"), "1")
+            self.assertEqual(pip_env.get("PYTHONUTF8"), "1")
+            self.assertEqual(pip_env.get("PIP_DISABLE_PIP_VERSION_CHECK"), "1")
+            self.assertNotIn("PYTHONPATH", pip_env)
+            self.assertNotIn("PYTHONHOME", pip_env)
+            for scrubbed in (
+                "PIP_USER",
+                "PIP_TARGET",
+                "PIP_PREFIX",
+                "PIP_NO_INDEX",
+                "PIP_FIND_LINKS",
+                "PIP_CONSTRAINT",
+                "PIP_BUILD_CONSTRAINT",
+            ):
+                self.assertNotIn(scrubbed, pip_env)
+
+            # Verify BOTH smoke test calls ran with bundled python/python.exe -I -B
+            self.assertEqual(len(smoke_calls), 2)
+            for sc in smoke_calls:
+                self.assertTrue(sc["cmd"][0].replace("\\", "/").endswith("python/python.exe"))
+                self.assertIn("-I", sc["cmd"])
+                self.assertEqual(sc["env"].get("PYTHONNOUSERSITE"), "1")
+                self.assertEqual(sc["env"].get("PYTHONUTF8"), "1")
+                self.assertEqual(sc["env"].get("PYTHONDONTWRITEBYTECODE"), "1")
+                # CUDA toolkit dir must be stripped from smoke-test PATH so staged cudart is actually tested
+                self.assertNotIn("cuda135", sc["env"].get("PATH", "").lower())
+            self.assertIn("--version", smoke_calls[0]["cmd"])
+            self.assertIn("-c", smoke_calls[1]["cmd"])
+            probe_src = smoke_calls[1]["cmd"][smoke_calls[1]["cmd"].index("-c") + 1]
+            for mod in (
+                "serve.server",
+                "jinja2",
+                "regex",
+                "PIL",
+                "from PIL import Image",
+                "psutil",
+                "zstandard",
+                "strata_tokenizer",
+                "ssl",
+                "sqlite3",
+                "ctypes",
+                "multiprocessing",
+            ):
+                self.assertIn(mod, probe_src)
 
             # Check Strata ZIP + SHA-256
             strata_zip = Path(summary["artifacts"]["strata"]["path"])
@@ -712,6 +1109,11 @@ class TestEndToEndMockedPackaging(unittest.TestCase):
                 self.assertIn("strata-inkling.exe", names)
                 self.assertIn("strata-vision.exe", names)
                 self.assertIn("build-info.json", names)
+                self.assertIn("python/python.exe", names)
+                self.assertIn("python/python312.dll", names)
+                self.assertIn("python/Lib/site-packages/sitecustomize.py", names)
+                self.assertIn("python/Lib/site-packages/regex/_regex.cp312-win_amd64.pyd", names)
+                self.assertIn("python/Lib/site-packages/PIL/_imaging.cp312-win_amd64.pyd", names)
                 self.assertIn("server/strata_server.py", names)
                 self.assertIn("server/serve/server.py", names)
                 self.assertIn("server/tools/strata_tokenizer.py", names)
@@ -723,18 +1125,22 @@ class TestEndToEndMockedPackaging(unittest.TestCase):
                 self.assertIn("vcruntime140_1.dll", low_names)
                 self.assertFalse(any(bwc.is_cuda_dll(Path(n).name) for n in names))
                 self.assertFalse(any("__pycache__" in n or "/test_" in n or "/web/" in n for n in names))
+                self.assertFalse(any(n.startswith(("python/Scripts/", "python/include/", "python/libs/", "python/tcl/")) for n in names))
+                self.assertFalse(any(n.endswith(".pdb") for n in names))
 
                 build_info = json.loads(zf.read("build-info.json").decode("utf-8"))
                 self.assertEqual(build_info["version"], "test-build")
                 self.assertEqual(build_info["backend"], "cuda")
                 self.assertEqual(build_info["geometry"], "q4_lite")
                 self.assertEqual(build_info["cuda_version"], "13.5")
+                self.assertEqual(build_info["bundled_python"], bwc.BUNDLED_PYTHON_VERSION)
+                self.assertEqual(build_info["bundled_python_packages"], summary["bundled_python_packages"])
 
-                # Extract and verify packaged strata_server.py --version --skip-engine-check reads build-info.json cleanly
+                # Extract and verify packaged strata_server.py --version --skip-engine-check reads build-info.json cleanly under -I
                 extract_dir = root / "extracted"
                 zf.extractall(extract_dir)
                 ver_res = subprocess.run(
-                    [sys.executable, "-B", str(extract_dir / "server" / "strata_server.py"), "--version", "--skip-engine-check"],
+                    [sys.executable, "-I", "-B", str(extract_dir / "server" / "strata_server.py"), "--version", "--skip-engine-check"],
                     capture_output=True,
                     text=True,
                     timeout=30,
@@ -755,12 +1161,36 @@ class TestEndToEndMockedPackaging(unittest.TestCase):
             with zipfile.ZipFile(cudart_zip) as zf:
                 self.assertEqual(sorted(n.lower() for n in zf.namelist()), ["cublas64_13.dll", "cublaslt64_13.dll", "cudart64_13.dll"])
 
+    def test_skip_python_uses_host_smoke_test_and_records_null_metadata(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            summary, smoke_calls, pip_calls, downloads = self._run_mocked_build(
+                root,
+                extra_argv=["--skip-python"],
+            )
+            self.assertEqual(downloads, 0)
+            self.assertEqual(pip_calls, [])
+            self.assertTrue(summary["skip_python"])
+            self.assertIsNone(summary["bundled_python"])
+            self.assertEqual(summary["bundled_python_packages"], [])
+            self.assertEqual(len(smoke_calls), 1)
+            self.assertEqual(smoke_calls[0]["cmd"][0], sys.executable)
+            self.assertIn("-I", smoke_calls[0]["cmd"])
+            self.assertIn("--version", smoke_calls[0]["cmd"])
+
+            with zipfile.ZipFile(summary["artifacts"]["strata"]["path"]) as zf:
+                names = zf.namelist()
+                self.assertFalse(any(n.startswith("python/") for n in names))
+                build_info = json.loads(zf.read("build-info.json").decode("utf-8"))
+                self.assertIsNone(build_info["bundled_python"])
+                self.assertEqual(build_info["bundled_python_packages"], [])
+
     def test_skip_vision_skip_cudart_and_skip_smoke_test(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            summary, smoke_calls = self._run_mocked_build(
+            summary, smoke_calls, _pip_calls, _downloads = self._run_mocked_build(
                 root,
-                extra_argv=["--skip-vision", "--skip-cudart", "--skip-smoke-test"],
+                extra_argv=["--skip-vision", "--skip-cudart", "--skip-smoke-test", "--skip-python"],
             )
             self.assertEqual(smoke_calls, [])
             self.assertEqual(summary["binaries"], ["strata.exe", "strata-inkling.exe"])
@@ -768,6 +1198,7 @@ class TestEndToEndMockedPackaging(unittest.TestCase):
             self.assertNotIn("cudart", summary["artifacts"])
             with zipfile.ZipFile(summary["artifacts"]["strata"]["path"]) as zf:
                 self.assertNotIn("strata-vision.exe", zf.namelist())
+                self.assertFalse(any(n.startswith("python/") for n in zf.namelist()))
 
 
 class TestDryRunPythonAndPowerShell(unittest.TestCase):
@@ -775,6 +1206,7 @@ class TestDryRunPythonAndPowerShell(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             out_dir = Path(td) / "dist"
             build_dir = Path(td) / "build"
+            py_cache = Path(td) / "custom-py-cache"
             summary_path = Path(td) / "dry-summary.json"
             res = subprocess.run(
                 [
@@ -784,6 +1216,7 @@ class TestDryRunPythonAndPowerShell(unittest.TestCase):
                     "--dry-run",
                     "--build-id", "dry1",
                     "--build-dir", str(build_dir),
+                    "--python-cache-dir", str(py_cache),
                     "--out", str(out_dir),
                     "--summary-json", str(summary_path),
                 ],
@@ -795,10 +1228,20 @@ class TestDryRunPythonAndPowerShell(unittest.TestCase):
             self.assertIn("strata_configure", res.stdout)
             self.assertIn("inkling_configure", res.stdout)
             self.assertIn("vision_configure", res.stdout)
+            self.assertIn(f"python={bwc.BUNDLED_PYTHON_VERSION}", res.stdout)
+            self.assertIn("jinja2==", res.stdout)
             self.assertFalse(build_dir.exists())
+            self.assertFalse(py_cache.exists())
             self.assertFalse(out_dir.exists())
             summary = json.loads(summary_path.read_text(encoding="utf-8"))
             self.assertTrue(summary["dry_run"])
+            self.assertFalse(summary["skip_python"])
+            self.assertEqual(summary["bundled_python"], bwc.BUNDLED_PYTHON_VERSION)
+            self.assertEqual(
+                [p.split("==")[0] for p in summary["bundled_python_packages"]],
+                list(bwc.SERVER_PYTHON_PACKAGES),
+            )
+            self.assertEqual(summary["python_cache_dir"], str(py_cache.resolve()))
             self.assertEqual(summary["cuda_archs"], "75-real;80-real;86-real;89-real;120-real;120-virtual")
 
     @unittest.skipUnless(sys.platform == "win32" and shutil.which("powershell.exe"), "Windows PowerShell required")
@@ -806,6 +1249,7 @@ class TestDryRunPythonAndPowerShell(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             out_dir = Path(td) / "dist"
             build_dir = Path(td) / "build"
+            py_cache = Path(td) / "ps-py-cache"
             summary_path = Path(td) / "ps-summary.json"
             ps1 = HERE / "build_windows_cuda.ps1"
             res = subprocess.run(
@@ -819,6 +1263,7 @@ class TestDryRunPythonAndPowerShell(unittest.TestCase):
                     "-BuildId", "psdry",
                     "-Jobs", "4",
                     "-BuildDir", str(build_dir),
+                    "-PythonCacheDir", str(py_cache),
                     "-OutDir", str(out_dir),
                     "-SummaryJson", str(summary_path),
                     "-SkipVision",
@@ -830,6 +1275,7 @@ class TestDryRunPythonAndPowerShell(unittest.TestCase):
             )
             self.assertEqual(res.returncode, 0, f"stdout={res.stdout}\nstderr={res.stderr}")
             self.assertFalse(build_dir.exists())
+            self.assertFalse(py_cache.exists())
             self.assertFalse(out_dir.exists())
             summary = json.loads(summary_path.read_text(encoding="utf-8"))
             self.assertTrue(summary["dry_run"])
@@ -837,9 +1283,34 @@ class TestDryRunPythonAndPowerShell(unittest.TestCase):
             self.assertEqual(summary["jobs"], 4)
             self.assertEqual(summary["cuda_archs"], "86-real;120-real;120-virtual")
             self.assertTrue(summary["skip_vision"])
+            self.assertFalse(summary["skip_python"])
+            self.assertEqual(summary["bundled_python"], bwc.BUNDLED_PYTHON_VERSION)
+            self.assertEqual(summary["python_cache_dir"], str(py_cache.resolve()))
             self.assertTrue(summary["use_ccache"])
             self.assertNotIn("vision_configure", summary["commands"])
             self.assertIn("-DCMAKE_CUDA_COMPILER_LAUNCHER=ccache", summary["commands"]["strata_configure"])
+
+            # Verify -SkipPython switch forwarding
+            summary_skip = Path(td) / "ps-summary-skip.json"
+            res_skip = subprocess.run(
+                [
+                    "powershell.exe",
+                    "-NoProfile",
+                    "-ExecutionPolicy", "Bypass",
+                    "-File", str(ps1),
+                    "-DryRun",
+                    "-SkipPython",
+                    "-SummaryJson", str(summary_skip),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(res_skip.returncode, 0, f"stdout={res_skip.stdout}\nstderr={res_skip.stderr}")
+            skip_data = json.loads(summary_skip.read_text(encoding="utf-8"))
+            self.assertTrue(skip_data["skip_python"])
+            self.assertIsNone(skip_data["bundled_python"])
+            self.assertEqual(skip_data["bundled_python_packages"], [])
 
     @unittest.skipUnless(sys.platform == "win32" and shutil.which("powershell.exe"), "Windows PowerShell required")
     def test_powershell_stderr_merge_safe_under_error_action_stop(self):

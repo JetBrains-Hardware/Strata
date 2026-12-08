@@ -4,7 +4,8 @@
 Supports both Inkling-2-Mini GGUF (`strata-inkling.exe`) and Qwen4-35B-A3B GGUF
 (`strata.exe` built with `-DSTRATA_GEOMETRY=q4_lite` + optional `strata-vision.exe`),
 packaged alongside the standalone `server/` wrapper (`strata_server.py`, `serve/`,
-`strata_control/`, and required `tools/` helpers).
+`strata_control/`, and required `tools/` helpers) and a pinned self-contained
+CPython 3.12 runtime with hash-locked server wheels in `python/`.
 
 Outputs in `--out` (default `<repo>/dist`):
   - `strata-<build>-bin-win-cuda-<cuda>-x64.zip` (+ `.sha256`)
@@ -25,15 +26,20 @@ import dataclasses
 import datetime
 import fnmatch
 import hashlib
+import http.client
 import json
 import os
 import re
 import shutil
+import ssl
 import struct
 import subprocess
+import tarfile
 import tempfile
+import urllib.error
+import urllib.request
 import zipfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Mapping, Sequence
 
 HERE = Path(__file__).resolve().parent
@@ -43,12 +49,29 @@ if str(PACKAGING_DIR) not in sys.path:
     sys.path.insert(0, str(PACKAGING_DIR))
 
 import binary_deps  # noqa: E402
+import package_terminal  # noqa: E402
 
 DEFAULT_CUDA_VERSION = "13.5"
 DEFAULT_ARCHS = "75;80;86;89;120"
 DEFAULT_JOBS = 6
 QWEN4_GEOMETRY = "q4_lite"
 SHA256_CHUNK_BYTES = 1 << 20
+
+# Standalone CPython pin reused directly from `tools/packaging/package_terminal.py`.
+BUNDLED_PYTHON_VERSION: str = package_terminal.PYTHON_VERSION
+BUNDLED_PYTHON_PIN: dict[str, str] = dict(package_terminal.PYTHON_PINS["windows-x86_64"])
+PYTHON_LOCK_REL: str = "tools/packaging/locks/runtime-windows-x86_64-cp312.txt"
+SERVER_PYTHON_PACKAGES: tuple[str, ...] = (
+    "jinja2",
+    "markupsafe",
+    "regex",
+    "pillow",
+    "psutil",
+    "zstandard",
+)
+# Windows System32 OS DLL imported by CPython 3.12's stdlib `DLLs/_msi.pyd` that is not in `binary_deps.WINDOWS_OS`.
+PYTHON_EXTRA_WINDOWS_OS: frozenset[str] = frozenset({"cabinet.dll"})
+PE_BINARY_SUFFIXES: frozenset[str] = frozenset({".exe", ".dll", ".pyd"})
 
 # Curated `terminal/tools/` helper modules imported by `strata_server.py`, `serve/`, and `strata_control/`.
 SERVER_TOOLS_FILES: tuple[str, ...] = (
@@ -819,11 +842,396 @@ def _link_or_copy(src: Path, dst: Path) -> None:
         shutil.copy2(src, dst)
 
 
+def _normalize_pkg_name(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name.strip()).lower()
+
+
+def filter_requirements_lock(
+    lock_path: Path,
+    packages: Sequence[str] = SERVER_PYTHON_PACKAGES,
+) -> str:
+    """Filter a hash-pinned requirements lock file for only `packages`.
+
+    Parses multi-line `\\`-continued blocks with `--hash=sha256:...` entries and raises
+    `BuildError` if the lock file is missing or any required package (or its SHA-256 hash) is absent.
+    """
+    try:
+        raw_lines = lock_path.read_text(encoding="utf-8").splitlines()
+    except OSError as exc:
+        raise BuildError(f"Failed to read Python lock file {lock_path}: {exc}") from exc
+
+    blocks: dict[str, list[str]] = {}
+    current: list[str] = []
+
+    def _commit(lines: list[str]) -> None:
+        if not lines:
+            return
+        m = re.match(r"^\s*([A-Za-z0-9_.-]+)==([^\s\\;]+)", lines[0])
+        if not m:
+            return
+        norm = _normalize_pkg_name(m.group(1))
+        blocks[norm] = list(lines)
+
+    for line in raw_lines:
+        stripped = line.strip()
+        if not current:
+            if not stripped or stripped.startswith("#"):
+                continue
+            current = [line]
+        else:
+            current.append(line)
+        if not line.rstrip().endswith("\\"):
+            _commit(current)
+            current = []
+    if current:
+        _commit(current)
+
+    wanted: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for pkg in packages:
+        norm = _normalize_pkg_name(pkg)
+        if norm and norm not in seen:
+            seen.add(norm)
+            wanted.append((pkg, norm))
+
+    missing: list[str] = []
+    no_hash: list[str] = []
+    selected: list[list[str]] = []
+    for raw_name, norm in wanted:
+        entry = blocks.get(norm)
+        if entry is None:
+            missing.append(raw_name)
+            continue
+        joined = "\n".join(entry)
+        if not re.search(r"--hash=sha256:[0-9a-fA-F]{64}\b", joined):
+            no_hash.append(raw_name)
+            continue
+        selected.append(entry)
+
+    if missing:
+        raise BuildError(
+            f"Required server Python package(s) missing from lock file {lock_path}: {', '.join(missing)}"
+        )
+    if no_hash:
+        raise BuildError(
+            f"Lock file {lock_path} has no --hash=sha256 entry for package(s): {', '.join(no_hash)}"
+        )
+
+    out_lines = [f"# Filtered server runtime lock from {lock_path.name}"]
+    for entry in selected:
+        out_lines.extend(entry)
+    return "\n".join(out_lines) + "\n"
+
+
+def parse_lock_package_specs(lock_text: str) -> list[str]:
+    """Extract `name==version` entries from filtered requirements lock text."""
+    specs: list[str] = []
+    for line in lock_text.splitlines():
+        m = re.match(r"^\s*([A-Za-z0-9_.-]+)==([^\s\\;]+)", line)
+        if m:
+            specs.append(f"{_normalize_pkg_name(m.group(1))}=={m.group(2)}")
+    return specs
+
+
+def _make_ssl_context() -> ssl.SSLContext:
+    """Use `truststore` system certificate store when available (corporate TLS proxies), else default SSL context."""
+    try:
+        import truststore  # type: ignore[import-not-found]
+        return truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    except ImportError:
+        return ssl.create_default_context()
+
+
+def fetch_standalone_python(
+    cache_dir: Path,
+    *,
+    pin: Mapping[str, str] | None = None,
+    urlopen_fn: Callable[..., Any] | None = None,
+) -> Path:
+    """Download (if not already cached and SHA-256-verified) the pinned standalone CPython tarball atomically."""
+    pin_cfg = BUNDLED_PYTHON_PIN if pin is None else pin
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    archive = cache_dir / pin_cfg["file"].replace("+", "_")
+    expected_sha = str(pin_cfg["sha256"]).strip().lower()
+
+    if archive.is_file():
+        got = sha256_file(archive)
+        if got == expected_sha:
+            print(f"[python] using cached {archive.name} (sha256 verified)", flush=True)
+            return archive
+        print(f"[python] cached {archive.name} failed sha256 verification; re-downloading", flush=True)
+        archive.unlink(missing_ok=True)
+
+    url = pin_cfg["url"]
+    print(f"[python] downloading standalone CPython from {url}", flush=True)
+    part = cache_dir / f".{archive.name}.part.{os.getpid()}"
+    opener = urlopen_fn or urllib.request.urlopen
+    ssl_ctx = _make_ssl_context()
+    req = urllib.request.Request(url, headers={"User-Agent": "Strata-Build/1.0"})
+    digest = hashlib.sha256()
+
+    try:
+        with opener(req, timeout=300, context=ssl_ctx) as resp, part.open("wb") as fh:
+            while True:
+                chunk = resp.read(SHA256_CHUNK_BYTES)
+                if not chunk:
+                    break
+                fh.write(chunk)
+                digest.update(chunk)
+    except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as exc:
+        part.unlink(missing_ok=True)
+        raise BuildError(f"Failed to download standalone CPython from {url}: {exc}") from exc
+    except BaseException:
+        part.unlink(missing_ok=True)
+        raise
+
+    got = digest.hexdigest().lower()
+    if got != expected_sha:
+        part.unlink(missing_ok=True)
+        raise BuildError(
+            f"Standalone CPython SHA-256 mismatch for {url}: expected {expected_sha}, got {got}"
+        )
+
+    os.replace(part, archive)
+    return archive
+
+
+def extract_standalone_python(archive: Path, dest_root: Path) -> Path:
+    """Safely extract standalone CPython tarball into `dest_root` (no path traversal, no symlinks)."""
+    dest_resolved = dest_root.resolve()
+    try:
+        with tarfile.open(archive, mode="r:*") as tf:
+            for member in tf.getmembers():
+                if member.issym() or member.islnk():
+                    raise BuildError(f"Refusing symlink/hardlink in standalone CPython archive: {member.name!r}")
+                if not (member.isdir() or member.isfile()):
+                    raise BuildError(f"Refusing special tar entry in standalone CPython archive: {member.name!r}")
+
+                raw_name = member.name.replace("\\", "/")
+                if raw_name in (".", "./") and member.isdir():
+                    continue
+                if raw_name.startswith("/") or re.match(r"^[A-Za-z]:", raw_name):
+                    raise BuildError(f"Refusing absolute path in standalone CPython archive: {member.name!r}")
+
+                posix_parts = [p for p in PurePosixPath(raw_name).parts if p not in ("", ".")]
+                if not posix_parts or any(p == ".." for p in posix_parts):
+                    raise BuildError(f"Refusing path traversal in standalone CPython archive: {member.name!r}")
+                if posix_parts[0] != "python":
+                    raise BuildError(
+                        f"Refusing unexpected top-level path outside python/ in CPython archive: {member.name!r}"
+                    )
+
+                target = dest_root.joinpath(*posix_parts)
+                target_resolved = target.resolve()
+                try:
+                    target_resolved.relative_to(dest_resolved)
+                except ValueError as exc:
+                    raise BuildError(
+                        f"Refusing path escaping destination root in CPython archive: {member.name!r}"
+                    ) from exc
+
+                if member.isdir():
+                    target.mkdir(parents=True, exist_ok=True)
+                else:
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    src_stream = tf.extractfile(member)
+                    if src_stream is None:
+                        raise BuildError(f"Failed to read file member {member.name!r} from {archive}")
+                    with src_stream, target.open("wb") as dst_fh:
+                        shutil.copyfileobj(src_stream, dst_fh, length=SHA256_CHUNK_BYTES)
+    except BuildError:
+        raise
+    except (tarfile.TarError, OSError) as exc:
+        raise BuildError(f"Failed to extract standalone CPython archive {archive}: {exc}") from exc
+
+    bundled_py = dest_root / "python" / "python.exe"
+    if not bundled_py.is_file():
+        raise BuildError(f"Extracted standalone CPython archive did not produce {bundled_py}")
+    return bundled_py
+
+
+def install_server_wheels(
+    bundled_py: Path,
+    filtered_lock_path: Path,
+    pip_cache: Path,
+    *,
+    runner: Callable[..., Any] = subprocess.run,
+    base_env: Mapping[str, str] | None = None,
+) -> None:
+    """Install hash-locked server wheels into `bundled_py` using isolated environment and local pip cache."""
+    pip_cache.mkdir(parents=True, exist_ok=True)
+    src_env = os.environ if base_env is None else base_env
+    scrub_vars = {
+        "PYTHONPATH",
+        "PYTHONHOME",
+        "PIP_REQUIRE_VIRTUALENV",
+        "PIP_USER",
+        "PIP_TARGET",
+        "PIP_PREFIX",
+        "PIP_NO_INDEX",
+        "PIP_FIND_LINKS",
+        "PIP_CONSTRAINT",
+        "PIP_BUILD_CONSTRAINT",
+    }
+    env = {k: v for k, v in src_env.items() if k.upper() not in scrub_vars}
+    env["PYTHONNOUSERSITE"] = "1"
+    env["PYTHONUTF8"] = "1"
+    env["PIP_DISABLE_PIP_VERSION_CHECK"] = "1"
+    env["PIP_NO_INPUT"] = "1"
+    env["PIP_CONFIG_FILE"] = os.devnull
+
+    cmd = [
+        str(bundled_py),
+        "-m", "pip", "install",
+        "--require-hashes",
+        "--no-deps",
+        "--only-binary=:all:",
+        "--no-warn-script-location",
+        "--cache-dir", str(pip_cache),
+        "-r", str(filtered_lock_path),
+    ]
+    print("+ " + subprocess.list2cmdline(cmd), flush=True)
+    try:
+        res = runner(cmd, env=env)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise BuildError(f"Failed to invoke bundled pip install: {exc}") from exc
+    if res.returncode != 0:
+        detail = ((getattr(res, "stderr", "") or "") + "\n" + (getattr(res, "stdout", "") or "")).strip()
+        suffix = f"\n{detail}" if detail else ""
+        raise BuildError(f"Bundled pip install failed with exit code {res.returncode}{suffix}")
+
+
+def write_python_sitecustomize(python_dir: Path) -> Path:
+    """Write Strata's `_wmi` guard `sitecustomize.py` into `python_dir/Lib/site-packages`."""
+    path = python_dir / "Lib" / "site-packages" / "sitecustomize.py"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(package_terminal.SITECUSTOMIZE, encoding="utf-8", newline="\n")
+    return path
+
+
+def verify_pe_x64_tree(root: Path, *, label: str = "python") -> None:
+    """Verify every `.exe`, `.dll`, and `.pyd` under `root` is PE32+ x64 (0x8664 / 0x20B)."""
+    non_x64: list[str] = []
+    for entry in sorted(root.rglob("*")):
+        if not entry.is_file() or entry.is_symlink():
+            continue
+        if entry.suffix.lower() not in PE_BINARY_SUFFIXES:
+            continue
+        if not is_pe_x64(entry):
+            non_x64.append(f"{label}/{entry.relative_to(root).as_posix()}")
+    if non_x64:
+        raise BuildError(
+            "Found non-x64 PE binary (expected PE32+ x64 0x8664/0x20B): " + ", ".join(non_x64)
+        )
+
+
+def prune_bundled_python(python_dir: Path) -> list[str]:
+    """Strip non-runtime and non-x64-stub files from `python_dir` and verify all remaining PEs are x64."""
+    if not python_dir.is_dir():
+        raise BuildError(f"Bundled python directory does not exist: {python_dir}")
+
+    pruned: list[str] = []
+
+    def _remove(path: Path) -> None:
+        if not path.exists() and not path.is_symlink():
+            return
+        pruned.append(path.relative_to(python_dir).as_posix())
+        if path.is_dir() and not path.is_symlink():
+            shutil.rmtree(path)
+        else:
+            path.unlink()
+
+    # Non-runtime directories & stub-bearing stdlib modules
+    for rel in (
+        "tcl",
+        "Scripts",
+        "include",
+        "libs",
+        "Lib/ensurepip",
+        "Lib/venv",
+        "Lib/test",
+        "Lib/idlelib",
+        "Lib/tkinter",
+        "Lib/turtledemo",
+        "Lib/lib2to3",
+    ):
+        _remove(python_dir / rel)
+
+    # Build-only site-packages (pip, setuptools, wheel and their dist-info/non-x64 stubs)
+    site_packages = python_dir / "Lib" / "site-packages"
+    if site_packages.is_dir():
+        for entry in sorted(site_packages.iterdir()):
+            low = entry.name.lower()
+            if any(fnmatch.fnmatchcase(low, pat) for pat in ("pip*", "setuptools*", "wheel*")):
+                _remove(entry)
+
+    # Dangling Tcl/Tk native modules and DLLs
+    dlls_dir = python_dir / "DLLs"
+    if dlls_dir.is_dir():
+        for entry in sorted(dlls_dir.iterdir()):
+            low = entry.name.lower()
+            if any(fnmatch.fnmatchcase(low, pat) for pat in ("_tkinter*.pyd", "tcl*.dll", "tk*.dll")):
+                _remove(entry)
+
+    # Remove all __pycache__ directories and *.pdb debug symbols
+    for cache_dir in sorted(python_dir.rglob("__pycache__"), reverse=True):
+        if cache_dir.is_dir():
+            _remove(cache_dir)
+    for file_path in sorted(python_dir.rglob("*")):
+        if file_path.is_file() and file_path.suffix.lower() == ".pdb":
+            _remove(file_path)
+
+    verify_pe_x64_tree(python_dir, label="python")
+    return sorted(pruned)
+
+
+def stage_bundled_python(
+    repo: Path,
+    strata_stage: Path,
+    python_cache_dir: Path,
+    lock_tmp_dir: Path,
+    *,
+    pin: Mapping[str, str] | None = None,
+    packages: Sequence[str] = SERVER_PYTHON_PACKAGES,
+    runner: Callable[..., Any] = subprocess.run,
+    urlopen_fn: Callable[..., Any] | None = None,
+    base_env: Mapping[str, str] | None = None,
+) -> tuple[Path, list[str], list[str]]:
+    """Fetch, extract, install hash-locked server wheels, write sitecustomize, and prune `<strata_stage>/python/`."""
+    lock_path = repo / PYTHON_LOCK_REL
+    filtered_lock_text = filter_requirements_lock(lock_path, packages)
+    pkg_specs = parse_lock_package_specs(filtered_lock_text)
+
+    archive = fetch_standalone_python(python_cache_dir, pin=pin, urlopen_fn=urlopen_fn)
+    bundled_py = extract_standalone_python(archive, strata_stage)
+
+    filtered_lock_file = lock_tmp_dir / "server-requirements-lock.txt"
+    filtered_lock_file.write_text(filtered_lock_text, encoding="utf-8")
+
+    install_server_wheels(
+        bundled_py,
+        filtered_lock_file,
+        python_cache_dir / "pip",
+        runner=runner,
+        base_env=base_env,
+    )
+    write_python_sitecustomize(strata_stage / "python")
+    pruned = prune_bundled_python(strata_stage / "python")
+    print(
+        f"[python] staged CPython {BUNDLED_PYTHON_VERSION} with {len(pkg_specs)} wheel(s) "
+        f"(pruned {len(pruned)} non-runtime path(s))",
+        flush=True,
+    )
+    return bundled_py, pkg_specs, pruned
+
+
 def audit_combined_dlls(strata_stage: Path, cudart_stage: Path) -> None:
-    """Verify Strata staging carries zero CUDA DLLs, every staged binary is PE x64, and combined imports
-    have zero uncovered DLLs."""
+    """Verify Strata staging carries zero CUDA DLLs, every staged PE binary (`.exe`/`.dll`/`.pyd`,
+    including `python/`) is PE32+ x64, and combined imports have zero uncovered DLLs."""
     leaked_cuda = sorted(
-        p.name for p in strata_stage.iterdir() if p.is_file() and is_cuda_dll(p.name)
+        p.relative_to(strata_stage).as_posix()
+        for p in strata_stage.rglob("*")
+        if p.is_file() and not p.is_symlink() and is_cuda_dll(p.name)
     )
     if leaked_cuda:
         raise BuildError(
@@ -831,34 +1239,83 @@ def audit_combined_dlls(strata_stage: Path, cudart_stage: Path) -> None:
         )
 
     non_x64: list[str] = []
+    for label, src_dir in (("strata", strata_stage), ("cudart", cudart_stage)):
+        if not src_dir.is_dir():
+            continue
+        for entry in sorted(src_dir.rglob("*")):
+            if not entry.is_file() or entry.is_symlink():
+                continue
+            if entry.suffix.lower() not in PE_BINARY_SUFFIXES:
+                continue
+            if not is_pe_x64(entry):
+                non_x64.append(f"{label}/{entry.relative_to(src_dir).as_posix()}")
+
+    if non_x64:
+        raise BuildError(
+            "DLL audit failed: staged binary/DLL/PYD is not PE32+ x64 (0x8664/0x20B): " + ", ".join(non_x64)
+        )
+
+    uncovered_pairs: list[tuple[str, str]] = []
     with tempfile.TemporaryDirectory(prefix="strata-dll-audit-") as td:
-        combined = Path(td)
-        for label, src_dir in (("strata", strata_stage), ("cudart", cudart_stage)):
+        td_path = Path(td)
+
+        # 1. Strict top-level engine + cudart audit (engine binaries must not rely on DLLs inside python/).
+        combined_engine = td_path / "engine"
+        combined_engine.mkdir()
+        for src_dir in (strata_stage, cudart_stage):
             if not src_dir.is_dir():
                 continue
-            for entry in sorted(src_dir.iterdir()):
-                if not entry.is_file():
+            for entry in sorted(src_dir.rglob("*")):
+                if not entry.is_file() or entry.is_symlink():
                     continue
-                if entry.suffix.lower() not in (".exe", ".dll"):
+                if entry.suffix.lower() not in PE_BINARY_SUFFIXES:
                     continue
-                if not is_pe_x64(entry):
-                    non_x64.append(f"{label}/{entry.name}")
-                dst = combined / entry.name
+                rel = entry.relative_to(src_dir)
+                if src_dir == strata_stage and rel.parts and rel.parts[0].lower() == "python":
+                    continue
+                dst = combined_engine / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
                 if not dst.exists():
                     _link_or_copy(entry, dst)
+        uncovered_pairs.extend(binary_deps.uncovered(combined_engine))
 
-        if non_x64:
-            raise BuildError(
-                "DLL audit failed: staged binary/DLL is not PE32+ x64 (0x8664/0x20B): " + ", ".join(non_x64)
-            )
+        # 2. Bundled python/ audit (python/, python/DLLs/, and wheel companion DLL dirs in site-packages).
+        python_stage = strata_stage / "python"
+        if python_stage.is_dir():
+            combined_py = td_path / "py"
+            combined_py.mkdir()
+            py_lib_dirs: set[str] = {"python"}
+            if (python_stage / "DLLs").is_dir():
+                py_lib_dirs.add("python/DLLs")
 
-        uncovered_pairs = binary_deps.uncovered(combined)
-        if uncovered_pairs:
-            lines = "\n".join(f"  {rel} -> {dll}" for rel, dll in sorted(set(uncovered_pairs)))
-            raise BuildError(
-                "DLL audit failed: binary imports are not covered by Strata staging + cudart + Windows OS/driver:\n"
-                + lines
+            for entry in sorted(python_stage.rglob("*")):
+                if not entry.is_file() or entry.is_symlink():
+                    continue
+                if entry.suffix.lower() not in PE_BINARY_SUFFIXES:
+                    continue
+                rel = entry.relative_to(strata_stage)
+                dst = combined_py / rel
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                _link_or_copy(entry, dst)
+                if entry.suffix.lower() == ".dll" and len(rel.parts) >= 4:
+                    if rel.parts[1].lower() == "lib" and rel.parts[2].lower() == "site-packages":
+                        py_lib_dirs.add(rel.parent.as_posix())
+
+            (combined_py / "BUILD.json").write_text(
+                json.dumps({"lib_dirs": sorted(py_lib_dirs)}, indent=2) + "\n",
+                encoding="utf-8",
             )
+            for rel, dll in binary_deps.uncovered(combined_py):
+                if dll.lower() in PYTHON_EXTRA_WINDOWS_OS:
+                    continue
+                uncovered_pairs.append((rel, dll))
+
+    if uncovered_pairs:
+        lines = "\n".join(f"  {rel} -> {dll}" for rel, dll in sorted(set(uncovered_pairs)))
+        raise BuildError(
+            "DLL audit failed: binary imports are not covered by Strata staging + cudart + Windows OS/driver:\n"
+            + lines
+        )
 
 
 def _should_exclude_server_entry(name: str, is_dir: bool) -> bool:
@@ -931,6 +1388,8 @@ def write_build_info(
     binaries: Sequence[str],
     bundled_dlls: Sequence[str],
     cudart_dlls: Sequence[str],
+    bundled_python: str | None = None,
+    bundled_python_packages: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Write `build-info.json` compatible with `tools/junie/strata_server.py`."""
     payload: dict[str, Any] = {
@@ -950,6 +1409,8 @@ def write_build_info(
         "binaries": list(binaries),
         "bundled_dlls": sorted(bundled_dlls, key=str.lower),
         "cudart_dlls": list(cudart_dlls),
+        "bundled_python": bundled_python,
+        "bundled_python_packages": list(bundled_python_packages),
     }
     (strata_stage / "build-info.json").write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     return payload
@@ -968,22 +1429,42 @@ def run_smoke_test(
     strata_stage: Path,
     cudart_stage: Path,
     *,
+    python_exe: Path | None = None,
+    skip_python: bool = False,
     cuda_root: Path | None = None,
     runner: Callable[..., Any] = subprocess.run,
     base_env: Mapping[str, str] | None = None,
 ) -> str:
-    """Run `[sys.executable, '-B', staged/server/strata_server.py, '--version']` with staged + cudart on PATH."""
+    """Run staged `strata_server.py --version` and (when bundled Python is present) verify server imports.
+
+    Uses `<strata_stage>/python/python.exe` unless `--skip-python` is set (in which case `sys.executable`),
+    invoked with `-I -B` and isolated environment (`PYTHONNOUSERSITE=1`, `PYTHONUTF8=1`, `PYTHONDONTWRITEBYTECODE=1`).
+    """
     env = _normalize_win_env(base_env)
     cleaned_path = _strip_cuda_from_path(env.get("PATH", ""), cuda_root)
     prefix = [str(strata_stage), str(cudart_stage)]
     env["PATH"] = os.pathsep.join(prefix + ([cleaned_path] if cleaned_path else []))
+    env["PYTHONNOUSERSITE"] = "1"
+    env["PYTHONUTF8"] = "1"
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env.pop("PYTHONPATH", None)
+    env.pop("PYTHONHOME", None)
 
-    cmd = [sys.executable, "-B", str(strata_stage / "server" / "strata_server.py"), "--version"]
+    bundled_candidate = strata_stage / "python" / "python.exe"
+    if python_exe is not None:
+        py = str(python_exe)
+        using_bundled = not skip_python
+    elif not skip_python and bundled_candidate.is_file():
+        py = str(bundled_candidate)
+        using_bundled = True
+    else:
+        py = sys.executable
+        using_bundled = False
+
+    ver_cmd = [py, "-I", "-B", str(strata_stage / "server" / "strata_server.py"), "--version"]
     try:
         res = runner(
-            cmd,
+            ver_cmd,
             capture_output=True,
             text=True,
             errors="replace",
@@ -994,11 +1475,53 @@ def run_smoke_test(
     except (OSError, subprocess.SubprocessError) as exc:
         raise BuildError(f"Smoke test failed to execute: {exc}") from exc
 
-    output = (res.stdout or "").strip()
+    ver_output = (res.stdout or "").strip()
     if res.returncode != 0:
-        err_out = ((res.stderr or "") + "\n" + output).strip()
-        raise BuildError(f"Smoke test failed (exit {res.returncode}):\n{err_out}")
-    return output
+        err_out = ((res.stderr or "") + "\n" + ver_output).strip()
+        raise BuildError(f"Smoke test (--version) failed (exit {res.returncode}):\n{err_out}")
+
+    outputs = [ver_output] if ver_output else []
+
+    if using_bundled:
+        server_dir = str((strata_stage / "server").resolve())
+        probe_code = (
+            "import pathlib, sys\n"
+            f"srv = pathlib.Path({server_dir!r})\n"
+            "sys.path.insert(0, str(srv / 'tools'))\n"
+            "sys.path.insert(0, str(srv))\n"
+            "import ssl, sqlite3, ctypes, multiprocessing\n"
+            "import jinja2, regex, PIL, psutil, zstandard, strata_tokenizer, serve.server\n"
+            "from PIL import Image\n"
+            "print('bundled imports ok:', "
+            "f'jinja2={jinja2.__version__}', "
+            "f'regex={regex.__version__}', "
+            "f'PIL={PIL.__version__}', "
+            "f'psutil={psutil.__version__}', "
+            "f'zstandard={zstandard.__version__}', "
+            "f'Image={Image.__name__}')\n"
+        )
+        imp_cmd = [py, "-I", "-B", "-c", probe_code]
+        try:
+            imp_res = runner(
+                imp_cmd,
+                capture_output=True,
+                text=True,
+                errors="replace",
+                timeout=60,
+                env=env,
+                cwd=str(strata_stage),
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise BuildError(f"Smoke test (bundled imports) failed to execute: {exc}") from exc
+
+        imp_output = (imp_res.stdout or "").strip()
+        if imp_res.returncode != 0:
+            err_out = ((imp_res.stderr or "") + "\n" + imp_output).strip()
+            raise BuildError(f"Smoke test (bundled imports) failed (exit {imp_res.returncode}):\n{err_out}")
+        if imp_output:
+            outputs.append(imp_output)
+
+    return "\n".join(outputs)
 
 
 def sha256_file(path: Path) -> str:
@@ -1126,7 +1649,15 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--use-ccache", action="store_true", help="Configure CMake C/CXX/CUDA compiler launchers with ccache.")
     ap.add_argument("--skip-vision", action="store_true", help="Skip building and packaging strata-vision.exe.")
     ap.add_argument("--skip-cudart", action="store_true", help="Skip writing the cudart ZIP archive.")
-    ap.add_argument("--skip-smoke-test", action="store_true", help="Skip running staged strata_server.py --version.")
+    ap.add_argument("--skip-python", action="store_true", help="Skip bundling standalone CPython and server wheels into python/.")
+    ap.add_argument(
+        "--python-cache-dir",
+        type=Path,
+        default=None,
+        metavar="DIR",
+        help="Cache directory for standalone CPython tarball and pip wheels (default: <build-dir>/python-cache).",
+    )
+    ap.add_argument("--skip-smoke-test", action="store_true", help="Skip running staged strata_server.py --version and import checks.")
     ap.add_argument("--dry-run", action="store_true", help="Print planned toolchains, CMake commands, and outputs without building.")
     ap.add_argument(
         "--summary-json",
@@ -1145,6 +1676,7 @@ def run_build(
     environ: Mapping[str, str] | None = None,
     runner: Callable[..., Any] = subprocess.run,
     which_fn: Callable[..., str | None] = shutil.which,
+    urlopen_fn: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
     """Execute (or dry-run) the Windows x64 CUDA build and packaging workflow."""
     cuda_version, cuda_major = parse_cuda_version(args.cuda)
@@ -1162,6 +1694,7 @@ def run_build(
 
     build_root = (args.build_dir or (repo / "build" / f"junie-win-cuda-{cuda_version}")).resolve()
     out_dir = (args.out or (repo / "dist")).resolve()
+    python_cache_dir = (args.python_cache_dir or (build_root / "python-cache")).resolve()
 
     strata_build = build_root / "strata"
     inkling_build = build_root / "inkling"
@@ -1225,12 +1758,27 @@ def run_build(
 
     planned_binaries = ["strata.exe", "strata-inkling.exe"] + ([] if args.skip_vision else ["strata-vision.exe"])
     planned_cudart_dlls = list(required_cuda_dlls(cuda_major))
+    planned_python: str | None = None if args.skip_python else BUNDLED_PYTHON_VERSION
+    planned_python_packages: list[str] = (
+        []
+        if args.skip_python
+        else parse_lock_package_specs(filter_requirements_lock(repo / PYTHON_LOCK_REL, SERVER_PYTHON_PACKAGES))
+    )
 
     if args.dry_run:
         print(f"[dry-run] build_id={build_id} git_sha={git_sha} engine={engine_version} inkling={inkling_version}")
         print(f"[dry-run] cuda={cuda.version} ({cuda.root}) archs={arch_spec.cmake_archs} jobs={jobs}")
         print(f"[dry-run] build_dir={build_root}")
         print(f"[dry-run] out_dir={out_dir}")
+        if args.skip_python:
+            print("[dry-run] python=skipped (--skip-python)")
+        else:
+            print(
+                f"[dry-run] python={BUNDLED_PYTHON_VERSION} "
+                f"({BUNDLED_PYTHON_PIN['file']}, sha256={BUNDLED_PYTHON_PIN['sha256']})"
+            )
+            print(f"[dry-run] python_cache_dir={python_cache_dir}")
+            print(f"[dry-run] python_packages={', '.join(planned_python_packages)}")
         for note in dry_notes:
             print(f"[dry-run] note: {note}")
         for step, cmd in commands.items():
@@ -1253,9 +1801,13 @@ def run_build(
             "use_ccache": bool(args.use_ccache),
             "skip_vision": bool(args.skip_vision),
             "skip_cudart": bool(args.skip_cudart),
+            "skip_python": bool(args.skip_python),
             "skip_smoke_test": bool(args.skip_smoke_test),
             "build_dir": str(build_root),
             "out_dir": str(out_dir),
+            "python_cache_dir": None if args.skip_python else str(python_cache_dir),
+            "bundled_python": planned_python,
+            "bundled_python_packages": planned_python_packages,
             "binaries": planned_binaries,
             "cudart_dlls": planned_cudart_dlls,
             "commands": commands,
@@ -1299,7 +1851,7 @@ def run_build(
         if vision_exe is None:
             raise BuildError(f"Expected built binary not found: {vision_build / 'bin' / 'strata-vision.exe'}")
 
-    # Stage runtime + cudart, audit DLLs, smoke test, and write atomic archives
+    # Stage runtime + cudart + bundled Python, audit DLLs, smoke test, and write atomic archives
     with tempfile.TemporaryDirectory(prefix="strata-junie-stage-") as td:
         stage_root = Path(td)
         strata_stage = stage_root / "strata"
@@ -1317,9 +1869,25 @@ def run_build(
         cudart_dlls = collect_cuda_dlls(cuda.root, cuda.major, cudart_stage)
         redist_dirs = vc_redist_search_dirs(env, cuda_root=cuda.root)
         bundled_dlls = bundle_vc_redist_dlls(strata_stage, cudart_stage, redist_dirs)
-        audit_combined_dlls(strata_stage, cudart_stage)
+
+        bundled_py_exe: Path | None = None
+        bundled_python_ver: str | None = None
+        bundled_python_pkgs: list[str] = []
+        if not args.skip_python:
+            bundled_py_exe, bundled_python_pkgs, _pruned = stage_bundled_python(
+                repo,
+                strata_stage,
+                python_cache_dir,
+                stage_root,
+                runner=runner,
+                urlopen_fn=urlopen_fn,
+                base_env=env,
+            )
+            bundled_python_ver = BUNDLED_PYTHON_VERSION
 
         stage_server_tree(repo, strata_stage / "server")
+        audit_combined_dlls(strata_stage, cudart_stage)
+
         build_info = write_build_info(
             strata_stage,
             build_id=build_id,
@@ -1331,6 +1899,8 @@ def run_build(
             binaries=staged_binaries,
             bundled_dlls=bundled_dlls,
             cudart_dlls=cudart_dlls,
+            bundled_python=bundled_python_ver,
+            bundled_python_packages=bundled_python_pkgs,
         )
 
         smoke_output: str | None = None
@@ -1338,6 +1908,8 @@ def run_build(
             smoke_output = run_smoke_test(
                 strata_stage,
                 cudart_stage,
+                python_exe=bundled_py_exe,
+                skip_python=bool(args.skip_python),
                 cuda_root=cuda.root,
                 runner=runner,
                 base_env=env,
@@ -1367,9 +1939,13 @@ def run_build(
         "use_ccache": bool(args.use_ccache),
         "skip_vision": bool(args.skip_vision),
         "skip_cudart": bool(args.skip_cudart),
+        "skip_python": bool(args.skip_python),
         "skip_smoke_test": bool(args.skip_smoke_test),
         "build_dir": str(build_root),
         "out_dir": str(out_dir),
+        "python_cache_dir": None if args.skip_python else str(python_cache_dir),
+        "bundled_python": bundled_python_ver,
+        "bundled_python_packages": bundled_python_pkgs,
         "binaries": staged_binaries,
         "bundled_dlls": sorted(bundled_dlls, key=str.lower),
         "cudart_dlls": cudart_dlls,
@@ -1407,11 +1983,12 @@ def main(
     environ: Mapping[str, str] | None = None,
     runner: Callable[..., Any] = subprocess.run,
     which_fn: Callable[..., str | None] = shutil.which,
+    urlopen_fn: Callable[..., Any] | None = None,
 ) -> int:
     ap = build_parser()
     args = ap.parse_args(list(argv) if argv is not None else None)
     try:
-        run_build(args, repo=repo, environ=environ, runner=runner, which_fn=which_fn)
+        run_build(args, repo=repo, environ=environ, runner=runner, which_fn=which_fn, urlopen_fn=urlopen_fn)
     except BuildError as exc:
         print(f"[build_windows_cuda] error: {exc}", file=sys.stderr)
         return 1
