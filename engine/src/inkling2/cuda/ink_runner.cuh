@@ -3150,6 +3150,13 @@ struct InkCudaRunner {
         return m.sm_cc >= 120;
     }
 
+    bool tc_verify_sm120_enabled() const noexcept {
+        if (m.ls_active || max_slots != 1 || kv_dtype != InkKvDtype::FP8 || m.sm_cc < 120 || rtx5090::exact_mode_on()) return false;
+        if (sm120_cfg(m.primary_gpu).tc_attn) return false;
+        static const bool tc_sm120_v_on = [] { const char* e = std::getenv("STRATA_INK_SM120_TC_ATTN"); return !(e && e[0] == '0'); }();
+        return tc_sm120_v_on;
+    }
+
     uint8_t *d_kv_slab = nullptr;
     uint8_t *d_act_slab = nullptr;
     bool     kv_glob_in_slab = false;
@@ -3524,7 +3531,7 @@ struct InkCudaRunner {
             const size_t rtx_extra_res =
                 ((s120_r.fp8_cache && !m.ls_active) ? ((size_t)s120_r.ws_extra_fp8_mib << 20) : 0ull) +
                 ((s120_r.dspark_opt && !s120_r.exact && max_slots >= 2 && m.man.has_dspark) ? ((size_t)s120_r.ws_extra_dspark_mib << 20) : 0ull) +
-                ((s120_r.tc_attn || tc_rule_possible()) ? (size_t)tree_cap * (size_t)std::max(0, tcattn::splits_dev(m.primary_gpu) + 1 - kInkAttnMaxSplits) * kInkHeads * (kInkHeadDim + 2) * 4 : 0ull);   // TC_ATTN: the larger split-K partial buffers (a 5090: 32 x 54 x 24 x 130 x 4 = 13 MiB; a 5060 Ti: none)
+                ((s120_r.tc_attn || tc_rule_possible() || tc_verify_sm120_enabled()) ? (size_t)tree_cap * (size_t)std::max(0, tcattn::splits_dev(m.primary_gpu) + 1 - kInkAttnMaxSplits) * kInkHeads * (kInkHeadDim + 2) * 4 : 0ull);   // TC_ATTN: the larger split-K partial buffers (a 5090: 32 x 54 x 24 x 130 x 4 = 13 MiB; a 5060 Ti: none)
             // RTX 5060 Ti row ("compact"): the all-VRAM expert set sizes the workspaces after the K/V itself, so its own, smaller reserve is used.
             // Every other case, with every switch off included, keeps the shipped reserve (the 5060 Ti hand-over applied the smaller one to every
             // all-VRAM load, which moved the KV split from 4352 to 4096 device tokens on an A4000: review finding B1).
@@ -3817,7 +3824,7 @@ struct InkCudaRunner {
 
         const size_t MB = (size_t)max_batch;
         const size_t sp_cap = std::max<size_t>(std::max<size_t>((size_t)kInkAttnMaxSplits, (size_t)tree_cap * kInkAttnMaxSplits),   // #6671: a tree uses the M == 1 split count
-                                               (sm120_cfg(m.primary_gpu).tc_attn || tc_rule_possible()) ? (size_t)tree_cap * (size_t)(tcattn::splits_dev(m.primary_gpu) + 1) : (size_t)0);   // TC_ATTN: the card's slices + the verify tail per head (85 on a 5090, 18 on a 5060 Ti)
+                                               (sm120_cfg(m.primary_gpu).tc_attn || tc_rule_possible() || tc_verify_sm120_enabled()) ? (size_t)tree_cap * (size_t)(tcattn::splits_dev(m.primary_gpu) + 1) : (size_t)0);   // TC_ATTN: the card's slices + the verify tail per head (85 on a 5090, 18 on a 5060 Ti)
         const size_t x_bf16_elems = m.all_sf4_vram
             ? std::max<size_t>(MB * (size_t)(3 * kInkHidden), 256ull * kInkDsparkInter)
             : (MB * (size_t)(want_draft ? std::max(kInkDsparkInter, std::max(kInkQDim, kInkHidden)) : std::max(kInkQDim, kInkHidden)));
@@ -6010,9 +6017,7 @@ struct InkCudaRunner {
                 // fast only (STRATA_INK_SM120_TC_ATTN): tensor-core split-K for the global visits; falls back to the old kernels for K8V8 / K8V4 KV, SWA visits and prefill chunks
                 bool tc_done = false;
                 const bool tc_set = sm120_cfg(m.primary_gpu).tc_attn;
-                static const bool tc_sm120_v_on = [] { const char* e = std::getenv("STRATA_INK_SM120_TC_ATTN"); return !(e && e[0] == '0'); }();
-                const bool tc_verify_sm120 = !tc_set && tc_sm120_v_on && !rtx5090::exact_mode_on() &&
-                                             m.sm_cc >= 120 && kv_dtype == InkKvDtype::FP8 && max_slots == 1 && !m.ls_active && mode == 2;
+                const bool tc_verify_sm120 = tc_verify_sm120_enabled() && mode == 2;
                 const bool tc_by_rule = !tc_set && !tc_verify_sm120 && tc_rule_possible() && mode == 0 && M == 1;   // the 0.2.26 default rule: the one-token step only
                 if (!is_swa && !dpol_short_kv && (tc_set || tc_verify_sm120 || tc_by_rule) && (mode == 2 || (mode == 0 && M <= 16) || mode == 1)) {
                     const bool deep = (mode == 2 && d_tree_anc32 != nullptr);
