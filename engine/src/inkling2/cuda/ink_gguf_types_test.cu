@@ -46,10 +46,18 @@ struct Tabs {
 };
 
 static size_t blk_bytes(int t) {
-    switch (t) { case 16: return 66; case 17: return 74; case 22: return 82; case 21: return 110; case 19: return 50; case 18: return 98; case 42: return 18; case 20: return 18; }
+    switch (t) { case 16: return 66; case 17: return 74; case 22: return 82; case 21: return 110; case 19: return 50; case 18: return 98; case 42: return 18; case 20: return 18; case 40: return 36; }
     return 0;
 }
-static int blk_elems(int t) { return t == 42 ? 64 : (t == 20 ? 32 : 256); }
+static int blk_elems(int t) { return (t == 42 || t == 40) ? 64 : (t == 20 ? 32 : 256); }
+
+static double h_ue4m3_half(uint8_t x) {
+    const uint32_t v = (uint32_t)x & 0x7Fu;
+    if (v == 0u || v == 0x7Fu) return 0.0;
+    const int exp = (int)(v >> 3), man = (int)(v & 7u);
+    const double raw = (exp == 0) ? std::ldexp((double)man, -9) : std::ldexp(1.0 + (double)man / 8.0, exp - 7);
+    return raw * 0.5;
+}
 
 // reference dequantisation of one row of K elements, from the block specs
 static void ref_row(int t, const uint8_t* src, int K, const Tabs& T, double* y) {
@@ -132,6 +140,16 @@ static void ref_row(int t, const uint8_t* src, int K, const Tabs& T, double* y) 
         } else if (t == 20) {
             static const int lut[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
             for (int j = 0; j < 16; ++j) { o[j] = d * lut[b[2 + j] & 15]; o[j + 16] = d * lut[b[2 + j] >> 4]; }
+        } else if (t == 40) {
+            static const int lut[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+            for (int s = 0; s < 4; ++s) {
+                const double ds = h_ue4m3_half(b[s]);
+                const uint8_t* qs = b + 4 + s * 8;
+                for (int j = 0; j < 8; ++j) {
+                    o[s * 16 + j]     = ds * lut[qs[j] & 15];
+                    o[s * 16 + j + 8] = ds * lut[qs[j] >> 4];
+                }
+            }
         }
     }
 }
@@ -161,10 +179,16 @@ static int run_type(int t, int K, const Tabs& T, std::mt19937& rng) {
     std::uniform_real_distribution<float> dsc(0.002f, 0.05f);
     for (int r = 0; r < N; ++r)
         for (int i = 0; i < K / blk_elems(t); ++i) {
-            float s = dsc(rng);
-            if (t == 42 && (rng() & 1)) s = -s;   // Q2_0 scale is signed
-            const uint16_t h = f16_bits(s);
-            std::memcpy(&w[(size_t)r * rb + (size_t)i * blk_bytes(t)], &h, 2);
+            if (t == 40) {
+                for (int s = 0; s < 4; ++s) {
+                    w[(size_t)r * rb + (size_t)i * blk_bytes(t) + s] = (uint8_t)(rng() & 0x7Fu);
+                }
+            } else {
+                float s = dsc(rng);
+                if (t == 42 && (rng() & 1)) s = -s;   // Q2_0 scale is signed
+                const uint16_t h = f16_bits(s);
+                std::memcpy(&w[(size_t)r * rb + (size_t)i * blk_bytes(t)], &h, 2);
+            }
         }
     std::normal_distribution<float> dn(0.0f, 1.0f);
     std::vector<float> x((size_t)M * K);
@@ -236,14 +260,18 @@ static int run_tc_test(int wt, bool gu, std::mt19937& rng) {
     for (auto& b : body) b = (uint8_t)(rng() & 255);
     std::uniform_real_distribution<float> dsc(0.002f, 0.05f);
     auto fix_scales = [&](size_t start, size_t rows, size_t rb, int type) {
-        const int be = (type == 42) ? 64 : ((type == 20 || type == 8) ? 32 : 256);
-        const size_t bb = (type == 42 || type == 20) ? 18 : (type == 16 ? 66 : type == 17 ? 74 : type == 22 ? 82 : type == 21 ? 110 : type == 19 ? 50 : type == 18 ? 98 : 34);
+        const int be = (type == 42 || type == 40) ? 64 : ((type == 20 || type == 8) ? 32 : 256);
+        const size_t bb = (type == 42 || type == 20) ? 18 : (type == 40 ? 36 : (type == 11 ? 110 : (type == 16 ? 66 : type == 17 ? 74 : type == 22 ? 82 : type == 21 ? 110 : type == 19 ? 50 : type == 18 ? 98 : 34)));
         for (size_t r = 0; r < rows; ++r)
             for (size_t i = 0; i < rb / bb; ++i) {
-                float s = dsc(rng);
-                if (type == 42 && (rng() & 1)) s = -s;
-                const uint16_t h = f16_bits(s);
-                std::memcpy(&body[start + r * rb + i * bb], &h, 2);
+                if (type == 40) {
+                    for (int s = 0; s < 4; ++s) body[start + r * rb + i * bb + s] = (uint8_t)(rng() & 0x7Fu);
+                } else {
+                    float s = dsc(rng);
+                    if (type == 42 && (rng() & 1)) s = -s;
+                    const uint16_t h = f16_bits(s);
+                    std::memcpy(&body[start + r * rb + i * bb + (type == 11 ? 108 : 0)], &h, 2);
+                }
             }
         (void)be;
     };
@@ -288,6 +316,7 @@ static int run_tc_test(int wt, bool gu, std::mt19937& rng) {
         k_ink_moe_gu_gguf_dp4a<16><<<dim3(kInkInter / 4, 1), 128>>>(d_body, d_ex, tb, d_xq, d_x, d_a, 0);
         const dim3 g(kInkInter / 64, 1);
         switch (wt) {
+            case 11: k_ink_moe_iq_tc<true, 11, 4><<<g, 128>>>(d_body, d_ex, tb, d_xq, nullptr, d_b); break;
             case 16: k_ink_moe_iq_tc<true, 16, 4><<<g, 128>>>(d_body, d_ex, tb, d_xq, nullptr, d_b); break;
             case 17: k_ink_moe_iq_tc<true, 17, 4><<<g, 128>>>(d_body, d_ex, tb, d_xq, nullptr, d_b); break;
             case 18: k_ink_moe_iq_tc<true, 18, 4><<<g, 128>>>(d_body, d_ex, tb, d_xq, nullptr, d_b); break;
@@ -299,6 +328,7 @@ static int run_tc_test(int wt, bool gu, std::mt19937& rng) {
         k_ink_moe_dn_gguf_dp4a<16><<<dim3(kInkHidden / 4, 1), 128>>>(d_body, d_ex, tb, d_xq, d_x, d_w, d_a, 0);
         const dim3 g(kInkHidden / 64, 1);
         if (wt == 42) k_ink_moe_iq_tc<false, 42, 4><<<g, 128>>>(d_body, d_ex, tb, d_xq, d_w, d_b);
+        else if (wt == 40) k_ink_moe_iq_tc<false, 40, 4><<<g, 128>>>(d_body, d_ex, tb, d_xq, d_w, d_b);
         else          k_ink_moe_iq_tc<false, 20, 4><<<g, 128>>>(d_body, d_ex, tb, d_xq, d_w, d_b);
     }
     INK_CK(cudaGetLastError());
@@ -393,10 +423,12 @@ int main(int argc, char** argv) {
     for (int t : types) fails += run_type(t, 2304, T, rng);
     fails += run_type(42, 1152, T, rng);
     fails += run_type(20, 1152, T, rng);
+    fails += run_type(40, 1152, T, rng);
     std::printf("tensor-core prefill kernels against the dp4a kernels:\n");
-    for (int t : {16, 17, 18, 19, 21, 22}) fails += run_tc_test(t, true, rng);
+    for (int t : {11, 16, 17, 18, 19, 21, 22}) fails += run_tc_test(t, true, rng);
     fails += run_tc_test(42, false, rng);
     fails += run_tc_test(20, false, rng);
+    fails += run_tc_test(40, false, rng);
     if (fails == 0) std::printf("ALL GGUF TYPE ROW-DOT TESTS PASSED\n");
     else            std::printf("FAILED: %d\n", fails);
     return fails ? 1 : 0;

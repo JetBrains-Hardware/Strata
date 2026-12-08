@@ -531,7 +531,7 @@ static_assert(sizeof(InkGgufExpertHeader) == 32, "InkGgufExpertHeader must be 32
 
 __host__ __device__ inline bool ink_gguf_has_gpu_kernel(uint32_t t) noexcept {
     switch (t) {
-        case 0: case 1: case 2: case 6: case 8: case 10: case 11: case 12: case 13: case 14: case 18: case 20: case 23: case 30: case 39:
+        case 0: case 1: case 2: case 6: case 8: case 10: case 11: case 12: case 13: case 14: case 18: case 20: case 23: case 30: case 39: case 40:
             return true;
         // GSQ-RCO files: IQ2_XXS 16, IQ2_XS 17, IQ1_S 19, IQ3_S 21, IQ2_S 22, Q2_0 42 (own decode kernels in ink_gguf_row_dot_multi)
         case 16: case 17: case 19: case 21: case 22: case 42:
@@ -564,6 +564,7 @@ __host__ __device__ inline size_t ink_gguf_row_bytes(uint32_t t, int K) noexcept
         case 20: return (size_t)(K / 32) * 18u;
         case 23: return (size_t)(K / 256) * 136u;
         case 39: return (size_t)(K / 32) * 17u;
+        case 40: return (size_t)(K / 64) * 36u;
         default: return 0u;
     }
 }
@@ -658,6 +659,29 @@ __device__ __forceinline__ uint32_t ink_iq4nl_lut4(uint32_t b) {
     const uint32_t hi = __byte_perm(H0, H1, s);
     const uint32_t m = __vcmpgtu4(b, 0x07070707u);                       // 0xFF in the bytes whose code is 8 or more
     return lo ^ ((lo ^ hi) & m);
+}
+
+// NVFP4 (ggml_type 40) helpers: 4 nibbles -> 4 int8 values of 2 * e2m1 ({0,1,2,3,4,6,8,12, 0,-1,-2,-3,-4,-6,-8,-12})
+// and ggml ue4m3_to_fp32 (raw * 0.5f, matching strata::quant::ue4m3_formula).
+__device__ __forceinline__ uint32_t ink_nvfp4_lut4(uint32_t b) {
+    constexpr uint32_t L0 = 0x03020100u, L1 = 0x0C080604u;
+    constexpr uint32_t H0 = 0xFDFEFF00u, H1 = 0xF4F8FAFCu;
+    const uint32_t t = b & 0x07070707u;
+    const uint32_t u = t | (t >> 4);
+    const uint32_t s = (u & 0x000000FFu) | ((u >> 8) & 0x0000FF00u);
+    const uint32_t lo = __byte_perm(L0, L1, s);
+    const uint32_t hi = __byte_perm(H0, H1, s);
+    const uint32_t m = __vcmpgtu4(b, 0x07070707u);
+    return lo ^ ((lo ^ hi) & m);
+}
+
+__device__ __forceinline__ float ink_ue4m3_half_f32(uint8_t x) {
+    const uint32_t v = (uint32_t)x & 0x7Fu;
+    if (v == 0u || v == 0x7Fu) return 0.0f;
+    const uint32_t exp = v >> 3;
+    const uint32_t man = v & 0x7u;
+    if (exp == 0u) return (float)man * (1.0f / 1024.0f);
+    return __uint_as_float(((exp + 119u) << 23) | (man << 20));
 }
 
 // Vectorized DP4A multi-token GGUF row dot product: reads & unpacks each weight superblock ONCE across up to MAX_M tokens!
@@ -1132,6 +1156,35 @@ __device__ __forceinline__ void ink_gguf_row_dot_multi(
                 }
             }
         }
+    } else if (ggml_type == 40) {  // NVFP4: 64 elems = 36 B (4 ue4m3 scales + 32 B split-half e2m1 nibbles), DP4A over 32-elem half-blocks
+        for (int b = lane; b < (K >> 5); b += 32) {
+            const uint8_t* blk = row + (size_t)(b >> 1) * 36u;
+            const int s0 = (b & 1) << 1;
+            const float d0 = ink_ue4m3_half_f32(blk[s0]);
+            const float d1 = ink_ue4m3_half_f32(blk[s0 + 1]);
+            const uint8_t* q0 = blk + 4 + s0 * 8;
+            const uint8_t* q1 = q0 + 8;
+            const uint32_t r0 = ld32_u(q0), r1 = ld32_u(q0 + 4);
+            const uint32_t r2 = ld32_u(q1), r3 = ld32_u(q1 + 4);
+            const uint32_t w0 = ink_nvfp4_lut4(r0 & 0x0F0F0F0Fu);
+            const uint32_t w1 = ink_nvfp4_lut4(r1 & 0x0F0F0F0Fu);
+            const uint32_t w2 = ink_nvfp4_lut4((r0 >> 4) & 0x0F0F0F0Fu);
+            const uint32_t w3 = ink_nvfp4_lut4((r1 >> 4) & 0x0F0F0F0Fu);
+            const uint32_t w4 = ink_nvfp4_lut4(r2 & 0x0F0F0F0Fu);
+            const uint32_t w5 = ink_nvfp4_lut4(r3 & 0x0F0F0F0Fu);
+            const uint32_t w6 = ink_nvfp4_lut4((r2 >> 4) & 0x0F0F0F0Fu);
+            const uint32_t w7 = ink_nvfp4_lut4((r3 >> 4) & 0x0F0F0F0Fu);
+#pragma unroll
+            for (int m = 0; m < MAX_M; ++m) {
+                if (m < n_e) {
+                    const InkQ8_1_G32& xb = xq_ptrs[m][b];
+                    const uint32_t* xw = reinterpret_cast<const uint32_t*>(xb.qs);
+                    const int s_lo = dp4a_i8(w3, xw[3], dp4a_i8(w2, xw[2], dp4a_i8(w1, xw[1], dp4a_i8(w0, xw[0], 0))));
+                    const int s_hi = dp4a_i8(w7, xw[7], dp4a_i8(w6, xw[6], dp4a_i8(w5, xw[5], dp4a_i8(w4, xw[4], 0))));
+                    acc[m] = fmaf(d0 * xb.d, (float)s_lo, fmaf(d1 * xb.d, (float)s_hi, acc[m]));
+                }
+            }
+        }
     } else if (ggml_type == 30 || ggml_type == 1 || ggml_type == 0) {
         for (int i = lane; i < K; i += 32) {
             float wv;
@@ -1151,10 +1204,10 @@ __device__ __forceinline__ void ink_gguf_row_dot_multi(
     }
 }
 
-// bit of a GSQ-RCO expert type in the STRATA_INK_IQ_TC_MASK word (the dp4a kernels skip the types whose bit is set; bits 8.. of their skip argument)
+// bit of a GSQ-RCO/GGUF TC expert type in the STRATA_INK_IQ_TC_MASK word (the dp4a kernels skip the types whose bit is set; bits 8.. of their skip argument)
 __device__ __forceinline__ bool ink_rco_tc_skips(int skip, uint32_t t) {
     if (!(skip & 4)) return false;
-    const int bit = (t == 16u) ? 0 : (t == 17u) ? 1 : (t == 18u) ? 2 : (t == 19u) ? 3 : (t == 21u) ? 4 : (t == 22u) ? 5 : (t == 42u) ? 6 : -1;
+    const int bit = (t == 16u) ? 0 : (t == 17u) ? 1 : (t == 18u) ? 2 : (t == 19u) ? 3 : (t == 21u) ? 4 : (t == 22u) ? 5 : (t == 42u) ? 6 : (t == 40u) ? 7 : (t == 11u) ? 8 : -1;
     return bit >= 0 && ((skip >> (8 + bit)) & 1);
 }
 
@@ -1427,6 +1480,17 @@ __device__ __forceinline__ void ink_iq_wfrag(const uint8_t* row, int b, int tig,
         wlo = ink_iq4nl_lut4(q & 0x0F0F0F0Fu);
         whi = ink_iq4nl_lut4((q >> 4) & 0x0F0F0F0Fu);
         dlo = dhi = f16_to_f32(ld16_u(blk));
+    } else if constexpr (WT == 40) {   // NVFP4: 64 values / 36 bytes, two 32-blocks per superblock, two 16-value sub-scales per 32-block
+        const uint8_t* blk = row + (size_t)(b >> 1) * 36u;
+        const int s0 = (b & 1) << 1;
+        dlo = ink_ue4m3_half_f32(blk[s0]);
+        dhi = ink_ue4m3_half_f32(blk[s0 + 1]);
+        const uint8_t* q0 = blk + 4 + s0 * 8;
+        const uint8_t* q1 = q0 + 8;
+        const int off = (tig & 1) * 4;
+        const int sh  = (tig >> 1) * 4;
+        wlo = ink_nvfp4_lut4((ld32_u(q0 + off) >> sh) & 0x0F0F0F0Fu);
+        whi = ink_nvfp4_lut4((ld32_u(q1 + off) >> sh) & 0x0F0F0F0Fu);
     } else if constexpr (WT == 42) {   // Q2_0: 64 values / 18 bytes, two 32-blocks per block; value (q - 1) * d
         const uint8_t* blk = row + (size_t)(b >> 1) * 18u;
         const float d = f16_to_f32(ld16_u(blk));
@@ -1489,6 +1553,35 @@ __device__ __forceinline__ void ink_iq_wfrag(const uint8_t* row, int b, int tig,
             whi = ink_apply_signs4((uint32_t)(g1 >> (32 * h)), ((uint32_t)blk[34 + s * 4 + l1] >> (4 * h)) & 0xFu);
             dlo = d * (0.5f + (float)(sc & 0xFu)) * 0.25f;
             dhi = d * (0.5f + (float)(sc >> 4)) * 0.25f;
+        } else if constexpr (WT == 11) {   // Q3_K: 256 values / 110 bytes, two 16-value scales per 32-block
+            const uint8_t* blk = row + (size_t)sb * 110u;
+            const int half = s >> 2, j = s & 3, shift = j * 2;
+            const uint8_t hm_mask = (uint8_t)(1u << (half * 4 + j));
+            const uint8_t* sc = blk + 96;
+            const float d = f16_to_f32(ld16_u(blk + 108));
+            auto q3k_sc = [&](int is) -> float {
+                int sc_i;
+                if (is < 4)       sc_i = (sc[is] & 0xFu) | (((sc[is + 8] >> 0) & 3u) << 4);
+                else if (is < 8)  sc_i = (sc[is] & 0xFu) | (((sc[is + 4] >> 2) & 3u) << 4);
+                else if (is < 12) sc_i = (sc[is - 8] >> 4) | (((sc[is] >> 4) & 3u) << 4);
+                else              sc_i = (sc[is - 8] >> 4) | (((sc[is - 4] >> 6) & 3u) << 4);
+                return d * (float)(sc_i - 32);
+            };
+            const int is0 = half * 8 + j * 2;
+            dlo = q3k_sc(is0);
+            dhi = q3k_sc(is0 + 1);
+            const uint8_t* hm0 = blk + 4 * tig;
+            const uint8_t* qs0 = blk + 32 + half * 32 + 4 * tig;
+            const uint8_t* hm1 = hm0 + 16;
+            const uint8_t* qs1 = qs0 + 16;
+            int8_t a[4], b4[4];
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                a[k]  = (int8_t)((int)((qs0[k] >> shift) & 3u) - ((hm0[k] & hm_mask) ? 0 : 4));
+                b4[k] = (int8_t)((int)((qs1[k] >> shift) & 3u) - ((hm1[k] & hm_mask) ? 0 : 4));
+            }
+            wlo = gguf_pack4_i8(a[0], a[1], a[2], a[3]);
+            whi = gguf_pack4_i8(b4[0], b4[1], b4[2], b4[3]);
         } else {                           // IQ1_S (19): 50 bytes, value dl * (grid + delta)
             const uint8_t* blk = row + (size_t)sb * 50u;
             const float d = f16_to_f32(ld16_u(blk));
@@ -1514,7 +1607,7 @@ __global__ void __launch_bounds__(128) k_ink_moe_iq_tc(
     const float* __restrict__ topk_w,         // DN only
     float* __restrict__ out) {                // GU: h_f32 [P][1152]; DN: y_pair [P][2304]
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 800)
-    static_assert(GU == (WT != 42 && WT != 20), "the 256-value formats are the gate/up types, Q2_0 and IQ4_NL the down types");
+    static_assert(GU == (WT != 42 && WT != 20 && WT != 40), "the 256-value formats are the gate/up types, Q2_0, IQ4_NL and NVFP4 the down types");
     const int ai = blockIdx.y;
     if (ai >= *tb.nact) return;
     const int e = tb.active[ai];
@@ -1526,7 +1619,7 @@ __global__ void __launch_bounds__(128) k_ink_moe_iq_tc(
     constexpr int K  = GU ? kInkHidden : kInkInter;
     constexpr int NB = K >> 5;
     constexpr int NMAT = GU ? 2 : 1;
-    constexpr bool DUAL = (WT == 17 || WT == 22);
+    constexpr bool DUAL = (WT == 11 || WT == 17 || WT == 22 || WT == 40);
     constexpr bool DELTA = (WT == 19);
     const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
     const int g = lane >> 2, tig = lane & 3;
@@ -4172,6 +4265,7 @@ template <int MM>
 inline void launch_gu_gguf_spec(dim3 g, cudaStream_t st, uint32_t gt, const uint8_t* s4, const InkExpertDev* ex, const InkMoeTables& tb,
                                 const InkQ8_1_G32* xq, const float* xf, float* h, int skip) {
     switch (gt) {
+        case 11: k_ink_moe_gu_gguf_dp4a<MM, 11><<<g, 128, 0, st>>>(s4, ex, tb, xq, xf, h, skip); break;
         case 16: k_ink_moe_gu_gguf_dp4a<MM, 16><<<g, 128, 0, st>>>(s4, ex, tb, xq, xf, h, skip); break;
         case 17: k_ink_moe_gu_gguf_dp4a<MM, 17><<<g, 128, 0, st>>>(s4, ex, tb, xq, xf, h, skip); break;
         case 18: k_ink_moe_gu_gguf_dp4a<MM, 18><<<g, 128, 0, st>>>(s4, ex, tb, xq, xf, h, skip); break;
@@ -4186,6 +4280,7 @@ inline void launch_dn_gguf_spec(dim3 g, cudaStream_t st, uint32_t dt, const uint
                                 const InkQ8_1_G32* hq, const float* hf, const float* tw, float* y, int skip) {
     switch (dt) {
         case 20: k_ink_moe_dn_gguf_dp4a<MM, 20><<<g, 128, 0, st>>>(s4, ex, tb, hq, hf, tw, y, skip); break;
+        case 40: k_ink_moe_dn_gguf_dp4a<MM, 40><<<g, 128, 0, st>>>(s4, ex, tb, hq, hf, tw, y, skip); break;
         case 42: k_ink_moe_dn_gguf_dp4a<MM, 42><<<g, 128, 0, st>>>(s4, ex, tb, hq, hf, tw, y, skip); break;
         default: k_ink_moe_dn_gguf_dp4a<MM><<<g, 128, 0, st>>>(s4, ex, tb, hq, hf, tw, y, skip); break;
     }
@@ -4552,46 +4647,74 @@ inline void launch_ink_moe_dispatch_only(
         const int skip_tc = (q80_tc_min > 0 && M >= q80_tc_min && ink_has_int8_tc()) ? 1 : 0;
         static const int rco_tc_on = [] { const char* e = std::getenv("STRATA_INK_IQ_TC"); return !(e && e[0] == '0'); }();   // the IQ / Q2_0 types of the GSQ-RCO files
         static const int rco_tg = [] { const char* e = std::getenv("STRATA_INK_IQ_TG"); return e ? std::atoi(e) : 8; }();   // token groups per weight decode in the RCO tensor-core kernels
-        static const unsigned rco_mask = [] { const char* e = std::getenv("STRATA_INK_IQ_TC_MASK"); return e ? (unsigned)std::strtoul(e, nullptr, 0) : 0x7Fu; }();
-        const int skip_q80 = skip_tc ? (1 | (nl_tc_on ? 2 : 0) | (rco_tc_on ? 4 : 0) | (int)((rco_mask & 0x7Fu) << 8)) : 0;   // bit 0: Q8_0, bit 1: IQ4_NL, bit 2: the RCO types in bits 8..14
-        if (skip_q80) k_ink_moe_q80_tc<true><<<g_gu_tc, 128, 0, st>>>(sec4_base, experts, ws.tb, ws.xq_g32, nullptr, ws.h_f32);
-        if (skip_q80 & 2) k_ink_moe_q80_tc<true, 20><<<g_gu_tc, 128, 0, st>>>(sec4_base, experts, ws.tb, ws.xq_g32, nullptr, ws.h_f32);
+        static const unsigned rco_mask = [] { const char* e = std::getenv("STRATA_INK_IQ_TC_MASK"); return e ? (unsigned)std::strtoul(e, nullptr, 0) : 0x1FFu; }();
+        const int skip_q80 = skip_tc ? (1 | (nl_tc_on ? 2 : 0) | (rco_tc_on ? 4 : 0) | (int)((rco_mask & 0x1FFu) << 8)) : 0;   // bit 0: Q8_0, bit 1: IQ4_NL, bit 2: RCO/NVFP4/Q3_K types in bits 8..16
+        const uint32_t gu_t = info.gguf_gu_t, dn_t = info.gguf_dn_t;
+        auto gu_may = [&](uint32_t t) { return gu_t == 0u || gu_t == t; };
+        auto dn_may = [&](uint32_t t) { return dn_t == 0u || dn_t == t; };
+        auto is_tc_handled = [&](uint32_t t, bool is_gu) -> bool {
+            if (!skip_q80 || t == 0u) return false;
+            if (t == 8u) return true;
+            if (t == 20u) return (skip_q80 & 2) != 0;
+            if (!(skip_q80 & 4)) return false;
+            if (is_gu) {
+                if (t == 16u) return (rco_mask & 1u) != 0;
+                if (t == 17u) return (rco_mask & 2u) != 0;
+                if (t == 18u) return (rco_mask & 4u) != 0;
+                if (t == 19u) return (rco_mask & 8u) != 0;
+                if (t == 21u) return (rco_mask & 16u) != 0;
+                if (t == 22u) return (rco_mask & 32u) != 0;
+                if (t == 11u) return (rco_mask & 256u) != 0;
+            } else {
+                if (t == 42u) return (rco_mask & 64u) != 0;
+                if (t == 40u) return (rco_mask & 128u) != 0;
+            }
+            return false;
+        };
+        if (skip_q80 && gu_may(8u)) k_ink_moe_q80_tc<true><<<g_gu_tc, 128, 0, st>>>(sec4_base, experts, ws.tb, ws.xq_g32, nullptr, ws.h_f32);
+        if ((skip_q80 & 2) && gu_may(20u)) k_ink_moe_q80_tc<true, 20><<<g_gu_tc, 128, 0, st>>>(sec4_base, experts, ws.tb, ws.xq_g32, nullptr, ws.h_f32);
         if (skip_q80 & 4) {
-            if (rco_mask & 1u) launch_iq_tc<true, 16>(g_gu_tc, st, rco_tg, sec4_base, experts, ws.tb, ws.xq_g32, nullptr, ws.h_f32);
-            if (rco_mask & 2u) launch_iq_tc<true, 17>(g_gu_tc, st, rco_tg, sec4_base, experts, ws.tb, ws.xq_g32, nullptr, ws.h_f32);
-            if (rco_mask & 4u) launch_iq_tc<true, 18>(g_gu_tc, st, rco_tg, sec4_base, experts, ws.tb, ws.xq_g32, nullptr, ws.h_f32);
-            if (rco_mask & 8u) launch_iq_tc<true, 19>(g_gu_tc, st, rco_tg, sec4_base, experts, ws.tb, ws.xq_g32, nullptr, ws.h_f32);
-            if (rco_mask & 16u) launch_iq_tc<true, 21>(g_gu_tc, st, rco_tg, sec4_base, experts, ws.tb, ws.xq_g32, nullptr, ws.h_f32);
-            if (rco_mask & 32u) launch_iq_tc<true, 22>(g_gu_tc, st, rco_tg, sec4_base, experts, ws.tb, ws.xq_g32, nullptr, ws.h_f32);
+            if ((rco_mask & 1u) && gu_may(16u)) launch_iq_tc<true, 16>(g_gu_tc, st, rco_tg, sec4_base, experts, ws.tb, ws.xq_g32, nullptr, ws.h_f32);
+            if ((rco_mask & 2u) && gu_may(17u)) launch_iq_tc<true, 17>(g_gu_tc, st, rco_tg, sec4_base, experts, ws.tb, ws.xq_g32, nullptr, ws.h_f32);
+            if ((rco_mask & 4u) && gu_may(18u)) launch_iq_tc<true, 18>(g_gu_tc, st, rco_tg, sec4_base, experts, ws.tb, ws.xq_g32, nullptr, ws.h_f32);
+            if ((rco_mask & 8u) && gu_may(19u)) launch_iq_tc<true, 19>(g_gu_tc, st, rco_tg, sec4_base, experts, ws.tb, ws.xq_g32, nullptr, ws.h_f32);
+            if ((rco_mask & 16u) && gu_may(21u)) launch_iq_tc<true, 21>(g_gu_tc, st, rco_tg, sec4_base, experts, ws.tb, ws.xq_g32, nullptr, ws.h_f32);
+            if ((rco_mask & 32u) && gu_may(22u)) launch_iq_tc<true, 22>(g_gu_tc, st, rco_tg, sec4_base, experts, ws.tb, ws.xq_g32, nullptr, ws.h_f32);
+            if ((rco_mask & 256u) && gu_may(11u)) launch_iq_tc<true, 11>(g_gu_tc, st, rco_tg, sec4_base, experts, ws.tb, ws.xq_g32, nullptr, ws.h_f32);
         }
         static const int spec_on = [] { const char* e = std::getenv("STRATA_INK_GGUF_SPEC"); return !(e && e[0] == '0'); }();
-        if (gmt == 1) {
-            launch_gu_gguf_spec<1>(g_gu, st, spec_on ? info.gguf_gu_t : 0u, sec4_base, experts, ws.tb, ws.xq_g32, x_f32, ws.h_f32, skip_q80);
-        } else if (gmt == 2) {
-            launch_gu_gguf_spec<2>(g_gu, st, spec_on ? info.gguf_gu_t : 0u, sec4_base, experts, ws.tb, ws.xq_g32, x_f32, ws.h_f32, skip_q80);
-        } else if (gmt == 4) {
-            k_ink_moe_gu_gguf_dp4a<4><<<g_gu, 128, 0, st>>>(sec4_base, experts, ws.tb, ws.xq_g32, x_f32, ws.h_f32, skip_q80);
-        } else if (gmt == 8) {
-            k_ink_moe_gu_gguf_dp4a<8><<<g_gu, 128, 0, st>>>(sec4_base, experts, ws.tb, ws.xq_g32, x_f32, ws.h_f32, skip_q80);
-        } else {
-            k_ink_moe_gu_gguf_dp4a<16><<<g_gu, 128, 0, st>>>(sec4_base, experts, ws.tb, ws.xq_g32, x_f32, ws.h_f32, skip_q80);
+        if (!is_tc_handled(gu_t, true)) {
+            if (gmt == 1) {
+                launch_gu_gguf_spec<1>(g_gu, st, spec_on ? info.gguf_gu_t : 0u, sec4_base, experts, ws.tb, ws.xq_g32, x_f32, ws.h_f32, skip_q80);
+            } else if (gmt == 2) {
+                launch_gu_gguf_spec<2>(g_gu, st, spec_on ? info.gguf_gu_t : 0u, sec4_base, experts, ws.tb, ws.xq_g32, x_f32, ws.h_f32, skip_q80);
+            } else if (gmt == 4) {
+                k_ink_moe_gu_gguf_dp4a<4><<<g_gu, 128, 0, st>>>(sec4_base, experts, ws.tb, ws.xq_g32, x_f32, ws.h_f32, skip_q80);
+            } else if (gmt == 8) {
+                k_ink_moe_gu_gguf_dp4a<8><<<g_gu, 128, 0, st>>>(sec4_base, experts, ws.tb, ws.xq_g32, x_f32, ws.h_f32, skip_q80);
+            } else {
+                k_ink_moe_gu_gguf_dp4a<16><<<g_gu, 128, 0, st>>>(sec4_base, experts, ws.tb, ws.xq_g32, x_f32, ws.h_f32, skip_q80);
+            }
         }
         ink_moe_mark(4);
         const int nblk_h = P * (kInkInter / 32);
         k_ink_quant_q8_1_g32<<<(nblk_h + 7) / 8, 256, 0, st>>>(ws.h_f32, ws.hq_g32, P, kInkInter);
-        if (skip_q80) k_ink_moe_q80_tc<false><<<g_dn_tc, 128, 0, st>>>(sec4_base, experts, ws.tb, ws.hq_g32, ws.topk_w, ws.y_pair);
-        if (skip_q80 & 2) launch_iq_tc<false, 20>(g_dn_tc, st, rco_tg, sec4_base, experts, ws.tb, ws.hq_g32, ws.topk_w, ws.y_pair);
-        if ((skip_q80 & 4) && (rco_mask & 64u)) launch_iq_tc<false, 42>(g_dn_tc, st, rco_tg, sec4_base, experts, ws.tb, ws.hq_g32, ws.topk_w, ws.y_pair);
-        if (gmt == 1) {
-            launch_dn_gguf_spec<1>(g_dn, st, spec_on ? info.gguf_dn_t : 0u, sec4_base, experts, ws.tb, ws.hq_g32, ws.h_f32, ws.topk_w, ws.y_pair, skip_q80);
-        } else if (gmt == 2) {
-            launch_dn_gguf_spec<2>(g_dn, st, spec_on ? info.gguf_dn_t : 0u, sec4_base, experts, ws.tb, ws.hq_g32, ws.h_f32, ws.topk_w, ws.y_pair, skip_q80);
-        } else if (gmt == 4) {
-            k_ink_moe_dn_gguf_dp4a<4><<<g_dn, 128, 0, st>>>(sec4_base, experts, ws.tb, ws.hq_g32, ws.h_f32, ws.topk_w, ws.y_pair, skip_q80);
-        } else if (gmt == 8) {
-            k_ink_moe_dn_gguf_dp4a<8><<<g_dn, 128, 0, st>>>(sec4_base, experts, ws.tb, ws.hq_g32, ws.h_f32, ws.topk_w, ws.y_pair, skip_q80);
-        } else {
-            k_ink_moe_dn_gguf_dp4a<16><<<g_dn, 128, 0, st>>>(sec4_base, experts, ws.tb, ws.hq_g32, ws.h_f32, ws.topk_w, ws.y_pair, skip_q80);
+        if (skip_q80 && dn_may(8u)) k_ink_moe_q80_tc<false><<<g_dn_tc, 128, 0, st>>>(sec4_base, experts, ws.tb, ws.hq_g32, ws.topk_w, ws.y_pair);
+        if ((skip_q80 & 2) && dn_may(20u)) launch_iq_tc<false, 20>(g_dn_tc, st, rco_tg, sec4_base, experts, ws.tb, ws.hq_g32, ws.topk_w, ws.y_pair);
+        if ((skip_q80 & 4) && (rco_mask & 64u) && dn_may(42u)) launch_iq_tc<false, 42>(g_dn_tc, st, rco_tg, sec4_base, experts, ws.tb, ws.hq_g32, ws.topk_w, ws.y_pair);
+        if ((skip_q80 & 4) && (rco_mask & 128u) && dn_may(40u)) launch_iq_tc<false, 40>(g_dn_tc, st, rco_tg, sec4_base, experts, ws.tb, ws.hq_g32, ws.topk_w, ws.y_pair);
+        if (!is_tc_handled(dn_t, false)) {
+            if (gmt == 1) {
+                launch_dn_gguf_spec<1>(g_dn, st, spec_on ? info.gguf_dn_t : 0u, sec4_base, experts, ws.tb, ws.hq_g32, ws.h_f32, ws.topk_w, ws.y_pair, skip_q80);
+            } else if (gmt == 2) {
+                launch_dn_gguf_spec<2>(g_dn, st, spec_on ? info.gguf_dn_t : 0u, sec4_base, experts, ws.tb, ws.hq_g32, ws.h_f32, ws.topk_w, ws.y_pair, skip_q80);
+            } else if (gmt == 4) {
+                k_ink_moe_dn_gguf_dp4a<4><<<g_dn, 128, 0, st>>>(sec4_base, experts, ws.tb, ws.hq_g32, ws.h_f32, ws.topk_w, ws.y_pair, skip_q80);
+            } else if (gmt == 8) {
+                k_ink_moe_dn_gguf_dp4a<8><<<g_dn, 128, 0, st>>>(sec4_base, experts, ws.tb, ws.hq_g32, ws.h_f32, ws.topk_w, ws.y_pair, skip_q80);
+            } else {
+                k_ink_moe_dn_gguf_dp4a<16><<<g_dn, 128, 0, st>>>(sec4_base, experts, ws.tb, ws.hq_g32, ws.h_f32, ws.topk_w, ws.y_pair, skip_q80);
+            }
         }
         ink_moe_mark(5);
     }
