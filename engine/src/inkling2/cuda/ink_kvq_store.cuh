@@ -1365,7 +1365,7 @@ struct InkKvqStore {
     void reset_seq() {
         if (!enabled) return;
         if (pf_pending) finish_prefetch_wait();
-        if (st_dma) cudaStreamSynchronize(st_dma);
+        cudaDeviceSynchronize();
         n_pos = 0;
         n_coarse = 0;
         d2h_in_flight = false;
@@ -1524,7 +1524,11 @@ struct InkKvqStore {
             t += len;
         }
 
-        // Issue first tile H2D on st_dma (in-order after any prior D2H on st_dma!)
+        // Wait on st_dma until st has finished any prior d_ws_slab use (accum_stats / previous visit's prefill tiles)
+        INK_CK(cudaEventRecord(ev_wr_ready, st));
+        INK_CK(cudaStreamWaitEvent(st_dma, ev_wr_ready, 0));
+
+        // Issue first tile H2D on st_dma (in-order after any prior D2H on st_dma and after ev_wr_ready!)
         enqueue_tile_h2d(gv, tiles[0].pos0, tiles[0].len, 0);
         for (size_t ti = 0; ti < tiles.size(); ++ti) {
             const int b  = (int)(ti & 1u);
