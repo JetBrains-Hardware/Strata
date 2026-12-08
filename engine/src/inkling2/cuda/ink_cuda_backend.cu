@@ -415,7 +415,7 @@ public:
             st.ram_experts_loaded  = model_.n_host_experts;
             st.total_experts       = model_.n_vram_experts + model_.n_peer_experts + model_.n_host_experts;
             size_t vf = 0, vt = 0;
-            if (cudaMemGetInfo(&vf, &vt) == cudaSuccess) {
+            if (strata::ink::ink_cuda_mem_info(&vf, &vt, gpu_id_) == cudaSuccess) {
                 st.vram_total_bytes = vt;
                 st.vram_used_bytes  = vt - vf;
             }
@@ -522,6 +522,11 @@ public:
             err = std::string("cudaGetDeviceProperties failed: ") + cudaGetErrorString(ce);
             return false;
         }
+        if (const size_t emul_v = strata::ink::ink_emulate_vram_bytes(); emul_v > 0 && emul_v < prop.totalGlobalMem) {
+            std::fprintf(stderr, "[InkCUDA] STRATA_INK_EMULATE_VRAM_MIB: capping visible VRAM %.2f -> %.2f GiB\n",
+                         (double)prop.totalGlobalMem / 1073741824.0, (double)emul_v / 1073741824.0);
+            prop.totalGlobalMem = emul_v;
+        }
         const int sm_cc = prop.major * 10 + prop.minor;
         dev_cc_ = sm_cc;
         if (sm_cc < 80) strata::ink::df2_f32_path() = true;   // NV-OLDER: DFlash 2 runs its FP32 / dp4a form below sm_80 (sizing below needs to know)
@@ -596,7 +601,7 @@ public:
             (mf.kind == ModelSourceKind::Strata || mf.kind == ModelSourceKind::Gguf)) {
             const VramPlan plan_vram = plan_for(false);   // the old placement: auto K/V (kv_offload_mode 0) as planned today
             size_t vf0 = 0, vt0 = 0;
-            if (cudaMemGetInfo(&vf0, &vt0) == cudaSuccess && vt0 > 0) {
+            if (strata::ink::ink_cuda_mem_info(&vf0, &vt0, gpu_id_) == cudaSuccess && vt0 > 0) {
                 size_t trunk0 = 0, sec40 = 0;
                 if (mf.kind == ModelSourceKind::Strata) {
                     trunk0 = (size_t)mf.rd.header().sections[1].byte_length;
@@ -635,7 +640,7 @@ public:
             !plan_in.sm120->compact && strata::ink::df2_replaces_dspark(mf.path)) {
             const VramPlan plan_no = plan_for(true);
             size_t vf = 0, vt = 0;
-            if (cudaMemGetInfo(&vf, &vt) == cudaSuccess && vt > 0) {
+            if (strata::ink::ink_cuda_mem_info(&vf, &vt, gpu_id_) == cudaSuccess && vt > 0) {
                 size_t trunk = 0, sec4 = 0;
                 if (mf.kind == ModelSourceKind::Strata) {
                     trunk = (size_t)mf.rd.header().sections[1].byte_length;

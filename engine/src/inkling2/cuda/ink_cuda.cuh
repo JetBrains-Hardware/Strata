@@ -130,6 +130,16 @@ inline strata::inkling2::ArchProfile current_arch_profile(int dev = 0) {
 // Unified-Memory-safe VRAM query: on Linux integrated GPUs (e.g. DGX Spark GB10 sm_121 128 GB UMA),
 // cudaMemGetInfo subtracts reclaimable OS page cache (like the 19 GB .strata file just read!),
 // so take max(cuda_free, /proc/meminfo MemAvailable) to prevent false hybrid spill!
+inline size_t ink_emulate_vram_bytes() noexcept {
+    static const size_t cap = []() -> size_t {
+        const char* e = std::getenv("STRATA_INK_EMULATE_VRAM_MIB");
+        if (!e || !*e) return 0;
+        long long mib = std::atoll(e);
+        return (mib > 0) ? (size_t)mib * 1048576ull : 0ull;
+    }();
+    return cap;
+}
+
 inline cudaError_t ink_cuda_mem_info(size_t* vfree, size_t* vtot, int dev = -1) {
     // #7093: cudaMemGetInfo answers for the CURRENT device, so `dev` has to be made current for the call: the layer split asked for
     // a peer card's memory while the primary card was current and got the primary's, so the peer's expert budget was far too small
@@ -142,6 +152,11 @@ inline cudaError_t ink_cuda_mem_info(size_t* vfree, size_t* vtot, int dev = -1) 
     cudaError_t ce = cudaMemGetInfo(vfree, vtot);
     if (prev_dev >= 0) cudaSetDevice(prev_dev);
     if (ce != cudaSuccess) return ce;
+    if (const size_t emul = ink_emulate_vram_bytes(); emul > 0 && *vtot > emul) {
+        const size_t delta = *vtot - emul;
+        *vfree = (*vfree > delta) ? (*vfree - delta) : 0ull;
+        *vtot  = emul;
+    }
 #if defined(__linux__)
     int cur = dev;
     if (cur < 0) cudaGetDevice(&cur);

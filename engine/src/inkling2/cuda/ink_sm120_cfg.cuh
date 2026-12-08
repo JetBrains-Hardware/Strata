@@ -206,7 +206,8 @@ inline const Sm120Cfg& sm120_cfg(int dev) noexcept {
         sd.cc_major = p.major;
         sd.cc_minor = p.minor;
         sd.sm_count = p.multiProcessorCount;
-        sd.vram_bytes = (uint64_t)p.totalGlobalMem;
+        const size_t emul_v = ink_emulate_vram_bytes();
+        sd.vram_bytes = (emul_v > 0 && (uint64_t)emul_v < (uint64_t)p.totalGlobalMem) ? (uint64_t)emul_v : (uint64_t)p.totalGlobalMem;
     } else {
         (void)cudaGetLastError();
     }
