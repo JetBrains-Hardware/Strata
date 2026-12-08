@@ -16,9 +16,13 @@
 #include "ink_kvq_attn.cuh"
 
 #include <algorithm>
+#include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -832,6 +836,34 @@ static __global__ void __launch_bounds__(128) k_kvq_accum_gsum(
     gsum[(size_t)h * kKvqD + d] += s;
 }
 
+// Q-only L2 clip + global log-length tau for Lead-2 early lookahead query projection
+// Grid: (24, M), Block: 128
+static __global__ void __launch_bounds__(128) k_kvq_q_clip_tau(
+    float* __restrict__ q,                 // [M, 24, 128]
+    const float* __restrict__ q_scale,     // [128] or [24, 128]
+    int q_scale_elems,
+    const int32_t* __restrict__ pos_arr,   // [M]
+    int M) {
+    const int h = blockIdx.x;
+    const int m = blockIdx.y;
+    const int tid = threadIdx.x;
+    if (h >= kInkHeads || m >= M) return;
+
+    const float ratio = (float)(pos_arr[m] + 1) * (1.0f / (float)kInkLogFloor);
+    const float tau = 1.0f + kInkLogAlpha * logf(fmaxf(1.0f, ratio));
+
+    __shared__ float sh[8];
+    float* qp = q + ((size_t)m * kInkHeads + h) * kInkHeadDim;
+    float val = qp[tid];
+    if (q_scale) {
+        const int si = (q_scale_elems == kInkHeadDim) ? tid : (h * kInkHeadDim + tid);
+        val *= q_scale[si];
+    }
+    const float ss = block_sum(val * val, sh);
+    const float factor = fminf(1.0f, kInkQkClip / (sqrtf(ss) + 1e-6f)) * tau;
+    qp[tid] = val * factor;
+}
+
 // Flat packed resident miss record (272 bytes, 16-byte aligned) -> 1 single H2D memcpy per visit!
 struct alignas(16) KvqMissRow {
     uint8_t k[kKvqD];
@@ -1039,6 +1071,22 @@ struct InkKvqStore {
     HeadLru lru[kNumGlobVisits][kKvqG];
     bool    sinks_loaded[kNumGlobVisits] = {};
 
+    // Lead-2 async prefetch state & persistent background CPU worker (zero main-stream sync!)
+    bool          lead2_enabled = true; // STRATA_INK_KVQ_LEAD2=0 disables lookahead (uses exact q)
+    cudaEvent_t   ev_top_ready  = nullptr;
+    cudaEvent_t   ev_top_d2h    = nullptr;
+    std::thread             pf_worker;
+    std::mutex              pf_mtx;
+    std::condition_variable pf_cv;
+    bool                    pf_stop     = false;
+    bool                    pf_has_job  = false;
+    bool                    pf_job_done = false;
+    int                     pf_job_gv   = -1;
+    int                     pf_job_K    = 0;
+    int                     pf_tot_miss = 0;
+    bool                    pf_pending  = false;
+    int                     pf_pending_gv = -1;
+
     // GPU trailing exact FP8 ring (single slab)
     uint8_t* d_ring_slab = nullptr;
     size_t   ring_slab_bytes = 0;
@@ -1225,10 +1273,20 @@ struct InkKvqStore {
         INK_CK(cudaStreamCreateWithFlags(&st_dma, cudaStreamNonBlocking));
         INK_CK(cudaEventCreateWithFlags(&ev_wr_ready, cudaEventDisableTiming));
         INK_CK(cudaEventCreateWithFlags(&ev_d2h_done, cudaEventDisableTiming));
+        INK_CK(cudaEventCreateWithFlags(&ev_top_ready, cudaEventDisableTiming));
+        INK_CK(cudaEventCreateWithFlags(&ev_top_d2h, cudaEventDisableTiming));
         for (int b = 0; b < 2; ++b) {
             INK_CK(cudaEventCreateWithFlags(&ev_h2d[b], cudaEventDisableTiming));
             INK_CK(cudaEventCreateWithFlags(&ev_tile_done[b], cudaEventDisableTiming));
         }
+
+        lead2_enabled = !(std::getenv("STRATA_INK_KVQ_LEAD2") && std::getenv("STRATA_INK_KVQ_LEAD2")[0] == '0');
+        pf_stop = false;
+        pf_has_job = false;
+        pf_job_done = false;
+        pf_pending = false;
+        pf_pending_gv = -1;
+        pf_worker = std::thread([this]() { pf_worker_loop(); });
 
         enabled = true;
         n_pos = 0;
@@ -1263,9 +1321,21 @@ struct InkKvqStore {
     }
 
     void destroy() {
+        if (pf_worker.joinable()) {
+            {
+                std::lock_guard<std::mutex> lk(pf_mtx);
+                pf_stop = true;
+            }
+            pf_cv.notify_all();
+            pf_worker.join();
+        }
+        pf_pending = false;
+        pf_pending_gv = -1;
         if (st_dma) { cudaStreamSynchronize(st_dma); cudaStreamDestroy(st_dma); st_dma = nullptr; }
-        if (ev_wr_ready) { cudaEventDestroy(ev_wr_ready); ev_wr_ready = nullptr; }
-        if (ev_d2h_done) { cudaEventDestroy(ev_d2h_done); ev_d2h_done = nullptr; }
+        if (ev_wr_ready)  { cudaEventDestroy(ev_wr_ready);  ev_wr_ready  = nullptr; }
+        if (ev_d2h_done)  { cudaEventDestroy(ev_d2h_done);  ev_d2h_done  = nullptr; }
+        if (ev_top_ready) { cudaEventDestroy(ev_top_ready); ev_top_ready = nullptr; }
+        if (ev_top_d2h)   { cudaEventDestroy(ev_top_d2h);   ev_top_d2h   = nullptr; }
         for (int b = 0; b < 2; ++b) {
             if (ev_h2d[b]) { cudaEventDestroy(ev_h2d[b]); ev_h2d[b] = nullptr; }
             if (ev_tile_done[b]) { cudaEventDestroy(ev_tile_done[b]); ev_tile_done[b] = nullptr; }
@@ -1294,6 +1364,7 @@ struct InkKvqStore {
 
     void reset_seq() {
         if (!enabled) return;
+        if (pf_pending) finish_prefetch_wait();
         if (st_dma) cudaStreamSynchronize(st_dma);
         n_pos = 0;
         n_coarse = 0;
@@ -1895,8 +1966,8 @@ struct InkKvqStore {
         sinks_loaded[gv] = true;
     }
 
-    // Zero-alloc O(1) flat-array LRU + clock eviction + ONE single contiguous H2D scatter!
-    void update_lru_and_scatter(int gv, const int32_t* top_ids, int K, cudaStream_t st) {
+    // CPU-only LRU deduplication + gather missing rows into h_miss_buf[0..tot_miss) & h_ridx_pin (called on worker or main thread)
+    int prepare_lru_misses(int gv, const int32_t* top_ids, int K) {
         int tot_miss = 0;
         int32_t miss_rows[kPrefetchN];
         for (int g = 0; g < kKvqG; ++g) {
@@ -1907,7 +1978,6 @@ struct InkKvqStore {
             int16_t* r2s = L.row_to_slot.data();
             const int r2s_len = (int)L.row_to_slot.size();
 
-            // 1. O(1) flat lookup: touch hits, collect misses
             int n_miss = 0;
             for (int i = 0; i < K; ++i) {
                 const int32_t r = ids[i];
@@ -1920,7 +1990,6 @@ struct InkKvqStore {
                 }
             }
 
-            // 2. Assign slots to misses (free slots first, then O(1)-amortized clock scan for age < now)
             if (n_miss > 0 && res_cap > kNSink) {
                 for (int j = 0; j < n_miss; ++j) {
                     int sl = -1;
@@ -1960,13 +2029,107 @@ struct InkKvqStore {
                 std::memcpy(h_ridx_pin + (size_t)g * res_cap, L.slot_to_row.data(), (size_t)res_cap * sizeof(int32_t));
             }
         }
+        return tot_miss;
+    }
 
-        if (tot_miss > 0) {
-            INK_CK(cudaMemcpyAsync(d_miss_buf, h_miss_buf, (size_t)tot_miss * sizeof(KvqMissRow), cudaMemcpyHostToDevice, st));
-            k_kvq_scatter_res_flat<<<tot_miss, kKvqD, 0, st>>>(
-                d_miss_buf, tot_miss, res_cap, d_res_k[gv], d_res_v[gv], d_res_ks[gv], d_res_vs[gv]);
-            INK_CK(cudaMemcpyAsync(d_ridx[gv], h_ridx_pin, (size_t)kKvqG * res_cap * sizeof(int32_t), cudaMemcpyHostToDevice, st));
+    void pf_worker_loop() {
+        while (true) {
+            int gv = -1, K = 0;
+            {
+                std::unique_lock<std::mutex> lk(pf_mtx);
+                pf_cv.wait(lk, [&]() { return pf_stop || pf_has_job; });
+                if (pf_stop) return;
+                gv = pf_job_gv;
+                K  = pf_job_K;
+                pf_has_job = false;
+            }
+            // Wait ONLY for the tiny 32 KiB D2H event on st_dma (main GPU stream keeps running SegB!)
+            cudaEventSynchronize(ev_top_d2h);
+            const int tot_miss = prepare_lru_misses(gv, h_top_ids, K);
+            {
+                std::lock_guard<std::mutex> lk(pf_mtx);
+                pf_tot_miss = tot_miss;
+                pf_job_done = true;
+            }
+            pf_cv.notify_one();
         }
+    }
+
+    int finish_prefetch_wait() {
+        if (!pf_pending) return 0;
+        int tot = 0;
+        {
+            std::unique_lock<std::mutex> lk(pf_mtx);
+            pf_cv.wait(lk, [&]() { return pf_job_done; });
+            tot = pf_tot_miss;
+            pf_job_done = false;
+        }
+        pf_pending = false;
+        pf_pending_gv = -1;
+        return tot;
+    }
+
+    // Launch Lead-2 early lookahead score_topk on main stream `st` + async D2H on `st_dma` + wake CPU worker!
+    void start_async_prefetch(int target_visit, const float* d_q_early, int M, cudaStream_t st) {
+        const int gv = visit_to_gv[target_visit];
+        if (gv < 0 || !lead2_enabled || exact_fallback_only || n_coarse <= kNSink || !d_codes_slab || !d_res_slab || res_cap <= kNSink) {
+            return;
+        }
+        if (pf_pending) finish_prefetch_wait();
+        ensure_sinks_loaded(gv, st);
+
+        const int64_t kc_cs = (int64_t)kKvqG * kKvqChunkRows * kKvqWordsK;
+        const int64_t vc_cs = (int64_t)kKvqG * kKvqChunkRows * kKvqWordsV;
+        const int K = std::min(kPrefetchN, n_coarse - kNSink);
+
+        KvqAttnArgs a{};
+        a.M               = M;
+        a.n_coarse        = n_coarse;
+        a.res_cap         = res_cap;
+        a.n_sink          = kNSink;
+        a.q               = d_q_early;
+        a.kc              = d_kc[gv];
+        a.vc              = d_vc[gv];
+        a.kc_chunk_stride = kc_cs;
+        a.vc_chunk_stride = vc_cs;
+        a.tinv            = d_tinv[gv];
+        a.taux            = d_taux[gv];
+
+        const int n_ch = (n_coarse + kKvqChunkRows - 1) / kKvqChunkRows;
+        int sc = 4;
+        if (KvqAttnScratchLayout::required_bytes(n_coarse, M, res_cap, n_ch) <= ws_slab_bytes) sc = n_ch;
+        else if (KvqAttnScratchLayout::required_bytes(n_coarse, M, res_cap, 16) <= ws_slab_bytes) sc = 16;
+
+        launch_kvq_score_topk(a, d_ws_slab, d_top_ids, K, st, sc, n_sm);
+        INK_CK(cudaEventRecord(ev_top_ready, st));
+        INK_CK(cudaStreamWaitEvent(st_dma, ev_top_ready, 0));
+        INK_CK(cudaMemcpyAsync(h_top_ids, d_top_ids, (size_t)kKvqG * K * sizeof(int32_t), cudaMemcpyDeviceToHost, st_dma));
+        INK_CK(cudaEventRecord(ev_top_d2h, st_dma));
+
+        {
+            std::lock_guard<std::mutex> lk(pf_mtx);
+            pf_job_gv   = gv;
+            pf_job_K    = K;
+            pf_job_done = false;
+            pf_has_job  = true;
+        }
+        pf_pending = true;
+        pf_pending_gv = gv;
+        pf_cv.notify_one();
+    }
+
+    void scatter_prepared_misses(int gv, int tot_miss, cudaStream_t st) {
+        if (tot_miss <= 0) return;
+        INK_CK(cudaMemcpyAsync(d_miss_buf, h_miss_buf, (size_t)tot_miss * sizeof(KvqMissRow), cudaMemcpyHostToDevice, st));
+        k_kvq_scatter_res_flat<<<tot_miss, kKvqD, 0, st>>>(
+            d_miss_buf, tot_miss, res_cap, d_res_k[gv], d_res_v[gv], d_res_ks[gv], d_res_vs[gv]);
+        INK_CK(cudaMemcpyAsync(d_ridx[gv], h_ridx_pin, (size_t)kKvqG * res_cap * sizeof(int32_t), cudaMemcpyHostToDevice, st));
+    }
+
+    // Zero-alloc O(1) flat-array LRU + clock eviction + ONE single contiguous H2D scatter!
+    void update_lru_and_scatter(int gv, const int32_t* top_ids, int K, cudaStream_t st) {
+        const int tot_miss = prepare_lru_misses(gv, top_ids, K);
+        scatter_prepared_misses(gv, tot_miss, st);
     }
 
     // Two-tier KVQ decode / verify attention (M = 1..32, mode = 0/1/2)
@@ -2017,20 +2180,26 @@ struct InkKvqStore {
         a.dst_l           = d_kvq_l;
 
         // 1. Score coarse rows -> top-K (K=1024) -> LRU gather & scatter missing exact FP8 rows
+        //    If Lead-2 async prefetch is already in flight for this gv, just join worker (0 GPU sync!) and scatter!
         if (res_cap > kNSink) {
-            const int K = std::min(kPrefetchN, n_coarse - kNSink);
-            // Compute max chunks that fit in ws_slab for single-pass scoring (saves 2x K reads!)
-            const int n_ch = (n_coarse + kKvqChunkRows - 1) / kKvqChunkRows;
-            int sc = 4;
-            if (KvqAttnScratchLayout::required_bytes(n_coarse, M, res_cap, n_ch) <= ws_slab_bytes) {
-                sc = n_ch;
-            } else if (KvqAttnScratchLayout::required_bytes(n_coarse, M, res_cap, 16) <= ws_slab_bytes) {
-                sc = 16;
+            if (pf_pending && pf_pending_gv == gv) {
+                const int tot_miss = finish_prefetch_wait();
+                scatter_prepared_misses(gv, tot_miss, st);
+            } else {
+                if (pf_pending) finish_prefetch_wait();
+                const int K = std::min(kPrefetchN, n_coarse - kNSink);
+                const int n_ch = (n_coarse + kKvqChunkRows - 1) / kKvqChunkRows;
+                int sc = 4;
+                if (KvqAttnScratchLayout::required_bytes(n_coarse, M, res_cap, n_ch) <= ws_slab_bytes) {
+                    sc = n_ch;
+                } else if (KvqAttnScratchLayout::required_bytes(n_coarse, M, res_cap, 16) <= ws_slab_bytes) {
+                    sc = 16;
+                }
+                launch_kvq_score_topk(a, d_ws_slab, d_top_ids, K, st, sc, n_sm);
+                INK_CK(cudaMemcpyAsync(h_top_ids, d_top_ids, (size_t)kKvqG * K * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
+                INK_CK(cudaStreamSynchronize(st));
+                update_lru_and_scatter(gv, h_top_ids, K, st);
             }
-            launch_kvq_score_topk(a, d_ws_slab, d_top_ids, K, st, sc, n_sm);
-            INK_CK(cudaMemcpyAsync(h_top_ids, d_top_ids, (size_t)kKvqG * K * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
-            INK_CK(cudaStreamSynchronize(st));
-            update_lru_and_scatter(gv, h_top_ids, K, st);
         }
 
         // 2. Mixed coarse K2V1 + resident exact FP8 attention over [0, n_coarse) -> (d_kvq_o, d_kvq_l)

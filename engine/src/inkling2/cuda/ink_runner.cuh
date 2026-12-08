@@ -3239,6 +3239,13 @@ struct InkCudaRunner {
     };
     std::vector<GraphEntry> graph_cache;
     std::vector<GraphEntry> prefix_core_graph_cache;
+    struct KvqSegEntry {
+        GraphKey key;
+        cudaGraphExec_t exec = nullptr;
+        int out_n_blocks = 0;
+        const float* out_block_ptrs[8] = {};
+    };
+    std::vector<KvqSegEntry> kvq_seg_cache;
     // Every captured decode graph holds the K/V descriptor pointers and the lane it was captured with: when the K/V layout changes (elastic tier-1 growth, a new device cap)
     // or the cold-expert lane flips, ALL of them go, the 5060 Ti prefix+core graphs included. (Dropping only graph_cache left stale prefix+core graphs that read the freed
     // host K/V buffer: CUDA error 700 on the first prompt over 16K with PACK + CORE_GRAPH + elastic KV, found 11-26.)
@@ -3247,6 +3254,8 @@ struct InkCudaRunner {
         graph_cache.clear();
         for (auto& e : prefix_core_graph_cache) if (e.exec) cudaGraphExecDestroy(e.exec);
         prefix_core_graph_cache.clear();
+        for (auto& e : kvq_seg_cache) if (e.exec) cudaGraphExecDestroy(e.exec);
+        kvq_seg_cache.clear();
     }
     bool use_cuda_graph = true;
     // Mode-3 batched multi-slot speculative staging pointers (owned by Rtx5090BatchedSpec when active)
@@ -3501,9 +3510,9 @@ struct InkCudaRunner {
             if (!m.all_sf4_vram) {
                 const bool slim_pf = flash_pf_attn_enabled() && max_slots == 1 && !want_draft;
                 // vfree is measured after cublasCreate (~470 MiB already taken); with slabs + flash prefill,
-                // max_batch=1024 needs ~997 MiB (kv_slab 169 + act_slab 540 + moe_ws 156 + 8k KV 132).
-                const size_t lim1024 = slim_pf ? (2000ull << 20) : (2200ull << 20);
-                const size_t lim512  = slim_pf ? (1150ull << 20) : (2200ull << 20);
+                // max_batch=1024 needs ~997 MiB (kv_slab 169 + act_slab 540 + moe_ws 130 + kvq_fixed 118).
+                const size_t lim1024 = want_kvq ? (1350ull << 20) : (slim_pf ? (2000ull << 20) : (2200ull << 20));
+                const size_t lim512  = (slim_pf || want_kvq) ? (1050ull << 20) : (2200ull << 20);
                 if (vfree < lim1024 && max_batch > 1024) {
                     max_batch = 1024;
                     swa_ring = (max_slots >= 16) ? (kInkSwaWin + 32) : (kInkSwaWin + max_batch);
@@ -5933,7 +5942,7 @@ struct InkCudaRunner {
             if (kvq_visit) {
                 const int wp0 = (mode == 1) ? cur_max_pos : p0_val;
                 kvq.write_kv_batch(visit, d_k, d_v, wp0, M, st);
-                kvq.accum_stats(visit, d_q, d_gate_attn, wp0, M, cublas, st);
+                if (mode == 0 && M >= 32) kvq.accum_stats(visit, d_q, d_gate_attn, wp0, M, cublas, st);
             } else {
                 k_ink_kv_write<<<dim3(kInkKVHeads, M), 128, 0, st>>>(d_k, d_v, (mode == 1 || mode == 3) ? d_slots : nullptr, slot0, d_pos, kv_desc[visit], M);
                 if (t2_write) {
@@ -5961,6 +5970,10 @@ struct InkCudaRunner {
                     (mode == 2) ? d_k : nullptr, (mode == 2) ? d_v : nullptr,
                     (mode == 2) ? (deep ? d_tree_anc32 : d_tree_anc) : nullptr,
                     deep ? (int)kInkMaxTree : (int)kInkMaxTreeDepth, d_attn_out, cublas, st);
+                if (mode != 2) {
+                    const int wp0 = (mode == 1) ? cur_max_pos : p0_val;
+                    kvq.accum_stats(visit, d_q, d_gate_attn, wp0, M, cublas, st);
+                }
             }
         } else {
             const int cur_cc = m.ls_active ? m.stage_cc[cur_stage] : m.sm_cc;
@@ -6606,7 +6619,185 @@ struct InkCudaRunner {
     }
 
     // ---- Full 48-Visit Body (Capturable inside a SINGLE CUDA Graph on single GPU, or Pipeline Layer-Split on 2..4 GPUs!) ----
+    // Lead-2 early lookahead query projection for global `target_visit` using (block_ptrs, d_cur) depth mix + q_input_norm
+    void kvq_launch_early_prefetch(int target_visit, int M, int n_blocks, const float* const (&block_ptrs)[8]) {
+        if (!kvq.enabled || !kvq.lead2_enabled || kvq.exact_fallback_only || kvq.n_coarse <= kvq::InkKvqStore::kNSink || !kvq.d_codes_slab || !kvq.d_res_slab) {
+            return;
+        }
+        const int ip = ink_visit_phys(target_visit);
+        const std::string p = "model.llm.layers." + std::to_string(ip);
+        const float* nw_q = (const float*)m.trunk_ptr(p + ".q_input_norm.weight");
+        DepthStatePtrs stp{};
+        for (int b = 0; b < n_blocks; ++b) stp.p[b] = block_ptrs[b];
+        stp.p[n_blocks] = d_cur;
+        stp.count = n_blocks + 1;
+        const float* q_res = (const float*)m.trunk_ptr("model.llm.attn_res.attn_queries." + std::to_string(ip - 1));
+        k_ink_attn_res_mix<<<M, 256, 0, st>>>(stp, q_res, d_inp0, 1, M, kInkHidden, nw_q);
+        linear(p + ".attn.wq_du.weight", d_inp0, d_q, M);
+        const auto& ti_qc = m.tinfo(p + ".attn.q_l2_clip.scale");
+        const float* p_qc = (ti_qc.bytes > 0) ? (const float*)m.trunk_ptr(p + ".attn.q_l2_clip.scale") : nullptr;
+        const int qc_elems = (int)(ti_qc.bytes / 4);
+        kvq::k_kvq_q_clip_tau<<<dim3(kInkHeads, M), 128, 0, st>>>(d_q, p_qc, qc_elems, d_pos, M);
+        kvq.start_async_prefetch(target_visit, d_q, M, st);
+    }
+
+    // 16-Segment SWA CUDA Graphs + Lead-2 Async Prefetch for KVQ decode/verify (covers all 40 SWA visits!)
+    void emit_48_visits_kvq_segmented(int M, int mode, int slot0, int tree_p0, bool want_taps) {
+        const size_t n_hid = (size_t)M * kInkHidden;
+        const float* block_ptrs[8] = {};
+        int n_blocks = 0;
+        int n_pre_blk = 0;
+        int n_bank = 0;
+        DepthStatePtrs bst{};
+        const bool can_seg_graph = use_cuda_graph && !swa_in_host && m.n_host_experts == 0 && !prof_enabled;
+
+        auto maybe_tap = [&](int v, const float* src) {
+            if (!want_taps) return;
+            float* dst_tap = nullptr;
+            if (v == 5)       dst_tap = d_taps[0];
+            else if (v == 23) dst_tap = d_taps[1];
+            else if (v == 41) dst_tap = d_taps[2];
+            if (dst_tap) INK_CK(cudaMemcpyAsync(dst_tap, src, n_hid * 4, cudaMemcpyDeviceToDevice, st));
+        };
+
+        auto run_seg = [&](int seg_id, auto&& body) {
+            if (!can_seg_graph) { body(); return; }
+            GraphKey key{M, 1000 + seg_id * 4 + mode, want_taps ? 1 : 0, (int)kv_dtype};
+            for (const auto& e : kvq_seg_cache) {
+                if (e.key == key) {
+                    if (cudaGraphLaunch(e.exec, st) == cudaSuccess) {
+                        n_blocks = e.out_n_blocks;
+                        std::memcpy(block_ptrs, e.out_block_ptrs, sizeof(block_ptrs));
+                        return;
+                    }
+                    cudaGetLastError();
+                    break;
+                }
+            }
+            cudaGraph_t gr = nullptr;
+            cudaGraphExec_t exec = nullptr;
+            cudaError_t ge = cudaStreamBeginCapture(st, cudaStreamCaptureModeThreadLocal);
+            if (ge == cudaSuccess) {
+                body();
+                ge = cudaStreamEndCapture(st, &gr);
+                if (ge == cudaSuccess && gr) {
+                    ge = pdl::instantiate(&exec, gr, "kvq-swa");
+                    cudaGraphDestroy(gr);
+                    gr = nullptr;
+                }
+            }
+            if (ge == cudaSuccess && exec) {
+                KvqSegEntry ent{};
+                ent.key = key;
+                ent.exec = exec;
+                ent.out_n_blocks = n_blocks;
+                std::memcpy(ent.out_block_ptrs, block_ptrs, sizeof(block_ptrs));
+                kvq_seg_cache.push_back(ent);
+                INK_CK(cudaGraphLaunch(exec, st));
+            } else {
+                cudaGetLastError();
+                if (gr) cudaGraphDestroy(gr);
+                (void)cudaGetLastError();
+                body();
+            }
+        };
+
+        // 1. Prelude: SegA[0] = embed + v0..v2 | early_prefetch(5) | SegB[0] = v3..v4 + tap(5) | Global v5
+        run_seg(0, [&]() {
+            const auto& ei = m.tinfo("model.llm.embed.weight");
+            k_ink_embed_norm<<<M, 256, 0, st>>>(
+                m.embed_ptr(), ei.fmt,
+                (const float*)m.trunk_ptr("model.llm.embed_norm.weight"),
+                d_tok_ids, nullptr, nullptr, d_cur, M, kInkHidden);
+            for (int v = 0; v < 3; ++v) run_visit(v, v, nullptr, M, mode, slot0, tree_p0, n_blocks, block_ptrs, false);
+        });
+        kvq_launch_early_prefetch(5, M, n_blocks, block_ptrs);
+        run_seg(1, [&]() {
+            for (int v = 3; v < 5; ++v) run_visit(v, v, nullptr, M, mode, slot0, tree_p0, n_blocks, block_ptrs, false);
+            maybe_tap(5, d_cur);
+        });
+        run_visit(5, 5, nullptr, M, mode, slot0, tree_p0, n_blocks, block_ptrs, false);
+        n_pre_blk = n_blocks;
+
+        // 2. Looped Core: 3 passes x 2 global visits (visits 6..41)
+        int visit = 6;
+        for (int pass = 0; pass < m.man.c.num_passes; ++pass) {
+            // Prepare host-side bst pointers for this pass
+            if (pass > 0) {
+                n_bank = n_blocks - (n_pre_blk + 1);
+                for (int b = 0; b < n_bank; ++b) bst.p[b] = d_bank[b];
+                bst.p[n_bank] = d_bank_out;
+                bst.count = n_bank + 1;
+            }
+            const DepthStatePtrs* bst_ptr = (pass > 0) ? &bst : nullptr;
+            const int seg_base = 2 + pass * 4;
+            const int v_pass0 = visit;
+
+            // First half of pass (ip = 6..11, global at v_pass0 + 5)
+            run_seg(seg_base + 0, [&]() {
+                if (pass == 0) {
+                    INK_CK(cudaMemcpyAsync(d_prelude, d_cur, n_hid * 4, cudaMemcpyDeviceToDevice, st));
+                    for (int b = 0; b < n_pre_blk; ++b)
+                        INK_CK(cudaMemcpyAsync(d_prelude_blocks[b], block_ptrs[b], n_hid * 4, cudaMemcpyDeviceToDevice, st));
+                } else {
+                    for (int b = 0; b < n_bank; ++b)
+                        INK_CK(cudaMemcpyAsync(d_bank[b], block_ptrs[n_pre_blk + 1 + b], n_hid * 4, cudaMemcpyDeviceToDevice, st));
+                    INK_CK(cudaMemcpyAsync(d_bank_out, d_cur, n_hid * 4, cudaMemcpyDeviceToDevice, st));
+                    INK_CK(cudaMemcpyAsync(d_cur, d_prelude, n_hid * 4, cudaMemcpyDeviceToDevice, st));
+                    n_blocks = n_pre_blk;
+                    for (int b = 0; b < n_pre_blk; ++b) {
+                        INK_CK(cudaMemcpyAsync(d_blocks[b], d_prelude_blocks[b], n_hid * 4, cudaMemcpyDeviceToDevice, st));
+                        block_ptrs[b] = d_blocks[b];
+                    }
+                }
+                for (int k = 0; k < 3; ++k) run_visit(v_pass0 + k, 6 + k, bst_ptr, M, mode, slot0, tree_p0, n_blocks, block_ptrs, false);
+            });
+            kvq_launch_early_prefetch(v_pass0 + 5, M, n_blocks, block_ptrs);
+            run_seg(seg_base + 1, [&]() {
+                for (int k = 3; k < 5; ++k) run_visit(v_pass0 + k, 6 + k, bst_ptr, M, mode, slot0, tree_p0, n_blocks, block_ptrs, false);
+                maybe_tap(v_pass0 + 5, d_cur);
+            });
+            run_visit(v_pass0 + 5, 11, bst_ptr, M, mode, slot0, tree_p0, n_blocks, block_ptrs, false);
+
+            // Second half of pass (ip = 12..17, global at v_pass0 + 11)
+            run_seg(seg_base + 2, [&]() {
+                for (int k = 0; k < 3; ++k) run_visit(v_pass0 + 6 + k, 12 + k, bst_ptr, M, mode, slot0, tree_p0, n_blocks, block_ptrs, false);
+            });
+            kvq_launch_early_prefetch(v_pass0 + 11, M, n_blocks, block_ptrs);
+            run_seg(seg_base + 3, [&]() {
+                for (int k = 3; k < 5; ++k) run_visit(v_pass0 + 6 + k, 12 + k, bst_ptr, M, mode, slot0, tree_p0, n_blocks, block_ptrs, false);
+                maybe_tap(v_pass0 + 11, d_cur);
+            });
+            run_visit(v_pass0 + 11, 17, bst_ptr, M, mode, slot0, tree_p0, n_blocks, block_ptrs, false);
+            visit += 12;
+        }
+
+        // 3. Coda: ip = 18..23 (visits 42..47)
+        run_seg(14, [&]() {
+            for (int k = 0; k < 3; ++k) run_visit(42 + k, 18 + k, nullptr, M, mode, slot0, tree_p0, n_blocks, block_ptrs, false);
+        });
+        kvq_launch_early_prefetch(47, M, n_blocks, block_ptrs);
+        run_seg(15, [&]() {
+            for (int k = 3; k < 5; ++k) run_visit(42 + k, 18 + k, nullptr, M, mode, slot0, tree_p0, n_blocks, block_ptrs, false);
+        });
+        run_visit(47, 23, nullptr, M, mode, slot0, tree_p0, n_blocks, block_ptrs, false);
+
+        // 4. Output Depth Mix + Output RMSNorm -> d_h_norm + tap 48
+        DepthStatePtrs stp{};
+        for (int b = 0; b < n_blocks; ++b) stp.p[b] = block_ptrs[b];
+        stp.p[n_blocks] = d_cur;
+        stp.count = n_blocks + 1;
+        k_ink_attn_res_mix<<<M, 256, 0, st>>>(stp, (const float*)m.trunk_ptr("model.llm.attn_res.output_query"), d_moe_in, 1, M, kInkHidden);
+        k_ink_rms_norm<<<M, 256, 0, st>>>(d_moe_in, (const float*)m.trunk_ptr("model.llm.norm.weight"), d_h_norm, nullptr, M, kInkHidden);
+        if (want_taps) INK_CK(cudaMemcpyAsync(d_taps[3], d_h_norm, n_hid * 4, cudaMemcpyDeviceToDevice, st));
+    }
+
     void emit_48_visits(int M, int mode, int slot0, int tree_p0, bool want_taps) {
+        if (kvq.enabled && !m.ls_active && !has_img_step && max_passes_override == 0 && slot0 == 0 &&
+            (M == 1 || mode == 2) && m.man.c.core_start == 6 && m.man.c.core_end == 18 && m.man.c.n_phys == 24) {
+            emit_48_visits_kvq_segmented(M, mode, slot0, tree_p0, want_taps);
+            return;
+        }
         if (m.ls_active && cur_stage != 0) bind_stage(0);
         const size_t n_hid = (size_t)M * kInkHidden;
         const auto& ei = m.tinfo("model.llm.embed.weight");
@@ -8271,6 +8462,8 @@ struct InkCudaRunner {
         c64_kv_pf.free_all();
         for (auto& e : prefix_core_graph_cache) if (e.exec) cudaGraphExecDestroy(e.exec);
         prefix_core_graph_cache.clear();
+        for (auto& e : kvq_seg_cache) if (e.exec) cudaGraphExecDestroy(e.exec);
+        kvq_seg_cache.clear();
         if (d_mc_sconv_stage) {
             if (d_mc_sconv_is_vram) cudaFree(d_mc_sconv_stage);
             else if (h_mc_sconv_raw) cudaFreeHost(h_mc_sconv_raw);
