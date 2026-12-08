@@ -2278,7 +2278,46 @@ struct InkCudaModel {
             }
         }
         sec4_bytes = u0;
-        INK_CK(cudaMalloc(&d_sec4, std::max<size_t>(256, sec4_bytes)));
+        bool used_elastic_vmm = false;
+        if (!ls_active && !ep2_active && n_host_experts == 0 && u0 > 0) {
+            const char* kv_vmm_env_ld = std::getenv("STRATA_INK_KV_VMM");
+            const int plan_slots_el = sm120_plan_slots_ref().load();
+            if (InkElasticSec4Pool::env_enabled() && InkElasticSec4Pool::slots_allowed(plan_slots_el) &&
+                !(kv_vmm_env_ld && kv_vmm_env_ld[0] == '0') && strata::core::vmm_available()) {
+                std::vector<uint16_t> key_order;
+                key_order.reserve(order.size());
+                std::vector<InkElasticSlot> eslots;
+                eslots.reserve(order.size());
+                uint64_t pack_off = 0;
+                for (uint16_t di : order) {
+                    const auto& e = dir[di];
+                    const int il  = (int)di / man.c.n_experts;
+                    const int key = il * man.c.n_experts + e.expert_id;
+                    key_order.push_back((uint16_t)key);
+                    InkElasticSlot s{};
+                    s.key        = key;
+                    s.body_off   = pack_off;
+                    s.body_bytes = (uint32_t)eff_bytes[di];
+                    s.gu_code    = need_sf4_repack[di] ? (uint8_t)FMT_SF4 : e.gu_code_id;
+                    s.dn_code    = need_sf4_repack[di] ? (uint8_t)FMT_SF4 : e.dn_code_id;
+                    s.resident   = true;
+                    eslots.push_back(s);
+                    pack_off += eff_bytes[di];
+                }
+                elastic_sec4.heat().init(man.c.n_phys, man.c.n_experts, man.c.core_start, man.c.core_end, key_order);
+                if (elastic_sec4.init_vmm(pack_off, pack_off, eslots)) {
+                    d_sec4 = elastic_sec4.base();
+                    sec4_bytes = (size_t)pack_off;
+                    elastic_src.assign((size_t)n_total, {});
+                    used_elastic_vmm = true;
+                } else {
+                    elastic_sec4.release();
+                }
+            }
+        }
+        if (!used_elastic_vmm) {
+            INK_CK(cudaMalloc(&d_sec4, std::max<size_t>(256, sec4_bytes)));
+        }
         stage_d_sec4[0] = d_sec4;
         stage_sec4_bytes[0] = sec4_bytes;
         if (ls_active) {
@@ -2309,7 +2348,10 @@ struct InkCudaModel {
 
         // Precompute exact destination offsets so we can upload/repack in parallel chunks!
         std::vector<size_t> dst_off(n_total, 0);
-        {
+        if (used_elastic_vmm) {
+            const auto& placed = elastic_sec4.slots();
+            for (size_t i = 0; i < placed.size(); ++i) dst_off[order[i]] = (size_t)placed[i].body_off;
+        } else {
             size_t c0 = 0, c1 = 0, ch = 0;
             size_t cs[kMaxStages] = {};
             for (int di = 0; di < n_total; ++di) {
@@ -2428,6 +2470,13 @@ struct InkCudaModel {
                     INK_CK(cudaMemcpy(own_sec4 + dst_off[di], body.data(), body.size(), cudaMemcpyHostToDevice));
                     d0.body_off = dst_off[di]; d0.tier = 0;
                     d1.body_off = 0;           d1.tier = 3;
+                    if (used_elastic_vmm) {
+                        elastic_src[key].body_bytes = (uint32_t)body.size();
+                        elastic_src[key].dn_off     = layer_dn_off[r];
+                        elastic_src[key].gu_code    = layer_gu_code[r];
+                        elastic_src[key].dn_code    = layer_dn_code[r];
+                        elastic_max_body = std::max<size_t>(elastic_max_body, body.size());
+                    }
                     mark_info(moe_info[il], layer_gu_code[r], layer_dn_code[r]);
                 } else if (target_tier[di] == 1) {
                     INK_CK(cudaSetDevice(peer_gpu));
@@ -2484,6 +2533,7 @@ struct InkCudaModel {
         }
         double t_exp = now_s() - t1;
 
+        h_exp_shadow = h_exp0;
         for (int il = 0; il < man.c.n_phys; ++il) {
             const int own_gpu = ls_active ? stage_gpu[layer_owner[il]] : primary_gpu;
             INK_CK(cudaSetDevice(own_gpu));
