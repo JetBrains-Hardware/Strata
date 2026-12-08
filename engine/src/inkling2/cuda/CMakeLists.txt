@@ -125,6 +125,16 @@ if(WIN32)
 endif()
 target_link_libraries(ink_kvq_codec_test PRIVATE CUDA::cudart CUDA::cublas)
 
+# Standalone KVQ MMA attention + resident FP8 + radix top-K unit test (not part of the release build)
+add_executable(ink_kvq_attn_test EXCLUDE_FROM_ALL "${CMAKE_CURRENT_SOURCE_DIR}/ink_kvq_attn_test.cu")
+target_include_directories(ink_kvq_attn_test PRIVATE ${_ink_cuda_inc})
+set_target_properties(ink_kvq_attn_test PROPERTIES CUDA_STANDARD 20 CUDA_STANDARD_REQUIRED ON CUDA_ARCHITECTURES "${STRATA_INK_CUDA_ARCHS}" CUDA_RUNTIME_LIBRARY Shared)
+target_compile_options(ink_kvq_attn_test PRIVATE $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>)
+if(WIN32)
+  target_compile_definitions(ink_kvq_attn_test PRIVATE _CRT_SECURE_NO_WARNINGS NOMINMAX WIN32_LEAN_AND_MEAN)
+endif()
+target_link_libraries(ink_kvq_attn_test PRIVATE CUDA::cudart CUDA::cublas)
+
 # The tensor-core split-K attention on the K8V8 / K8V4 caches (ink_attn_tc.cuh) against the old kernel on the same bytes: 32K / 128K / 262K, M = 1 and 12, the V amax > 14 saturation case,
 # FP16 / FP8 as the untouched-path guard; plus the three switch gates (K8V8 / K8V4 opt-in, MIN_CTX). A GPU test: 77 (skipped) without a CUDA device or below sm_80.
 if(STRATA_BUILD_TESTS)
