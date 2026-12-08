@@ -2250,7 +2250,15 @@ struct InkCudaModel {
             }
         }
         if (tier_mode) {
+            // Put the adaptive slot pool in the elastic pool's virtual memory so global K/V can grow in VRAM
+            // by reclaiming 2 MiB chunks from the coldest expert slots (matching .strata's load() path).
+            const char* kv_vmm_env_t = std::getenv("STRATA_INK_KV_VMM");
+            if (InkElasticSec4Pool::env_enabled() && InkElasticSec4Pool::slots_allowed(sm120_plan_slots_ref().load()) &&
+                !(kv_vmm_env_t && kv_vmm_env_t[0] == '0') && strata::core::vmm_available()) {
+                hybrid.tier_vmm = &elastic_sec4;
+            }
             if (hybrid.tier_alloc()) {
+                elastic_tier = hybrid.tier_vmm != nullptr;
                 // every expert is now a host expert; the ones that start in a slot are copied into it below
                 int n_start = 0;
                 size_t uh2 = 0;
