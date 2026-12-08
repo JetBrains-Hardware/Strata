@@ -6010,8 +6010,11 @@ struct InkCudaRunner {
                 // fast only (STRATA_INK_SM120_TC_ATTN): tensor-core split-K for the global visits; falls back to the old kernels for K8V8 / K8V4 KV, SWA visits and prefill chunks
                 bool tc_done = false;
                 const bool tc_set = sm120_cfg(m.primary_gpu).tc_attn;
-                const bool tc_by_rule = !tc_set && tc_rule_possible() && mode == 0 && M == 1;   // the 0.2.26 default rule: the one-token step only
-                if (!is_swa && !dpol_short_kv && (tc_set || tc_by_rule) && (mode == 2 || (mode == 0 && M <= 16) || mode == 1)) {
+                static const bool tc_sm120_v_on = [] { const char* e = std::getenv("STRATA_INK_SM120_TC_ATTN"); return !(e && e[0] == '0'); }();
+                const bool tc_verify_sm120 = !tc_set && tc_sm120_v_on && !rtx5090::exact_mode_on() &&
+                                             m.sm_cc >= 120 && kv_dtype == InkKvDtype::FP8 && max_slots == 1 && !m.ls_active && mode == 2;
+                const bool tc_by_rule = !tc_set && !tc_verify_sm120 && tc_rule_possible() && mode == 0 && M == 1;   // the 0.2.26 default rule: the one-token step only
+                if (!is_swa && !dpol_short_kv && (tc_set || tc_verify_sm120 || tc_by_rule) && (mode == 2 || (mode == 0 && M <= 16) || mode == 1)) {
                     const bool deep = (mode == 2 && d_tree_anc32 != nullptr);
                     tc_done = tcattn::launch(st, d_q, d_rel_table, d_sinks, kv_desc[visit], (mode == 1) ? d_slots : nullptr, slot0, d_pos,
                                              (mode == 2) ? d_k : nullptr, (mode == 2) ? d_v : nullptr,
