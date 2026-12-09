@@ -1,0 +1,175 @@
+# Manual Parameters & Benchmarks: KVQ (Inkling-2-Mini) and Early KV Prefetch (Qwen4-35B-A3B)
+
+Reference guide for manually configuring two-tier KVQ on **Inkling-2-Mini** (`strata-inkling`) and early speculative KV prefetch on **Qwen4-35B-A3B** (`strata`, `q4_lite`), both directly on the engine binaries and via `tools/junie/strata_server.py`.
+
+All parameters are unbundled and explicitly controllable via CLI flags (which override the matching environment variables) so individual levers can be swept independently in future experiments.
+
+---
+
+## 1. Quick-Start Manual Recipes (Recommended Configurations)
+
+### 1.1 Inkling-2-Mini (`UD-Q3_K_XL.gguf`, CUDA single-slot)
+
+Default `--kv auto` remains all-VRAM FP8 (stock behavior). Pass `--kv kvq` (or `--kv-cache kvq` in `strata_server.py`) explicitly to enable two-tier KVQ.
+
+- **16 GB GPU (3,072/3,072 = 100% GPU experts up to 300k, `14.6-15.3 GiB` peak):**
+  ```bash
+  # Direct strata-inkling:
+  strata-inkling --serve --native Inkling-2-Mini-UD-Q3_K_XL.gguf \
+    --kv kvq --chunk 2048 --kvq-rcap 4096 --kvq-lead2 on --kvq-score-m 2 --kvq-phase-sep on \
+    --dspark-kv-cap 8192 --max-context 131072
+
+  # Via tools/junie/strata_server.py:
+  python tools/junie/strata_server.py --model Inkling-2-Mini-UD-Q3_K_XL.gguf \
+    --kv-cache kvq --chunk 2048 --kvq-rcap 4096 --kvq-lead2 on --kvq-score-m 2 \
+    --kvq-phase-sep on --dspark-kv-cap 8192 --ctx-size 131072
+  # Add --draft-model Ninnix96_333M.gguf --drafting on for mainline DSpark (~159-172 t/s).
+  ```
+
+- **12 GB GPU (~1,820/3,072 GPU experts, 0 eviction up to 300k, `10.0-10.6 GiB` peak):**
+  ```bash
+  python tools/junie/strata_server.py --model Inkling-2-Mini-UD-Q3_K_XL.gguf \
+    --kv-cache kvq --chunk 1024 --kvq-rcap 4096 --kvq-lead2 on --kvq-score-m 2 \
+    --kvq-phase-sep on --drafting off --ctx-size 131072
+  ```
+
+- **32 GB GPU (all-VRAM FP8, zero KVQ overhead):**
+  ```bash
+  python tools/junie/strata_server.py --model Inkling-2-Mini-UD-Q3_K_XL.gguf \
+    --kv-cache fp8 --chunk 4096 --ctx-size 131072
+  ```
+
+- **Emulating 16 GB / 12 GB on a 32 GB card (testing only):**
+  Add `--emulate-vram-mib 16303` (RTX 5070 Ti 16 GB) or `--emulate-vram-mib 12227` (12 GB).
+
+---
+
+### 1.2 Qwen4-35B-A3B (`UD-Q4_K_XL`, `q4_lite`, CUDA)
+
+Default `--kv-resident 0` keeps full KV in VRAM (early prefetch stays inactive with zero overhead). Passing `--kv-resident N` enables streamed KV with early speculative KV prefetch active by default (`--kv-early-pf on|off` toggles it explicitly).
+
+- **16 GB / 12 GB GPU (or 32 GB at 512k+ context) with streamed KV + early prefetch:**
+  ```bash
+  # Direct strata (q4_lite):
+  strata --serve --pack <pack> --native trunk40.gguf --native-dense-gguf trunk40.gguf \
+    --ple-gguf <ple.gguf> --expert-profile expert-profile-40x256.bin \
+    --expert-cache auto --prefill 4096 --kv int8 --max-context 311296 \
+    --kv-resident 16384 --kv-early-pf on --kv-early-lead 1 --kv-early-max-miss 512 \
+    --kv-early-rows 0 --kv-early-hc on --mtp <mtp-rt> --spec 4
+
+  # Via tools/junie/strata_server.py:
+  python tools/junie/strata_server.py --model <qwen4-bundle-dir> \
+    --kv-cache int8 --ctx-size 311296 \
+    --kv-resident 16384 --kv-early-pf on --kv-early-lead 1 --kv-early-max-miss 512 \
+    --kv-early-rows 0 --kv-early-hc on
+  ```
+
+- **32 GB GPU (up to ~300k context, full-VRAM KV + 10,240/10,240 GPU experts):**
+  ```bash
+  python tools/junie/strata_server.py --model <qwen4-bundle-dir> \
+    --kv-cache int8 --ctx-size 311296 --kv-resident 0
+  ```
+
+- **Emulating 16 GB / 12 GB on a 32 GB card (testing only):**
+  Pass `--vram-reserve-mib 16735` (16 GB) or `--vram-reserve-mib 20831` (12 GB) on a 32,607 MiB RTX 5090.
+
+---
+
+## 2. Explicit CLI Flags and Environment Variables
+
+CLI flags override their matching environment variables. `strata_server.py` validates model-family flags and rejects cross-family flags (e.g., passing `--kv-resident` to Inkling or `--kvq-rcap` to Qwen4) with a clear `ConfigError`.
+
+### 2.1 Qwen4-35B-A3B (`strata` & `strata_server.py`)
+
+| CLI Flag (`strata` / `strata_server.py`) | Env Var | Default | Values / Effect | Experiment Notes |
+|---|---|---|---|---|
+| `--kv-resident N` | *(CLI only)* | `0` | `0` = all KV in VRAM; `N >= 4096` = resident cells/layer in VRAM, full KV in pinned RAM | `16384` frees `~3.0 GiB` (~1,500 expert slots) at 300k vs full VRAM; `8192` saves more VRAM but can overflow on `T=12` lookup windows |
+| `--kv-early-pf on\|off` | `STRATA_KV_EARLY_PF` | `on` (when `kv_mode == 1`) | `on`/`1` enables CUDA-graph early speculative KV prefetch; `off`/`0` disables | Zero allocation/overhead when `--kv-resident 0` (`kv_mode == 0`). Use `off` for clean A/B baseline runs |
+| `--kv-early-lead N` | `STRATA_KV_EARLY_LEAD` | `1` | `1..3` (layers ahead of each QSA layer, clamped to `< qsa_interval`) | `1` gives highest KV hit rate (`93-99.4%`) and best 300k/12GB/16GB speed on PCIe 5.0; test `2` on slower PCIe 3.0/4.0 links where longer overlap helps |
+| `--kv-early-max-miss N` | `STRATA_KV_EARLY_MAX_MISS` | `512` | Max blocks (slots) prefetched per QSA call (`0` = up to `n_slots / 2`, always clamped to `<= n_slots / 2`) | `512` is the sweet spot; `1024` raises hit rate (`94.5-97%`) at slightly higher PCIe traffic; `256` lowers host DDR5 contention when CPU experts dominate |
+| `--kv-early-rows N` | `STRATA_KV_EARLY_ROWS` | `0` | `0` = score/prefetch all rows in verify window; `N > 0` = cap to first `N` rows | Try `1` or `2` to cut speculative `qsa_block_scores` / `topk` work on long verify batches (`T = 4..12`) |
+| `--kv-early-hc on\|off` | `STRATA_KV_EARLY_HC` | `on` | `on`/`1` applies target QSA layer's `hc_attn` read-only (`apply=false`) before indexer; `off`/`0` reuses current `mixed_` | Keep `on`; `off` degrades hit rate and adds false-positive fetches |
+| `--vram-reserve-mib N` | *(CLI only)* | `512` | VRAM kept free after expert cache allocation | Also useful to emulate 16 GB (`16735`) / 12 GB (`20831`) on a 32 GB card |
+
+**How Qwen4 early KV prefetch executes:**
+- Forks a lowest-priority side stream (`kv_pf_stream_`) inside the verify CUDA graph at layer `l_target - lead`.
+- Runs target `hc_attn` (read-only), `indexer.q_proj` + norm/RoPE, `qsa_block_scores[_long]`, `qsa_block_topk[_long]`, and `kv_stream_prefetch` (24-CTA copy).
+- Skips incomplete tail blocks (`b >= pos0_block`), protects `slot_block >= pos0_block` from eviction (race-free with `kv_append`), marks prefetched slots `slot_ref = 0` (false positives evicted first, never sets overflow), and supports both `G == 1` (`T <= 8`) and `G == 2` (`T = 9..12`).
+- Two-stage join: `kv_pf_idx_done_` before `idx_append` (no `idx_pooled` race) and `kv_pf_join_` right before `qsa_kv_resolve` (overlaps PCIe transfer across `l_target - 1` and `l_target`'s projections + exact indexer).
+
+---
+
+### 2.2 Inkling-2-Mini (`strata-inkling` & `strata_server.py`)
+
+| CLI Flag (`strata-inkling` / `strata_server.py`) | Env Var | Default | Values / Effect | Experiment Notes |
+|---|---|---|---|---|
+| `--kv kvq` / `--kv-cache kvq` | `STRATA_INK_KVQ` | `auto` (FP8) | `auto`, `kvq`, `fp8`, `fp16`, `k8v8`, `k8v4` | Enables two-tier KVQ (`0 B/tok` PP KV, `3.27 KiB/tok` TG K2V1 codes+tables + pinned FP8 host + LRU) on single-slot CUDA |
+| `--chunk N` | `STRATA_INK_CHUNK_AUTO` | Auto | Prefill chunk size (e.g. `512`, `1024`, `2048`, `4096`) | With `--kv kvq --kvq-phase-sep on`: use `2048` on 16 GB, `1024` on 12 GB |
+| `--kvq-rcap N` | `STRATA_INK_KVQ_RCAP` | `4096` | Exact FP8 resident LRU rows per global visit (`+4` pinned sinks) | Raise (e.g. `8192`) for tighter KL when extra VRAM is free; lower (`2048`) to save ~16 MiB |
+| `--kvq-lead2 on\|off` | `STRATA_INK_KVQ_LEAD2` | `on` | `on`/`1` enables Lead-2 async lookahead prefetch + background CPU worker; `off`/`0` uses exact `q` synchronously | Toggle `off` to isolate Lead-2 lookahead recall/latency impact |
+| `--kvq-score-m N` | `STRATA_INK_KVQ_SCORE_M` | `2` | Cap lookahead `score_topk` + `earlyQ` batch rows on verify trees (`0` = all `M`) | `2` cuts verify scoring ~3-4x at 76k-300k with negligible recall loss |
+| `--kvq-phase-sep on\|off` | `STRATA_INK_KVQ_PHASE_SEP` | `on` | `on`/`1` shrinks act/MoE/SWA slabs during decode and aliases lifetime with KVQ codes+res; `off`/`0` keeps permanent full slabs | Required to fit `--chunk 2048` + 100% GPU experts on 16 GB (and `--chunk 1024` on 12 GB) |
+| `--kvq-exact on\|off` | `STRATA_INK_KVQ_EXACT` | `off` | `on`/`1` bypasses K2V1 codes and attends over host-exact FP8 KV | Diagnostic mode to separate K2V1 quantization KL from engine differences |
+| `--kvq-prof on\|off` | `STRATA_INK_KVQ_PROF` | `off` | `on`/`1` enables per-op KVQ CUDA-event profiler (works with CUDA graphs active) | Reports `score`, `scat`, `aRes`, `aCode`, `stats` ms/step |
+| `--dspark-kv-cap N` | `STRATA_INK_DSPARK_KV_CAP` | `8192` on `<= 20 GiB`, else `0` | Sliding-ring token cap for DSpark global KV layer (`0` = uncapped) | Fixes DSpark KV at `34 MiB` (`-160 MiB` @76k, `-1,170 MiB` @300k) |
+| `--emulate-vram-mib N` | `STRATA_INK_EMULATE_VRAM_MIB` | Unset (off) | Caps reported VRAM to `N` MiB and disables DXGI guard bypass (`0` = off) | Use `16303` (16 GB) or `12227` (12 GB) to benchmark smaller cards on a 32 GB GPU |
+| `--vram-reserve-mib N` | *(CLI only)* | Auto | Minimum VRAM reserve in MiB held back from expert placement | Useful for leaving extra headroom for other processes or testing tight budgets |
+
+Additional low-level Inkling diagnostic env vars (default ON unless noted):
+- `STRATA_INK_DSPARK_BF16=1` (default `0`): widen 2D DSpark GGUF weights back to BF16 (`+296 MiB` vs `Q8ROW`).
+- `STRATA_INK_SLAB=0` (default `1`): disable contiguous KV + activation slabs on single-GPU runs.
+- `STRATA_INK_SM120_PF_ATTN=0` (default `1` on `sm_120`): disable zero-DRAM FlashAttention prefill (`-144 MiB`, `+18-59%` PP when on).
+- `STRATA_INK_SM120_TC_ATTN=0` (default `1` on `sm_120`): disable `TC_ATTN` on single-slot verify trees.
+- `STRATA_INK_IQ_TC_MASK` (default `0x1FF`): bitmask controlling native GGUF INT8 TC MoE kernels (`NVFP4` type 40, `Q3_K` type 11, etc.).
+
+---
+
+## 3. Baseline Measurements (RTX 5090, PCIe 5.0 x16, Windows WDDM)
+
+### 3.1 Qwen4-35B-A3B (`UD-Q4_K_XL`, `q4_lite`) vs `jetbrains-hw/main` (`705277faa`)
+
+Setup: `--kv int8 --max-context 311296 --prefill 4096 --mtp --spec 4`, 2 reps (run 1 warm shown), prompts: `32k` (`28,828` tok), `76k` (`71,127` tok), `300k` (`288,856` tok, War & Peace).
+
+| Memory Tier / Mode | Prompt | `jetbrains-hw/main` PP / TG (KV hit, sync RAM) | Branch (`lead=1, max_miss=512`) PP / TG (KV hit, sync RAM) | TG Delta / Sync Misses |
+|---|---|---:|---:|---|
+| **12 GB** (`reserve=20831`, `res16k`) | `32k` | `9,795` / `179.2 t/s` (`96.37%`, `165.9 MiB`) | `9,768` / **`183.2 t/s`** (**`99.41%`**, `37.0 MiB`) | **+2.2%** / **-78% sync RAM** |
+| **12 GB** (`reserve=20831`, `res16k`) | `76k` | `10,679` / `234.6 t/s` (`87.58%`, `341.8 MiB`) | `10,680` / **`262.8 t/s`** (**`95.85%`**, `114.2 MiB`) | **+12.0%** / **-67% sync RAM** |
+| **12 GB** (`reserve=20831`, `res16k`) | `300k` | `9,872` / `125.6` -> `158.4 t/s` (`85.68%`, `1,389 MiB`) | `9,834` / `128.9` -> `154.6 t/s` (**`92.77%`**, `690 MiB`) | r0 **+2.6%**, r1 -2.4%* / **-50% sync RAM** |
+| **16 GB** (`reserve=16735`, `res16k`) | `32k` | `11,548` / `266.8 t/s` (`96.62%`, `221.4 MiB`) | `11,647` / `262.9 t/s` (**`99.36%`**, `44.4 MiB`) | -1.5%* / **-80% sync RAM** |
+| **16 GB** (`reserve=16735`, `res16k`) | `76k` | `12,123` / `409.6 t/s` (`87.31%`, `349.2 MiB`) | `12,149` / **`424.5 t/s`** (**`95.82%`**, `108.0 MiB`) | **+3.6%** / **-69% sync RAM** |
+| **16 GB** (`reserve=16735`, `res16k`) | `300k` | `10,438` / `209.2 t/s` (`84.58%`, `1,661 MiB`) | `10,452` / **`240.3 t/s`** (**`93.17%`**, `634 MiB`) | **+14.9%** / **-62% sync RAM** |
+| **32 GB** (`reserve=512`, `res16k`) | `32k` | `13,490` / `458.2 t/s` (`96.33%`, `188.8 MiB`) | `13,496` / **`458.4 t/s`** (**`99.37%`**, `32.3 MiB`) | **+0.0%** / **-83% sync RAM** |
+| **32 GB** (`reserve=512`, `res16k`) | `76k` | `13,474` / `601.8 t/s` (`87.52%`, `302.1 MiB`) | `13,464` / `597.8 t/s` (**`95.99%`**, `97.2 MiB`) | -0.7% / **-68% sync RAM** |
+| **32 GB** (`reserve=512`, `res16k`) | `300k` | `11,194` / `280.3 t/s` (`85.14%`, `1,509 MiB`) | `11,184` / `278.1 t/s` (**`93.85%`**, `609 MiB`) | -0.8% / **-60% sync RAM** |
+| **32 GB** (`reserve=512`, full-VRAM KV) | `32k / 76k / 300k` | `449.2 / 592.0 / 298.0 t/s` (`31,860 MiB`) | `449.6 / 589.4 / 297.9 t/s` (`31,860 MiB`) | **0.0%** (prefetch off, zero overhead) |
+
+*\*Within adaptive expert-cache / MTP acceptance trajectory variance; per-lookup step latency matched within `0.3%`.*
+
+**Qwen4 parameter sweep notes (32 GB `res16k`):**
+- `lead=1, max_miss=512`: `458.4 / 597.8 / 278.1 t/s`, KV hit `99.37% / 95.99% / 93.85%`.
+- `lead=2, max_miss=512`: `454.4 / 603.8 / 272.6 t/s`, KV hit `98.96% / 94.23% / 91.21%`.
+- `lead=1, max_miss=1024`: `457.2 / 593.2 / 272.4 t/s`, KV hit `99.38% / 97.01% / 94.51%`.
+
+**Qwen4 teacher-forced KL (`N=100`, `V=248,320`, `--kv int8 --kv-resident 16384`):**
+- vs `jetbrains-hw/main`: **`100/100 (100.0%)` top-1, `KL = 0.000000`, `max = 0.000000` (bit-exact)** on both `32k` (`T=1`) and `76k` (MTP `T<=6`).
+- vs `JetBrains-Hardware/llama.cpp` exact sparse `f16` teacher: `99/100` (`KL = 0.003553`, `ppl = 1.0046`) at `32k`; `100/100` (`KL = 0.000238`, `ppl = 1.0031`) at `76k` MTP.
+
+---
+
+### 3.2 Inkling-2-Mini (`UD-Q3_K_XL.gguf`, `strata-inkling`) vs Stock and `llama.cpp --kvq`
+
+Setup: `128k` ctx (`320k` for 300k), greedy, `--emulate-vram-mib 16303` (16 GB) / `12227` (12 GB), prompts: `req_32k` (`32,144` tok), `req_76k` (`75,985` tok), `300k` (`300,069` tok, War & Peace).
+
+| Config | VRAM Cap | 32k PP / TG | 76k PP / TG | 300k PP / TG (Wall) | Peak VRAM (76k / 300k) | Placement |
+|---|---|---:|---:|---:|---:|---|
+| Stock `strata-inkling` (`--kv fp8`, no draft) | 16 GB | `3,970` / `86.9` | `2,827` / `25.6` | *(evicts 1,297 exp)* | `14.21 GiB` / -- | 2,624 GPU / 448 host; host KV |
+| `llama.cpp --kvq` (no draft) | 16 GB | `6,696` / `101.5` | `6,398` / `93.6` | `4,528` / `68.7` (`73.9 s`) | `14.23` / `14.33 GiB` | 3,072/3,072 GPU, KVQ |
+| `llama.cpp --kvq` + `Ninnix96` | 16 GB | `6,429` / `188.3` | `6,138` / `127.1` | `4,412` / `74.5` (`75.1 s`) | `14.73` / `14.79 GiB` | 3,072/3,072 GPU + DSpark |
+| **This branch (`--kv kvq --chunk 2048`, no draft)** | **16 GB** | **`6,587` / `120.4`** | **`6,457` / `113.8`** | **`4,864` / `87.1` (`67.8 s`)** | **`14.63` / `14.75 GiB`** | **3,072/3,072 (100%) GPU**, KVQ |
+| **This branch (`--kv kvq --chunk 2048` + `Ninnix96`)** | **16 GB** | **`6,561` / `172.2`** | **`6,433` / `159.0`** | **`4,846` / `97.3` (`67.4 s`)** | **`15.25` / `15.33 GiB`** | **3,072/3,072 (100%) GPU + DSpark**, KVQ |
+| **This branch (`--kv kvq --chunk 1024`, no draft)** | **12 GB** | **`3,508` / `69.0`** | **`3,876` / `64.2`** | **`2,800` / `57.4` (`116.2 s`)** | **`10.02` / `10.62 GiB`** | **1,815-1,826/3,072 GPU (0 eviction)**, KVQ |
+| **This branch (`--kv fp8 --chunk 4096`, no draft)** | **32 GB** | **`16,422` / `167.7`** | **`14,832` / `155.0`** | **`6,384` / `114.5` (`51.7 s`)** | `20.21` / `22.26 GiB` | **3,072/3,072 (100%) GPU**, FP8 |
+
+**Inkling teacher-forced KL vs `llama.cpp` exact `q8_0` (`N=100`, `V=200,058`, `--kv kvq --chunk 2048`):**
+- `req_32k`: mean `KL = 0.006304`, `p95 = 0.0397`, top-1 **`97%`**, top-5 `100%`, `ppl_ratio = 1.0060` (tighter than `strata --kv fp8` `0.006750`).
+- `req_76k`: mean `KL = 0.009450`, `p95 = 0.0515`, top-1 **`94%`**, top-5 `100%`, `ppl_ratio = 1.0095` (tighter than `strata --kv fp16` `0.010288`).
