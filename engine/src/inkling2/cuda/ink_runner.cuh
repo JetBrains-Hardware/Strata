@@ -6642,6 +6642,8 @@ struct InkCudaRunner {
     // Includes looped-core `bst` controller mix on passes 1 & 2 (matches llama.cpp inkling2.cpp:756-761)!
     void kvq_emit_early_q(int target_visit, const DepthStatePtrs* bank_stp, int M, int n_blocks, const float* const (&block_ptrs)[8]) {
         if (!kvq.enabled || !kvq.lead2_enabled || kvq.exact_fallback_only) return;
+        static const int score_m_cap = [] { const char* e = std::getenv("STRATA_INK_KVQ_SCORE_M"); return e ? std::atoi(e) : 2; }();
+        const int M_eq = (score_m_cap > 0 && M > score_m_cap) ? score_m_cap : M;
         const int ip = ink_visit_phys(target_visit);
         const std::string p = "model.llm.layers." + std::to_string(ip);
         const float* nw_q = (const float*)m.trunk_ptr(p + ".q_input_norm.weight");
@@ -6652,15 +6654,15 @@ struct InkCudaRunner {
         const float* q_res = (const float*)m.trunk_ptr("model.llm.attn_res.attn_queries." + std::to_string(ip - 1));
         if (bank_stp != nullptr) {
             const int ci = ip - m.man.c.core_start;
-            k_ink_attn_res_mix<<<M, 256, 0, st>>>(stp, q_res, d_mixed, 1, M, kInkHidden);
-            k_ink_attn_res_mix<<<M, 256, 0, st>>>(*bank_stp, m.d_msg_queries[ci], d_msgs, 1, M, kInkHidden);
+            k_ink_attn_res_mix<<<M_eq, 256, 0, st>>>(stp, q_res, d_mixed, 1, M_eq, kInkHidden);
+            k_ink_attn_res_mix<<<M_eq, 256, 0, st>>>(*bank_stp, m.d_msg_queries[ci], d_msgs, 1, M_eq, kInkHidden);
             if (m.tinfo(p + ".controllers.attn.down_weight").fmt == FMT_Q8ROW) {
                 run_loop_control_q8_norm(
                     d_mixed, d_msgs,
                     m.trunk_ptr(p + ".controllers.attn.down_weight"),
                     m.trunk_ptr(p + ".controllers.attn.gain_weight"),
                     m.trunk_ptr(p + ".controllers.attn.forget_weight"),
-                    nw_q, d_inp0, M, /*cat_ready=*/false);
+                    nw_q, d_inp0, M_eq, /*cat_ready=*/false);
             } else {
                 const bool has_bc = (!m.ls_active && ci >= 0 && ci < 12 && d_rtx_ctrl_gf[ci][0] != nullptr);
                 run_loop_control_norm(
@@ -6668,17 +6670,17 @@ struct InkCudaRunner {
                     (const float*)m.trunk_ptr(p + ".controllers.attn.down_weight"),
                     (const float*)m.trunk_ptr(p + ".controllers.attn.gain_weight"),
                     (const float*)m.trunk_ptr(p + ".controllers.attn.forget_weight"),
-                    nw_q, d_inp0, M, false, false,
+                    nw_q, d_inp0, M_eq, false, false,
                     has_bc ? d_rtx_ctrl_gf[ci][0] : nullptr, ci, 0);
             }
         } else {
-            k_ink_attn_res_mix<<<M, 256, 0, st>>>(stp, q_res, d_inp0, 1, M, kInkHidden, nw_q);
+            k_ink_attn_res_mix<<<M_eq, 256, 0, st>>>(stp, q_res, d_inp0, 1, M_eq, kInkHidden, nw_q);
         }
-        linear(p + ".attn.wq_du.weight", d_inp0, d_q, M);
+        linear(p + ".attn.wq_du.weight", d_inp0, d_q, M_eq);
         const auto& ti_qc = m.tinfo(p + ".attn.q_l2_clip.scale");
         const float* p_qc = (ti_qc.bytes > 0) ? (const float*)m.trunk_ptr(p + ".attn.q_l2_clip.scale") : nullptr;
         const int qc_elems = (int)(ti_qc.bytes / 4);
-        kvq::k_kvq_q_clip_tau<<<dim3(kInkHeads, M), 128, 0, st>>>(d_q, p_qc, qc_elems, d_pos, M);
+        kvq::k_kvq_q_clip_tau<<<dim3(kInkHeads, M_eq), 128, 0, st>>>(d_q, p_qc, qc_elems, d_pos, M_eq);
     }
 
     // 17-Segment Full-Body CUDA Graphs + Lead-2 Async Prefetch for KVQ decode/verify

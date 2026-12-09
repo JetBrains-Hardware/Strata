@@ -2394,9 +2394,12 @@ struct InkKvqStore {
         a.taux            = d_taux[gv];
 
         const int n_ch = (n_coarse + kKvqChunkRows - 1) / kKvqChunkRows;
+        static const int score_m_cap = [] { const char* e = std::getenv("STRATA_INK_KVQ_SCORE_M"); return e ? std::atoi(e) : 2; }();
+        const int eff_m = (score_m_cap > 0 && M > score_m_cap) ? score_m_cap : M;
+        a.M = eff_m;
         int sc = 4;
-        if (KvqAttnScratchLayout::required_bytes(n_coarse, M, res_cap, n_ch) <= ws_slab_bytes) sc = n_ch;
-        else if (KvqAttnScratchLayout::required_bytes(n_coarse, M, res_cap, 16) <= ws_slab_bytes) sc = 16;
+        if (KvqAttnScratchLayout::required_bytes(n_coarse, eff_m, res_cap, n_ch) <= ws_slab_bytes) sc = n_ch;
+        else if (KvqAttnScratchLayout::required_bytes(n_coarse, eff_m, res_cap, 16) <= ws_slab_bytes) sc = 16;
 
         cudaEvent_t ev_sc = prof.mark_begin(st);
         launch_kvq_score_topk(a, d_ws_slab, d_top_ids, K, st, sc, n_sm);
