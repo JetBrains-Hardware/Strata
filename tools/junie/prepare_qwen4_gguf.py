@@ -77,6 +77,7 @@ SHA256_CHUNK_BYTES = 1 << 23  # 8 MiB streaming buffer
 
 # Known Qwen4 GGUF quant identifiers (from terminal/strata_control/qwen4_family.py).
 KNOWN_QUANTS: tuple[str, ...] = (
+    "UD-Q3_K_XL",
     "UD-Q4_K_XL",
     "UD-IQ4_XS",
     "UD-IQ3_XXS",

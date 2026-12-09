@@ -46,6 +46,8 @@ Default `--kv auto` remains all-VRAM FP8 (stock behavior). Pass `--kv kvq` (or `
 
 ### 1.2 Qwen4-35B-A3B (`UD-Q4_K_XL`, `q4_lite`, CUDA)
 
+To prepare a self-contained Qwen4-35B-A3B bundle (or `.zip`) from Hugging Face ahead of time, see [QWEN4_PREPARE_BUNDLE.md](QWEN4_PREPARE_BUNDLE.md).
+
 Default `--kv-resident 0` keeps full KV in VRAM (early prefetch stays inactive with zero overhead). Passing `--kv-resident N` enables streamed KV with early speculative KV prefetch active by default (`--kv-early-pf on|off` toggles it explicitly).
 
 - **16 GB / 12 GB GPU (or 32 GB at 512k+ context) with streamed KV + early prefetch:**
