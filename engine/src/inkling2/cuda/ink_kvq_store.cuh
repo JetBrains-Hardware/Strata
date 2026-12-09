@@ -82,7 +82,48 @@ static __global__ void __launch_bounds__(128) k_kvq_write_ring_and_stage(
     }
 }
 
-// Commit accepted tree path from d_stage_k/v[visit * tree_cap] into ring + contiguous stage for one global visit
+// Graph-capturable write into GPU trailing ring ONLY (reads d_pos[m] from device, zero st_dma D2H!)
+// Grid: (8 kv_heads, M), Block: 128
+static __global__ void __launch_bounds__(128) k_kvq_write_ring_dpos(
+    const float*   __restrict__ k_in,     // [M, 8, 128]
+    const float*   __restrict__ v_in,     // [M, 8, 128]
+    const int32_t* __restrict__ pos_arr,  // [M]
+    int M, int ring_cap,
+    uint8_t* __restrict__ ring_k,  uint8_t* __restrict__ ring_v,
+    float*   __restrict__ ring_ks, float*   __restrict__ ring_vs) {
+    const int m = blockIdx.y;
+    const int h = blockIdx.x;  // 0..7
+    const int d = threadIdx.x; // 0..127
+    if (m >= M || h >= kInkKVHeads) return;
+
+    const int pos = pos_arr[m];
+    const int r_idx = pos % ring_cap;
+    const size_t in_base = ((size_t)m * kInkKVHeads + h) * kInkHeadDim;
+    const float kv = k_in[in_base + d];
+    const float vv = v_in[in_base + d];
+
+    __shared__ float sk[4], sv[4];
+    float mk = warp_max(fabsf(kv));
+    float mv = warp_max(fabsf(vv));
+    if ((d & 31) == 0) { sk[d >> 5] = mk; sv[d >> 5] = mv; }
+    __syncthreads();
+    const float amk = fmaxf(fmaxf(sk[0], sk[1]), fmaxf(sk[2], sk[3]));
+    const float amv = fmaxf(fmaxf(sv[0], sv[1]), fmaxf(sv[2], sv[3]));
+    const float sck = (amk > 0.0f) ? (amk * (1.0f / 448.0f)) : 1.0f;
+    const float scv = (amv > 0.0f) ? (amv * (1.0f / 448.0f)) : 1.0f;
+    const __nv_fp8_e4m3 qk(fminf(fmaxf(kv / sck, -448.0f), 448.0f));
+    const __nv_fp8_e4m3 qv(fminf(fmaxf(vv / scv, -448.0f), 448.0f));
+
+    const size_t rh = (size_t)r_idx * kInkKVHeads + h;
+    ring_k[rh * kInkHeadDim + d] = qk.__x;
+    ring_v[rh * kInkHeadDim + d] = qv.__x;
+    if (d == 0) {
+        ring_ks[rh] = sck;
+        ring_vs[rh] = scv;
+    }
+}
+
+// Commit accepted tree path from d_stage_k/v[visit * tree_cap] into GPU ring ONLY (deferred bulk flush to host_pages!)
 // Grid: (8 kv_heads, n_emit), Block: 128
 static __global__ void __launch_bounds__(128) k_kvq_commit_tree_visit(
     const float* __restrict__ stage_k_v, // [tree_cap, 8, 128]
@@ -90,9 +131,7 @@ static __global__ void __launch_bounds__(128) k_kvq_commit_tree_visit(
     const int32_t* __restrict__ acc_path,
     int anchor_pos, int n_emit, int ring_cap,
     uint8_t* __restrict__ ring_k,  uint8_t* __restrict__ ring_v,
-    float*   __restrict__ ring_ks, float*   __restrict__ ring_vs,
-    uint8_t* __restrict__ stg_k,   uint8_t* __restrict__ stg_v,
-    float*   __restrict__ stg_ks,  float*   __restrict__ stg_vs) {
+    float*   __restrict__ ring_ks, float*   __restrict__ ring_vs) {
     const int m = blockIdx.y;
     const int h = blockIdx.x;
     const int d = threadIdx.x;
@@ -118,16 +157,11 @@ static __global__ void __launch_bounds__(128) k_kvq_commit_tree_visit(
     const __nv_fp8_e4m3 qv(fminf(fmaxf(vv / scv, -448.0f), 448.0f));
 
     const size_t rh = (size_t)r_idx * kInkKVHeads + h;
-    const size_t sh = (size_t)m * kInkKVHeads + h;
     ring_k[rh * kInkHeadDim + d] = qk.__x;
     ring_v[rh * kInkHeadDim + d] = qv.__x;
-    stg_k [sh * kInkHeadDim + d] = qk.__x;
-    stg_v [sh * kInkHeadDim + d] = qv.__x;
     if (d == 0) {
         ring_ks[rh] = sck;
         ring_vs[rh] = scv;
-        stg_ks [sh] = sck;
-        stg_vs [sh] = scv;
     }
 }
 
@@ -820,6 +854,44 @@ static __global__ void __launch_bounds__(128) k_kvq_pack_q_for_gram(
     q_pack[((size_t)g * (3 * n_m) + row) * kKvqD + d] = q[((size_t)m * kKvqHeads + h) * kKvqD + d];
 }
 
+// Fused M=1 metric accumulation: updates d_qgram[8, 128, 128] += sum_{r=0..2} q_r q_r^T
+// and d_gsum[24, 128] += sigmoid(gate) in ONE 32-block kernel (zero cuBLAS, zero d_ws_slab!)
+// Grid: (8 kv_heads, 4 row_tiles), Block: 128 (coalesced column writes)
+static __global__ void __launch_bounds__(128) k_kvq_accum_stats_m1(
+    const float* __restrict__ q,      // [24, 128]
+    const float* __restrict__ gate,   // [24, 128] (nullable)
+    float*       __restrict__ qgram,  // [8, 128, 128]
+    float*       __restrict__ gsum) { // [24, 128]
+    const int g    = blockIdx.x;
+    const int tile = blockIdx.y; // 0..3 -> rows [tile*32 .. tile*32+31]
+    const int j    = threadIdx.x; // 0..127
+    if (g >= kKvqG) return;
+
+    __shared__ float sq[3][kKvqD];
+    const int h0 = g * kKvqRep;
+#pragma unroll
+    for (int r = 0; r < 3; ++r) {
+        sq[r][j] = q[(size_t)(h0 + r) * kKvqD + j];
+    }
+    if (tile == 0 && gate) {
+#pragma unroll
+        for (int r = 0; r < 3; ++r) {
+            const float gv = gate[(size_t)(h0 + r) * kKvqD + j];
+            gsum[(size_t)(h0 + r) * kKvqD + j] += 1.0f / (1.0f + __expf(-gv));
+        }
+    }
+    __syncthreads();
+
+    const float qj0 = sq[0][j], qj1 = sq[1][j], qj2 = sq[2][j];
+    const int i0 = tile * 32;
+    float* base = qgram + ((size_t)g * kKvqD + i0) * kKvqD + j;
+#pragma unroll 4
+    for (int k = 0; k < 32; ++k) {
+        const int i = i0 + k;
+        base[(size_t)k * kKvqD] = fmaf(sq[2][i], qj2, fmaf(sq[1][i], qj1, fmaf(sq[0][i], qj0, base[(size_t)k * kKvqD])));
+    }
+}
+
 // Accumulate sum_m sigmoid(gate[m, h, d]) into gsum [24, 128]
 // Grid: 24, Block: 128
 static __global__ void __launch_bounds__(128) k_kvq_accum_gsum(
@@ -1070,6 +1142,7 @@ struct InkKvqStore {
     std::vector<HostCodedChunk> coded_host[kNumGlobVisits];
     int n_pos    = 0; // highest committed position + 1
     int n_coarse = 0; // rows [0, n_coarse) are coded & uploaded for decode
+    int host_synced_pos[kNumGlobVisits] = {}; // [0..host_synced_pos[gv]) already flushed into host_pages[gv]
 
     // Static Wo^T Wo grams for the 4 physical global layers: [4][24][128*128]
     std::vector<float> wo_gram[4];
@@ -1450,6 +1523,7 @@ struct InkKvqStore {
         d2h_in_flight = false;
         for (int g = 0; g < kNumGlobVisits; ++g) {
             sinks_loaded[g] = false;
+            host_synced_pos[g] = 0;
             for (int h = 0; h < kKvqG; ++h) lru[g][h].reset(res_cap, max_ctx, kNSink);
         }
         std::fprintf(stderr,
@@ -1535,6 +1609,7 @@ struct InkKvqStore {
         for (int g = 0; g < kNumGlobVisits; ++g) {
             open_chunk_idx[g] = 0;
             open_stat_n[g]    = 0;
+            host_synced_pos[g] = 0;
             for (auto& cc : coded_host[g]) cc.n_rows_fitted = 0;
             saved_qgram[g].clear();
             saved_gsum[g].clear();
@@ -1591,9 +1666,52 @@ struct InkKvqStore {
         d2h_in_flight = true;
     }
 
+    // Bulk-flush deferred ring rows [host_synced_pos[gv], upto_pos) -> pinned host_pages[gv] on st_dma
+    void flush_ring_to_host(int gv, int upto_pos, cudaStream_t st) {
+        if (gv < 0 || upto_pos <= host_synced_pos[gv]) return;
+        const int start_p = std::max(host_synced_pos[gv], upto_pos - ring_cap);
+        ensure_host_pages(gv, upto_pos);
+        INK_CK(cudaEventRecord(ev_wr_ready, st));
+        INK_CK(cudaStreamWaitEvent(st_dma, ev_wr_ready, 0));
+        int cur = start_p;
+        while (cur < upto_pos) {
+            const int pg_i  = cur / kKvqChunkRows;
+            const int pg_o  = cur % kKvqChunkRows;
+            const int r_o   = cur % ring_cap;
+            const int len   = std::min({ upto_pos - cur, kKvqChunkRows - pg_o, ring_cap - r_o });
+            const HostPage& pg = host_pages[gv][pg_i];
+            const size_t k_off_dst = (size_t)pg_o * kInkKVHeads * kInkHeadDim;
+            const size_t k_off_src = (size_t)r_o  * kInkKVHeads * kInkHeadDim;
+            const size_t k_bytes   = (size_t)len  * kInkKVHeads * kInkHeadDim;
+            const size_t s_off_dst = (size_t)pg_o * kInkKVHeads;
+            const size_t s_off_src = (size_t)r_o  * kInkKVHeads;
+            const size_t s_bytes   = (size_t)len  * kInkKVHeads * sizeof(float);
+            INK_CK(cudaMemcpyAsync(pg.k_f8 + k_off_dst, ring_k[gv]  + k_off_src, k_bytes, cudaMemcpyDeviceToHost, st_dma));
+            INK_CK(cudaMemcpyAsync(pg.v_f8 + k_off_dst, ring_v[gv]  + k_off_src, k_bytes, cudaMemcpyDeviceToHost, st_dma));
+            INK_CK(cudaMemcpyAsync(pg.k_sc + s_off_dst, ring_ks[gv] + s_off_src, s_bytes, cudaMemcpyDeviceToHost, st_dma));
+            INK_CK(cudaMemcpyAsync(pg.v_sc + s_off_dst, ring_vs[gv] + s_off_src, s_bytes, cudaMemcpyDeviceToHost, st_dma));
+            cur += len;
+        }
+        INK_CK(cudaEventRecord(ev_d2h_done, st_dma));
+        d2h_in_flight = true;
+        host_synced_pos[gv] = upto_pos;
+    }
+
+    // Graph-capturable write into GPU trailing ring ONLY (zero host D2H per token!)
+    void write_ring_dpos(int visit, const float* d_k, const float* d_v, const int32_t* d_pos, int M, cudaStream_t st) {
+        const int gv = visit_to_gv[visit];
+        if (gv < 0 || M <= 0) return;
+        k_kvq_write_ring_dpos<<<dim3(kInkKVHeads, M), 128, 0, st>>>(
+            d_k, d_v, d_pos, M, ring_cap,
+            ring_k[gv], ring_v[gv], ring_ks[gv], ring_vs[gv]);
+    }
+
     void write_kv_batch(int visit, const float* d_k, const float* d_v, int p0, int M, cudaStream_t st) {
         const int gv = visit_to_gv[visit];
         if (gv < 0 || M <= 0) return;
+        if (p0 > host_synced_pos[gv]) {
+            flush_ring_to_host(gv, p0, st);
+        }
         if (d2h_in_flight) {
             INK_CK(cudaStreamWaitEvent(st, ev_d2h_done, 0));
         }
@@ -1602,6 +1720,7 @@ struct InkKvqStore {
             ring_k[gv], ring_v[gv], ring_ks[gv], ring_vs[gv],
             wr_k, wr_v, wr_ks, wr_vs);
         enqueue_stage_d2h(gv, p0, M, st);
+        if (p0 + M > host_synced_pos[gv]) host_synced_pos[gv] = p0 + M;
         if (p0 + M > n_pos) n_pos = p0 + M;
     }
 
@@ -1611,16 +1730,14 @@ struct InkKvqStore {
         if (!enabled || n_emit <= 0) return;
         for (int gv = 0; gv < kNumGlobVisits; ++gv) {
             const int v = gv_to_visit[gv];
-            if (d2h_in_flight) {
-                INK_CK(cudaStreamWaitEvent(st, ev_d2h_done, 0));
+            if (anchor_pos + n_emit - host_synced_pos[gv] >= ring_cap - 128) {
+                flush_ring_to_host(gv, anchor_pos, st);
             }
             k_kvq_commit_tree_visit<<<dim3(kInkKVHeads, n_emit), 128, 0, st>>>(
                 d_stage_k + (size_t)v * tree_cap * kInkKVDim,
                 d_stage_v + (size_t)v * tree_cap * kInkKVDim,
                 d_acc_path, anchor_pos, n_emit, ring_cap,
-                ring_k[gv], ring_v[gv], ring_ks[gv], ring_vs[gv],
-                wr_k, wr_v, wr_ks, wr_vs);
-            enqueue_stage_d2h(gv, anchor_pos, n_emit, st);
+                ring_k[gv], ring_v[gv], ring_ks[gv], ring_vs[gv]);
         }
         if (anchor_pos + n_emit > n_pos) n_pos = anchor_pos + n_emit;
     }
@@ -1737,6 +1854,9 @@ struct InkKvqStore {
             run_one_tile(ring_k[gv], ring_v[gv], ring_ks[gv], ring_vs[gv], 0, total_k, ring_cap, true, true);
             return;
         }
+        if (host_synced_pos[gv] < ring_lo) {
+            flush_ring_to_host(gv, total_k, st);
+        }
 
         struct TileSpan { int pos0; int len; };
         std::vector<TileSpan> tiles;
@@ -1809,19 +1929,27 @@ struct InkKvqStore {
                 open_stat_n[gv]    = 0;
             }
 
-            // Pack q [len, 24, 128] -> d_ws_slab (safe: accum_stats runs before attention or after prefill!)
-            float* d_qpack = reinterpret_cast<float*>(d_ws_slab);
-            k_kvq_pack_q_for_gram<<<dim3(kKvqG, 3 * len), kKvqD, 0, st>>>(d_q, d_qpack, done, len);
-            const float f_one = 1.0f;
-            cublasSetStream(cublas, st);
-            cublasSgemmStridedBatched(
-                cublas, CUBLAS_OP_N, CUBLAS_OP_T, kKvqD, kKvqD, 3 * len,
-                &f_one, d_qpack, kKvqD, (long long)kKvqD * (3 * len),
-                d_qpack, kKvqD, (long long)kKvqD * (3 * len),
-                &f_one, d_qgram[gv], kKvqD, (long long)kKvqD * kKvqD, kKvqG);
+            // Fast single-kernel path for M == 1 decode (zero cuBLAS, zero d_ws_slab!)
+            if (len == 1) {
+                k_kvq_accum_stats_m1<<<dim3(kKvqG, 4), kKvqD, 0, st>>>(
+                    d_q + (size_t)done * kKvqHeads * kKvqD,
+                    d_gate ? (d_gate + (size_t)done * kKvqHeads * kKvqD) : nullptr,
+                    d_qgram[gv], d_gsum[gv]);
+            } else {
+                // Pack q [len, 24, 128] -> d_ws_slab (safe: accum_stats runs before attention or after prefill!)
+                float* d_qpack = reinterpret_cast<float*>(d_ws_slab);
+                k_kvq_pack_q_for_gram<<<dim3(kKvqG, 3 * len), kKvqD, 0, st>>>(d_q, d_qpack, done, len);
+                const float f_one = 1.0f;
+                cublasSetStream(cublas, st);
+                cublasSgemmStridedBatched(
+                    cublas, CUBLAS_OP_N, CUBLAS_OP_T, kKvqD, kKvqD, 3 * len,
+                    &f_one, d_qpack, kKvqD, (long long)kKvqD * (3 * len),
+                    d_qpack, kKvqD, (long long)kKvqD * (3 * len),
+                    &f_one, d_qgram[gv], kKvqD, (long long)kKvqD * kKvqD, kKvqG);
 
-            if (d_gate) {
-                k_kvq_accum_gsum<<<kKvqHeads, kKvqD, 0, st>>>(d_gate, d_gsum[gv], done, len);
+                if (d_gate) {
+                    k_kvq_accum_gsum<<<kKvqHeads, kKvqD, 0, st>>>(d_gate, d_gsum[gv], done, len);
+                }
             }
             open_stat_n[gv] += len;
 
@@ -2066,6 +2194,13 @@ struct InkKvqStore {
         const int old_full = n_coarse / kKvqChunkRows;
         const int first_dirty = std::min(old_full, dev_chunks_uploaded);
 
+        // Flush any deferred ring-only decode rows to pinned host_pages before fitting!
+        for (int gv = 0; gv < kNumGlobVisits; ++gv) {
+            if (host_synced_pos[gv] < want_coarse) {
+                flush_ring_to_host(gv, cur_total_k, st);
+            }
+        }
+
         for (int gv = 0; gv < kNumGlobVisits; ++gv) {
             for (int c = first_dirty; c < n_chunks; ++c) {
                 const int nr = std::min(kKvqChunkRows, want_coarse - c * kKvqChunkRows);
@@ -2101,6 +2236,10 @@ struct InkKvqStore {
     // Load pinned attention sinks [0..kNSink-1] into resident slots [0..kNSink-1] for global visit gv
     void ensure_sinks_loaded(int gv, cudaStream_t st) {
         if (sinks_loaded[gv] || n_coarse < kNSink) return;
+        if (host_synced_pos[gv] < kNSink) {
+            flush_ring_to_host(gv, kNSink, st);
+            INK_CK(cudaStreamSynchronize(st_dma));
+        }
         const HostPage& pg0 = host_pages[gv][0];
         const int mb = gv & 1;
         KvqMissRow* h_mb = h_miss_buf[mb];
@@ -2307,6 +2446,10 @@ struct InkKvqStore {
         const int gv = visit_to_gv[visit];
         const bool is_tree = (mode == 2);
         const int total_k = is_tree ? p0_val : (cur_max_pos + 1);
+        if (!is_tree && total_k > n_pos) n_pos = total_k;
+        if (!is_tree && total_k - host_synced_pos[gv] >= ring_cap - 128) {
+            flush_ring_to_host(gv, total_k, st);
+        }
 
         // Settle coarse chunks on first global visit (gv == 0) if needed
         if (gv == 0 && !exact_fallback_only) {

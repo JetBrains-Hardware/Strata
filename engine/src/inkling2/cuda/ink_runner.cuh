@@ -5290,19 +5290,60 @@ struct InkCudaRunner {
     // mode: 0 = single-slot sequential (prefill or M=1 decode), 1 = batched multi-slot (B=1..64, 1 tok/slot), 2 = Tree-32 verify,
     //       3 = opt-in batched multi-slot speculative chain verify (B slots x K chain tokens = M)
     void run_visit(int visit, int ip, const DepthStatePtrs* bank_stp, int M, int mode, int slot0, int p0_val,
-                   int& n_blocks, const float* (&block_ptrs)[8], bool pf_bf16_res = false, bool lm_stop_at_router = false) {
+                   int& n_blocks, const float* (&block_ptrs)[8], bool pf_bf16_res = false, bool lm_stop_at_router = false,
+                   int visit_phase = 0) {
         const std::string p = "model.llm.layers." + std::to_string(ip);
         const bool is_swa = m.man.c.is_swa[ip] != 0;
         const bool has_msg = (bank_stp != nullptr);
         const bool exact_x = (mode == 2);
         const size_t n_hid = (size_t)M * kInkHidden;
+        const int M_pad32 = (M <= 32) ? 32 : ((M + 31) & ~31);
         ink_tail_cur_visit() = visit;   // the opt-in tail skip (ink_tail_skip.cuh) reads the visit number at launch time
 
+        auto run_sconv_uniform = [&](const float* src, const float* sw, const float* dyn, float* dst, int C, int ch_off, int nh, bool add_to_out = false) {
+            float* hbase = d_sconv_pool[visit] + (size_t)ch_off * 3 * max_slots;
+            if (mode == 0) {
+                float* hslot = hbase + (size_t)slot0 * 3 * C;
+                if (M > 16) {
+                    dim3 g((C + 255) / 256, (M + 15) / 16);
+                    k_ink_sconv4_seq_par<<<g, 256, 0, st>>>(src, sw, dyn, hslot, dst, M, C, nh, add_to_out);
+                    k_ink_sconv4_save_hist<<<(C + 255) / 256, 256, 0, st>>>(src, hslot, M, C);
+                } else {
+                    k_ink_sconv4_seq<<<(C + 255) / 256, 256, 0, st>>>(src, sw, dyn, hslot, dst, M, C, nh, true, add_to_out);
+                }
+            } else if (mode == 1) {
+                dim3 g((C + 255) / 256, M);
+                k_ink_sconv4_batched<<<g, 256, 0, st>>>(src, sw, dyn, hbase, d_slots, dst, M, C, nh, add_to_out);
+            } else if (mode == 3 && d_bspec_sconv != nullptr) {
+                // 5090-family Mode-3 batched speculative verify (bspec staging)
+                dim3 g((C + 255) / 256, M);
+                rtx5090::k_ink_sconv4_bspec<<<g, 256, 0, st>>>(
+                    src, sw, hbase, d_slots, dst,
+                    d_bspec_sconv + (size_t)visit * bspec_m_cap * kInkSconvCh,
+                    ch_off, M, C, bspec_k_slot, add_to_out);
+            } else if (mode == 3) {
+                // 5060 Ti-family multi-chain speculative verify (K8V4 multi-slot DSpark)
+                dim3 g((C + 255) / 256, mc_cur_B);
+                uint16_t* stg = d_mc_sconv_stage ? (d_mc_sconv_stage + (size_t)visit * mc_cur_B * mc_cur_K * kInkSconvCh) : nullptr;
+                k_ink_sconv4_multichain<<<g, 256, 0, st>>>(src, sw, dyn, hbase, d_mc_slot_ids, dst, stg, ch_off, mc_cur_B, mc_cur_K, C, nh, add_to_out);
+            } else {
+                dim3 g((C + 255) / 256, M);
+                k_ink_sconv4_tree<<<g, 256, 0, st>>>(
+                    src, sw, dyn, hbase + (size_t)slot0 * 3 * C, d_sconv_lag, dst,
+                    d_stage_sconv + (size_t)visit * tree_cap * kInkSconvCh, ch_off, M, C, nh, add_to_out);
+            }
+        };
+
+        const bool kvq_prof_g = (visit_phase == 0 && !is_swa && kvq.enabled && kvq.prof.on && (M == 1 || mode == 2));
+        cudaEvent_t kvq_ev_pre = nullptr;
+        cudaEvent_t kvq_ev_post = nullptr;
+        bool has_attn_amax = false;
+        bool wo_h2_ready = false;
+
+        if (visit_phase != 2) {
         // 1. Attention-Residual Depth Mix (+ Fused Looped Pre-Attn Msg + CatRMS -> eliminates 48+72 launches!)
         prof_mark_start();
-        const bool kvq_prof_g = (!is_swa && kvq.enabled && kvq.prof.on && (M == 1 || mode == 2));
-        cudaEvent_t kvq_ev_pre = kvq_prof_g ? kvq.prof.mark_begin(st) : nullptr;
-        cudaEvent_t kvq_ev_post = nullptr;
+        kvq_ev_pre = kvq_prof_g ? kvq.prof.mark_begin(st) : nullptr;
         const float* nw_q = (const float*)m.trunk_ptr_stage(cur_stage, is_swa ? (p + ".attn_norm.weight") : (p + ".q_input_norm.weight"));
         const float* nw_k = (const float*)m.trunk_ptr_stage(cur_stage, is_swa ? (p + ".attn_norm.weight") : (p + ".k_input_norm.weight"));
         const float* nw_v = (const float*)m.trunk_ptr_stage(cur_stage, is_swa ? (p + ".attn_norm.weight") : (p + ".v_input_norm.weight"));
@@ -5583,7 +5624,6 @@ struct InkCudaRunner {
         const bool q8f_dense = (m.tinfo(p + ".attn.wq_du.weight").fmt == FMT_Q8_0F);
         bool qkv_fp8_done = false;
         bool qkv_bf16_io  = false;
-        const int M_pad32 = (M <= 32) ? 32 : ((M + 31) & ~31);
         const bool try_pf_bf16_io = (mode == 0 && M >= 128 && rtx5090::pf_attn_on() &&
                                      fp8_eng.cache_ready && fp8_eng.lt_ok && !m.ls_active && !q8f_dense &&
                                      fp8_eng.w_attn[ip][0] != nullptr && d_rtx_rel_proj_T[ip] != nullptr &&
@@ -5821,39 +5861,6 @@ struct InkCudaRunner {
             }
         }
         prof_mark_end(1); prof_mark_start();
-        auto run_sconv_uniform = [&](const float* src, const float* sw, const float* dyn, float* dst, int C, int ch_off, int nh, bool add_to_out = false) {
-            float* hbase = d_sconv_pool[visit] + (size_t)ch_off * 3 * max_slots;
-            if (mode == 0) {
-                float* hslot = hbase + (size_t)slot0 * 3 * C;
-                if (M > 16) {
-                    dim3 g((C + 255) / 256, (M + 15) / 16);
-                    k_ink_sconv4_seq_par<<<g, 256, 0, st>>>(src, sw, dyn, hslot, dst, M, C, nh, add_to_out);
-                    k_ink_sconv4_save_hist<<<(C + 255) / 256, 256, 0, st>>>(src, hslot, M, C);
-                } else {
-                    k_ink_sconv4_seq<<<(C + 255) / 256, 256, 0, st>>>(src, sw, dyn, hslot, dst, M, C, nh, true, add_to_out);
-                }
-            } else if (mode == 1) {
-                dim3 g((C + 255) / 256, M);
-                k_ink_sconv4_batched<<<g, 256, 0, st>>>(src, sw, dyn, hbase, d_slots, dst, M, C, nh, add_to_out);
-            } else if (mode == 3 && d_bspec_sconv != nullptr) {
-                // 5090-family Mode-3 batched speculative verify (bspec staging)
-                dim3 g((C + 255) / 256, M);
-                rtx5090::k_ink_sconv4_bspec<<<g, 256, 0, st>>>(
-                    src, sw, hbase, d_slots, dst,
-                    d_bspec_sconv + (size_t)visit * bspec_m_cap * kInkSconvCh,
-                    ch_off, M, C, bspec_k_slot, add_to_out);
-            } else if (mode == 3) {
-                // 5060 Ti-family multi-chain speculative verify (K8V4 multi-slot DSpark)
-                dim3 g((C + 255) / 256, mc_cur_B);
-                uint16_t* stg = d_mc_sconv_stage ? (d_mc_sconv_stage + (size_t)visit * mc_cur_B * mc_cur_K * kInkSconvCh) : nullptr;
-                k_ink_sconv4_multichain<<<g, 256, 0, st>>>(src, sw, dyn, hbase, d_mc_slot_ids, dst, stg, ch_off, mc_cur_B, mc_cur_K, C, nh, add_to_out);
-            } else {
-                dim3 g((C + 255) / 256, M);
-                k_ink_sconv4_tree<<<g, 256, 0, st>>>(
-                    src, sw, dyn, hbase + (size_t)slot0 * 3 * C, d_sconv_lag, dst,
-                    d_stage_sconv + (size_t)visit * tree_cap * kInkSconvCh, ch_off, M, C, nh, add_to_out);
-            }
-        };
 
         // 5-6. FUSED Post-QKV (K/V ShortConv4 + Q/K/V/R Clip + V RMSNorm + Global Tau + KV Write/Stage) in 1 launch for decode/batched/tree!
         const auto& ti_qc = m.tinfo(p + ".attn.q_l2_clip.scale");
@@ -5943,9 +5950,13 @@ struct InkCudaRunner {
                 d_k, d_v, d_r, p_rc, rc_elems,
                 d_pos, !is_swa, M);
             if (kvq_visit) {
-                const int wp0 = (mode == 1) ? cur_max_pos : p0_val;
-                kvq.write_kv_batch(visit, d_k, d_v, wp0, M, st);
-                if (mode == 0 && M >= 32) kvq.accum_stats(visit, d_q, d_gate_attn, wp0, M, cublas, st);
+                if (visit_phase == 1 && mode == 0) {
+                    kvq.write_ring_dpos(visit, d_k, d_v, d_pos, M, st);
+                } else {
+                    const int wp0 = (mode == 1) ? cur_max_pos : p0_val;
+                    kvq.write_kv_batch(visit, d_k, d_v, wp0, M, st);
+                    if (mode == 0 && M >= 32) kvq.accum_stats(visit, d_q, d_gate_attn, wp0, M, cublas, st);
+                }
             } else {
                 k_ink_kv_write<<<dim3(kInkKVHeads, M), 128, 0, st>>>(d_k, d_v, (mode == 1 || mode == 3) ? d_slots : nullptr, slot0, d_pos, kv_desc[visit], M);
                 if (t2_write) {
@@ -5958,8 +5969,6 @@ struct InkCudaRunner {
 
         // 7. RelPos Table + Fused Sink Flash-GQA (Adaptive Split-K 16/32 for M==1 (#6591), O(1)-VRAM KV-Tiled TC for prefill M>=128 (#6609/#6605)!)
         prof_mark_end(2); prof_mark_start();
-        bool has_attn_amax = false;
-        bool wo_h2_ready = false;
         if (kvq_visit) {
             dim3 gr(kInkHeads, M);
             if (mode == 0 && M >= 32 && d_rtx_rel_proj_T[ip] != nullptr) {
@@ -5967,6 +5976,7 @@ struct InkCudaRunner {
                                  p0_val, M, false, d_attn_out, nullptr, st);
             } else {
                 k_ink_rel_table<<<gr, 256, 0, st>>>(d_r, (const float*)m.trunk_ptr_stage(cur_stage, p + ".attn.rel_logits_proj.proj"), d_rel_table, M);
+                if (visit_phase == 1) return;
                 if (kvq_prof_g) kvq.prof.mark_end(kvq_ev_pre, kvq::InkKvqStore::KvqStepProf::B_GLOB_PRE, st);
                 const bool deep = (mode == 2 && d_tree_anc32 != nullptr);
                 kvq.decode_attn(
@@ -6290,6 +6300,7 @@ struct InkCudaRunner {
             if (probe.on) probe.run(st, visit, kv_desc[visit], slot0, p0_val, d_q, d_rel_table, d_sinks, d_gate_attn, d_attn_out);
         }
         prof_mark_end(3); prof_mark_start();
+        } // end if (visit_phase != 2)
 
         // 8. Output projection wo + FUSED post-attn ShortConv + residual add / block boundary!
         bool wo_fp8_done = false;
@@ -6627,11 +6638,10 @@ struct InkCudaRunner {
     }
 
     // ---- Full 48-Visit Body (Capturable inside a SINGLE CUDA Graph on single GPU, or Pipeline Layer-Split on 2..4 GPUs!) ----
-    // Lead-2 early lookahead query projection for global `target_visit` using (block_ptrs, d_cur) depth mix + q_input_norm
-    void kvq_launch_early_prefetch(int target_visit, int M, int n_blocks, const float* const (&block_ptrs)[8]) {
-        if (!kvq.enabled || !kvq.lead2_enabled || kvq.exact_fallback_only || kvq.n_coarse <= kvq::InkKvqStore::kNSink || !kvq.d_codes_slab || !kvq.d_res_slab) {
-            return;
-        }
+    // Graph-capturable Lead-2 early lookahead query projection for global `target_visit`
+    // Includes looped-core `bst` controller mix on passes 1 & 2 (matches llama.cpp inkling2.cpp:756-761)!
+    void kvq_emit_early_q(int target_visit, const DepthStatePtrs* bank_stp, int M, int n_blocks, const float* const (&block_ptrs)[8]) {
+        if (!kvq.enabled || !kvq.lead2_enabled || kvq.exact_fallback_only) return;
         const int ip = ink_visit_phys(target_visit);
         const std::string p = "model.llm.layers." + std::to_string(ip);
         const float* nw_q = (const float*)m.trunk_ptr(p + ".q_input_norm.weight");
@@ -6640,18 +6650,40 @@ struct InkCudaRunner {
         stp.p[n_blocks] = d_cur;
         stp.count = n_blocks + 1;
         const float* q_res = (const float*)m.trunk_ptr("model.llm.attn_res.attn_queries." + std::to_string(ip - 1));
-        cudaEvent_t ev_eq = kvq.prof.mark_begin(st);
-        k_ink_attn_res_mix<<<M, 256, 0, st>>>(stp, q_res, d_inp0, 1, M, kInkHidden, nw_q);
+        if (bank_stp != nullptr) {
+            const int ci = ip - m.man.c.core_start;
+            k_ink_attn_res_mix<<<M, 256, 0, st>>>(stp, q_res, d_mixed, 1, M, kInkHidden);
+            k_ink_attn_res_mix<<<M, 256, 0, st>>>(*bank_stp, m.d_msg_queries[ci], d_msgs, 1, M, kInkHidden);
+            if (m.tinfo(p + ".controllers.attn.down_weight").fmt == FMT_Q8ROW) {
+                run_loop_control_q8_norm(
+                    d_mixed, d_msgs,
+                    m.trunk_ptr(p + ".controllers.attn.down_weight"),
+                    m.trunk_ptr(p + ".controllers.attn.gain_weight"),
+                    m.trunk_ptr(p + ".controllers.attn.forget_weight"),
+                    nw_q, d_inp0, M, /*cat_ready=*/false);
+            } else {
+                const bool has_bc = (!m.ls_active && ci >= 0 && ci < 12 && d_rtx_ctrl_gf[ci][0] != nullptr);
+                run_loop_control_norm(
+                    d_mixed, d_msgs,
+                    (const float*)m.trunk_ptr(p + ".controllers.attn.down_weight"),
+                    (const float*)m.trunk_ptr(p + ".controllers.attn.gain_weight"),
+                    (const float*)m.trunk_ptr(p + ".controllers.attn.forget_weight"),
+                    nw_q, d_inp0, M, false, false,
+                    has_bc ? d_rtx_ctrl_gf[ci][0] : nullptr, ci, 0);
+            }
+        } else {
+            k_ink_attn_res_mix<<<M, 256, 0, st>>>(stp, q_res, d_inp0, 1, M, kInkHidden, nw_q);
+        }
         linear(p + ".attn.wq_du.weight", d_inp0, d_q, M);
         const auto& ti_qc = m.tinfo(p + ".attn.q_l2_clip.scale");
         const float* p_qc = (ti_qc.bytes > 0) ? (const float*)m.trunk_ptr(p + ".attn.q_l2_clip.scale") : nullptr;
         const int qc_elems = (int)(ti_qc.bytes / 4);
         kvq::k_kvq_q_clip_tau<<<dim3(kInkHeads, M), 128, 0, st>>>(d_q, p_qc, qc_elems, d_pos, M);
-        kvq.prof.mark_end(ev_eq, kvq::InkKvqStore::KvqStepProf::B_EARLY_Q, st);
-        kvq.start_async_prefetch(target_visit, d_q, M, st);
     }
 
-    // 16-Segment SWA CUDA Graphs + Lead-2 Async Prefetch for KVQ decode/verify (covers all 40 SWA visits!)
+    // 17-Segment Full-Body CUDA Graphs + Lead-2 Async Prefetch for KVQ decode/verify
+    // Captures ALL 40 SWA visits + ALL 8 earlyQ + ALL 8 global pre/post-attn + output norm!
+    // Only dynamic kvq.start_async_prefetch (score_topk) and kvq.decode_attn sit outside graphs.
     void emit_48_visits_kvq_segmented(int M, int mode, int slot0, int tree_p0, bool want_taps) {
         kvq.prof.begin_step(M, mode, st);
         const size_t n_hid = (size_t)M * kInkHidden;
@@ -6694,7 +6726,7 @@ struct InkCudaRunner {
                 body();
                 ge = cudaStreamEndCapture(st, &gr);
                 if (ge == cudaSuccess && gr) {
-                    ge = pdl::instantiate(&exec, gr, "kvq-swa");
+                    ge = pdl::instantiate(&exec, gr, "kvq-seg");
                     cudaGraphDestroy(gr);
                     gr = nullptr;
                 }
@@ -6716,7 +6748,22 @@ struct InkCudaRunner {
             kvq.prof.mark_end(ev_s, kvq::InkKvqStore::KvqStepProf::B_SWA, st);
         };
 
-        // 1. Prelude: SegA[0] = embed + v0..v2 | early_prefetch(5) | SegB[0] = v3..v4 + tap(5) | Global v5
+        auto run_global_attn = [&](int g_visit) {
+            const bool deep = (mode == 2 && d_tree_anc32 != nullptr);
+            kvq.decode_attn(
+                g_visit, d_q, d_rel_table, d_sinks, d_gate_attn, d_pos, tree_p0, cur_max_pos, M, mode,
+                (mode == 2) ? d_k : nullptr, (mode == 2) ? d_v : nullptr,
+                (mode == 2) ? (deep ? d_tree_anc32 : d_tree_anc) : nullptr,
+                deep ? (int)kInkMaxTree : (int)kInkMaxTreeDepth, d_attn_out, cublas, st);
+            if (mode != 2) {
+                const int wp0 = (mode == 1) ? cur_max_pos : tree_p0;
+                cudaEvent_t ev_st = kvq.prof.mark_begin(st);
+                kvq.accum_stats(g_visit, d_q, d_gate_attn, wp0, M, cublas, st);
+                kvq.prof.mark_end(ev_st, kvq::InkKvqStore::KvqStepProf::B_STATS, st);
+            }
+        };
+
+        // 1. Prelude: SegA[0] = embed + v0..v2 + earlyQ(5) | score(5) | SegB[0] = v3..v4 + tap(5) + v5(PRE) | attn(5)
         run_seg(0, [&]() {
             const auto& ei = m.tinfo("model.llm.embed.weight");
             k_ink_embed_norm<<<M, 256, 0, st>>>(
@@ -6724,19 +6771,23 @@ struct InkCudaRunner {
                 (const float*)m.trunk_ptr("model.llm.embed_norm.weight"),
                 d_tok_ids, nullptr, nullptr, d_cur, M, kInkHidden);
             for (int v = 0; v < 3; ++v) run_visit(v, v, nullptr, M, mode, slot0, tree_p0, n_blocks, block_ptrs, false);
+            kvq_emit_early_q(5, nullptr, M, n_blocks, block_ptrs);
         });
-        kvq_launch_early_prefetch(5, M, n_blocks, block_ptrs);
+        kvq.start_async_prefetch(5, d_q, M, st);
         run_seg(1, [&]() {
             for (int v = 3; v < 5; ++v) run_visit(v, v, nullptr, M, mode, slot0, tree_p0, n_blocks, block_ptrs, false);
             maybe_tap(5, d_cur);
+            run_visit(5, 5, nullptr, M, mode, slot0, tree_p0, n_blocks, block_ptrs, false, false, 1);
         });
-        run_visit(5, 5, nullptr, M, mode, slot0, tree_p0, n_blocks, block_ptrs, false);
+        run_global_attn(5);
         n_pre_blk = n_blocks;
 
         // 2. Looped Core: 3 passes x 2 global visits (visits 6..41)
         int visit = 6;
+        int prev_g_visit = 5;
+        int prev_g_ip = 5;
+        const DepthStatePtrs* prev_bst_ptr = nullptr;
         for (int pass = 0; pass < m.man.c.num_passes; ++pass) {
-            // Prepare host-side bst pointers for this pass
             if (pass > 0) {
                 n_bank = n_blocks - (n_pre_blk + 1);
                 for (int b = 0; b < n_bank; ++b) bst.p[b] = d_bank[b];
@@ -6747,8 +6798,9 @@ struct InkCudaRunner {
             const int seg_base = 2 + pass * 4;
             const int v_pass0 = visit;
 
-            // First half of pass (ip = 6..11, global at v_pass0 + 5)
+            // First half of pass: prev_g(POST) + prelude/bank + ip=6..8 + earlyQ(v_pass0+5) | score | ip=9..10 + tap + (v_pass0+5)(PRE) | attn
             run_seg(seg_base + 0, [&]() {
+                run_visit(prev_g_visit, prev_g_ip, prev_bst_ptr, M, mode, slot0, tree_p0, n_blocks, block_ptrs, false, false, 2);
                 if (pass == 0) {
                     INK_CK(cudaMemcpyAsync(d_prelude, d_cur, n_hid * 4, cudaMemcpyDeviceToDevice, st));
                     for (int b = 0; b < n_pre_blk; ++b)
@@ -6765,47 +6817,60 @@ struct InkCudaRunner {
                     }
                 }
                 for (int k = 0; k < 3; ++k) run_visit(v_pass0 + k, 6 + k, bst_ptr, M, mode, slot0, tree_p0, n_blocks, block_ptrs, false);
+                kvq_emit_early_q(v_pass0 + 5, bst_ptr, M, n_blocks, block_ptrs);
             });
-            kvq_launch_early_prefetch(v_pass0 + 5, M, n_blocks, block_ptrs);
+            kvq.start_async_prefetch(v_pass0 + 5, d_q, M, st);
             run_seg(seg_base + 1, [&]() {
                 for (int k = 3; k < 5; ++k) run_visit(v_pass0 + k, 6 + k, bst_ptr, M, mode, slot0, tree_p0, n_blocks, block_ptrs, false);
                 maybe_tap(v_pass0 + 5, d_cur);
+                run_visit(v_pass0 + 5, 11, bst_ptr, M, mode, slot0, tree_p0, n_blocks, block_ptrs, false, false, 1);
             });
-            run_visit(v_pass0 + 5, 11, bst_ptr, M, mode, slot0, tree_p0, n_blocks, block_ptrs, false);
+            run_global_attn(v_pass0 + 5);
 
-            // Second half of pass (ip = 12..17, global at v_pass0 + 11)
+            // Second half of pass: (v_pass0+5)(POST) + ip=12..14 + earlyQ(v_pass0+11) | score | ip=15..16 + tap + (v_pass0+11)(PRE) | attn
             run_seg(seg_base + 2, [&]() {
+                run_visit(v_pass0 + 5, 11, bst_ptr, M, mode, slot0, tree_p0, n_blocks, block_ptrs, false, false, 2);
                 for (int k = 0; k < 3; ++k) run_visit(v_pass0 + 6 + k, 12 + k, bst_ptr, M, mode, slot0, tree_p0, n_blocks, block_ptrs, false);
+                kvq_emit_early_q(v_pass0 + 11, bst_ptr, M, n_blocks, block_ptrs);
             });
-            kvq_launch_early_prefetch(v_pass0 + 11, M, n_blocks, block_ptrs);
+            kvq.start_async_prefetch(v_pass0 + 11, d_q, M, st);
             run_seg(seg_base + 3, [&]() {
                 for (int k = 3; k < 5; ++k) run_visit(v_pass0 + 6 + k, 12 + k, bst_ptr, M, mode, slot0, tree_p0, n_blocks, block_ptrs, false);
                 maybe_tap(v_pass0 + 11, d_cur);
+                run_visit(v_pass0 + 11, 17, bst_ptr, M, mode, slot0, tree_p0, n_blocks, block_ptrs, false, false, 1);
             });
-            run_visit(v_pass0 + 11, 17, bst_ptr, M, mode, slot0, tree_p0, n_blocks, block_ptrs, false);
+            run_global_attn(v_pass0 + 11);
+
+            prev_g_visit = v_pass0 + 11;
+            prev_g_ip = 17;
+            prev_bst_ptr = bst_ptr;
             visit += 12;
         }
 
-        // 3. Coda: ip = 18..23 (visits 42..47)
+        // 3. Coda: prev_g(POST) + ip=18..20 + earlyQ(47) | score(47) | ip=21..22 + v47(PRE) | attn(47)
         run_seg(14, [&]() {
+            run_visit(prev_g_visit, prev_g_ip, prev_bst_ptr, M, mode, slot0, tree_p0, n_blocks, block_ptrs, false, false, 2);
             for (int k = 0; k < 3; ++k) run_visit(42 + k, 18 + k, nullptr, M, mode, slot0, tree_p0, n_blocks, block_ptrs, false);
+            kvq_emit_early_q(47, nullptr, M, n_blocks, block_ptrs);
         });
-        kvq_launch_early_prefetch(47, M, n_blocks, block_ptrs);
+        kvq.start_async_prefetch(47, d_q, M, st);
         run_seg(15, [&]() {
             for (int k = 3; k < 5; ++k) run_visit(42 + k, 18 + k, nullptr, M, mode, slot0, tree_p0, n_blocks, block_ptrs, false);
+            run_visit(47, 23, nullptr, M, mode, slot0, tree_p0, n_blocks, block_ptrs, false, false, 1);
         });
-        run_visit(47, 23, nullptr, M, mode, slot0, tree_p0, n_blocks, block_ptrs, false);
+        run_global_attn(47);
 
-        // 4. Output Depth Mix + Output RMSNorm -> d_h_norm + tap 48
-        cudaEvent_t ev_on = kvq.prof.mark_begin(st);
-        DepthStatePtrs stp{};
-        for (int b = 0; b < n_blocks; ++b) stp.p[b] = block_ptrs[b];
-        stp.p[n_blocks] = d_cur;
-        stp.count = n_blocks + 1;
-        k_ink_attn_res_mix<<<M, 256, 0, st>>>(stp, (const float*)m.trunk_ptr("model.llm.attn_res.output_query"), d_moe_in, 1, M, kInkHidden);
-        k_ink_rms_norm<<<M, 256, 0, st>>>(d_moe_in, (const float*)m.trunk_ptr("model.llm.norm.weight"), d_h_norm, nullptr, M, kInkHidden);
-        if (want_taps) INK_CK(cudaMemcpyAsync(d_taps[3], d_h_norm, n_hid * 4, cudaMemcpyDeviceToDevice, st));
-        kvq.prof.mark_end(ev_on, kvq::InkKvqStore::KvqStepProf::B_OUT_NORM, st);
+        // 4. Final segment: v47(POST) + Output Depth Mix + Output RMSNorm -> d_h_norm + tap 48
+        run_seg(16, [&]() {
+            run_visit(47, 23, nullptr, M, mode, slot0, tree_p0, n_blocks, block_ptrs, false, false, 2);
+            DepthStatePtrs stp{};
+            for (int b = 0; b < n_blocks; ++b) stp.p[b] = block_ptrs[b];
+            stp.p[n_blocks] = d_cur;
+            stp.count = n_blocks + 1;
+            k_ink_attn_res_mix<<<M, 256, 0, st>>>(stp, (const float*)m.trunk_ptr("model.llm.attn_res.output_query"), d_moe_in, 1, M, kInkHidden);
+            k_ink_rms_norm<<<M, 256, 0, st>>>(d_moe_in, (const float*)m.trunk_ptr("model.llm.norm.weight"), d_h_norm, nullptr, M, kInkHidden);
+            if (want_taps) INK_CK(cudaMemcpyAsync(d_taps[3], d_h_norm, n_hid * 4, cudaMemcpyDeviceToDevice, st));
+        });
         kvq.prof.end_step(kvq.n_coarse, st);
     }
 
