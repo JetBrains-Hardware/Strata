@@ -75,7 +75,7 @@ struct KvStreamMap {
     int64_t n_slots = 0;
 };
 
-inline constexpr int kKvCtlInts = 16;   ///< [0] epoch [1] hand [2] misses [3] overflow; u64 at [4] misses, [6] lookups, [8] calls
+inline constexpr int kKvCtlInts = 24;   ///< [0] epoch [1] hand [2] misses [3] overflow; u64 at [4] misses, [6] lookups, [8] calls; u64 at [12] pf_misses, [14] pf_lookups, [16] pf_calls
 /// Bytes of the map's arrays besides the page table (which the state already has): 5 per-slot ints + ctl.
 inline uint64_t kv_stream_map_bytes(int64_t n_slots) { return (uint64_t) n_slots * 4 * 5 + kKvCtlInts * 4; }
 
@@ -88,6 +88,14 @@ void kv_stream_reset(const KvStreamMap& m, void* stream);
 void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const KvHostPools& host, int fmt,
                        const int32_t* ids, const int32_t* steps, int64_t n_q, int64_t cap, const QsaShapes& s,
                        void* stream);
+
+/// Speculative early KV prefetch (capturable): fetches up to `max_miss` (0 = up to n_slots/2) missing non-tail
+/// blocks from `ids` into VRAM slots with clock ref bit 0 so false-positive guesses stay immediately evictable.
+/// `step0` names row 0 of the window so incomplete tail blocks at or past pos0/page_size are never prefetched.
+/// Records separate prefetch counters (`pf_misses`, `pf_lookups`, `pf_calls`) and never sets overflow.
+void kv_stream_prefetch(const KvStreamMap& m, const QsaAttnPools& slots, const KvHostPools& host, int fmt,
+                        const int32_t* ids, const int32_t* steps, const int32_t* step0, int64_t n_q, int64_t cap,
+                        int64_t max_miss, const QsaShapes& s, void* stream);
 
 /// Multi-slot grouped KV resolve: resolves up to kKvResolveMaxGroups distinct streamed slots in
 /// one resolve launch (`grid = ng`) and one copy launch (`grid = (copy_x, ng)`). Every group in `g` MUST name a
@@ -127,6 +135,7 @@ void kv_unstage_to_host(const QsaAttnPools& stage, const KvHostPools& host, int 
 
 struct KvStreamCounters {
     uint64_t misses = 0, lookups = 0, calls = 0;
+    uint64_t pf_misses = 0, pf_lookups = 0, pf_calls = 0;
     bool overflow = false;
     uint32_t overflow_count = 0;
 };

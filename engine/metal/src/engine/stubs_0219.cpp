@@ -49,6 +49,12 @@ void kv_stream_resolve_groups(const KvResolveGroups&, const int32_t*, const int3
     strata::metal_engine::missing("strata::kernels::kv_stream_resolve_groups");
 }
 
+void kv_stream_prefetch(const KvStreamMap&, const QsaAttnPools&, const KvHostPools&, int,
+                        const int32_t*, const int32_t*, const int32_t*, int64_t, int64_t,
+                        int64_t, const QsaShapes&, void*) {
+    strata::metal_engine::missing("strata::kernels::kv_stream_prefetch");
+}
+
 bool qsa_block_scores_slot_groups(const QsaScoreGroups&, const float*, const int32_t*, int64_t,
                                   const QsaShapes&, float*, void*) {
     return false;

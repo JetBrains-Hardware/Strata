@@ -823,6 +823,7 @@ Verifier::~Verifier() {
     }
     if (cs_) cudaStreamSynchronize(cs_);
     if (sh_cs_) cudaStreamSynchronize(sh_cs_);
+    if (kv_pf_stream_) cudaStreamSynchronize(kv_pf_stream_);
 #ifdef STRATA_WITH_LOOP
     if (bypass_loaded_) select_loop_bypass(false);
 #endif
@@ -885,6 +886,10 @@ Verifier::~Verifier() {
     if (side2_) cudaStreamDestroy(side2_);
     for (cudaEvent_t e : {mfork_, mjoin_, pfork_, pjoin_})
         if (e) cudaEventDestroy(e);
+    if (kv_pf_stream_) cudaStreamDestroy(kv_pf_stream_);
+    if (kv_pf_fork_) cudaEventDestroy(kv_pf_fork_);
+    if (kv_pf_idx_done_) cudaEventDestroy(kv_pf_idx_done_);
+    if (kv_pf_join_) cudaEventDestroy(kv_pf_join_);
     if (commit_done_) cudaEventDestroy(commit_done_);
     if (ev_done_) cudaEventDestroy(ev_done_);
     if (ev_commit_) cudaEventDestroy(ev_commit_);
@@ -1314,6 +1319,51 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         const auto& lay = strata::kernels::cpu::expert_layout();
         for (size_t l = 0; lay.native && l < lay.fmt.size(); ++l) had_gu_any = had_gu_any || lay.fmt[l].had_gu;
     }
+    // Early speculative KV prefetch: default ON whenever KV streaming (kv_mode == 1) is active on this stage.
+    // STRATA_KV_EARLY_PF=0 disables; knobs: STRATA_KV_EARLY_LEAD (default 1), STRATA_KV_EARLY_HC (default 1),
+    // STRATA_KV_EARLY_ROWS (default 0 = all rows), STRATA_KV_EARLY_MAX_MISS (default 512 blocks/slots).
+    kv_pf_on_ = false;
+    kv_pf_lead_ = 1;
+    kv_pf_hc_ = 1;
+    kv_pf_rows_ = 0;
+    kv_pf_max_miss_ = 512;
+#if !defined(STRATA_GPU_METAL)
+    {
+        const char* v = std::getenv("STRATA_KV_EARLY_PF");
+        const bool enabled = (v == nullptr || v[0] == '\0') ? true : (std::atoi(v) != 0);
+        if (enabled && g.qsa_interval >= 2) {
+            int64_t qi_scan = 0;
+            bool any_streamed_qsa = false;
+            for (int64_t l = 0; l < g.n_layers; ++l) {
+                if (is_qsa_layer(g, l)) {
+                    if (l >= lb_ && l < le_ && ss.qsa_states != nullptr &&
+                        qi_scan >= ss.qsa_ord0 && qi_scan < ss.qsa_ord0 + ss.qsa_alloc &&
+                        ss.qsa_states[qi_scan].kv_mode == 1) {
+                        any_streamed_qsa = true;
+                    }
+                    ++qi_scan;
+                }
+            }
+            if (any_streamed_qsa) {
+                kv_pf_on_ = true;
+                if (const char* e = std::getenv("STRATA_KV_EARLY_LEAD"); e != nullptr && e[0] != 0)
+                    kv_pf_lead_ = std::atoi(e);
+                if (kv_pf_lead_ < 1) kv_pf_lead_ = 1;
+                if (kv_pf_lead_ >= (int) g.qsa_interval) kv_pf_lead_ = (int) g.qsa_interval - 1;
+                if (const char* e = std::getenv("STRATA_KV_EARLY_HC"); e != nullptr && e[0] != 0)
+                    kv_pf_hc_ = std::atoi(e) != 0 ? 1 : 0;
+                if (const char* e = std::getenv("STRATA_KV_EARLY_ROWS"); e != nullptr && e[0] != 0) {
+                    kv_pf_rows_ = std::atoi(e);
+                    if (kv_pf_rows_ < 0) kv_pf_rows_ = 0;
+                }
+                if (const char* e = std::getenv("STRATA_KV_EARLY_MAX_MISS"); e != nullptr && e[0] != 0) {
+                    kv_pf_max_miss_ = (int64_t) std::atoll(e);
+                    if (kv_pf_max_miss_ < 0) kv_pf_max_miss_ = 0;
+                }
+            }
+        }
+    }
+#endif
     // ---- the device arena: the same sequence counted, then carved
     auto carve = [&](Bump& b) {
         tok_ = b.take<int32_t>(T); step_ = b.take<int32_t>(T * strata::kernels::kStepCount);
@@ -1346,6 +1396,16 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         scores_ = b.take<float>(T * (uint64_t) max_blocks_); sel_ = b.take<int32_t>(T * (uint64_t) cap_);
         if (select_long_on() && strata::kernels::qsa_topk_multi_scratch_ints(T) > 0)   // STRATA_SELECT_LONG only
             topk_scratch_ = b.take<int32_t>((uint64_t) strata::kernels::qsa_topk_multi_scratch_ints(T));
+        if (kv_pf_on_) {
+            pf_R_ = b.take<float>(T * HC * N);
+            pf_mixed_ = b.take<float>(T * N);
+            pf_lo_ = b.take<float>(T * (uint64_t) g.hc_lr);
+            pf_rs_ = b.take<float>(T * HC);
+            pf_xn_ = b.take<float>(T * HC * N);
+            pf_qidx_ = b.take<float>(T * IQ * ID);
+            pf_scores_ = b.take<float>(T * (uint64_t) max_blocks_);
+            pf_sel_ = b.take<int32_t>(T * (uint64_t) cap_);
+        }
         attn_ = b.take<float>(T * NH * HD); attn32_ = b.take<float>(T * NH * HD);
         attn_scratch_ = b.take<float>(T * (uint64_t) attn_scratch_floats_);
         tail_snap_ = b.take<float>(nQ * TS);
@@ -1555,6 +1615,30 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         cudaEventCreateWithFlags(&pjoin_, cudaEventDisableTiming) != cudaSuccess)) {
         err = "verify: the mixer branch's stream / events could not be created";
         return false;
+    }
+    if (kv_pf_on_) {
+        bool pf_ok = false;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
+        int pf_lo = 0, pf_hi = 0;
+        if (cudaDeviceGetStreamPriorityRange(&pf_lo, &pf_hi) == cudaSuccess && pf_lo != pf_hi &&
+            cudaStreamCreateWithPriority(&kv_pf_stream_, cudaStreamNonBlocking, pf_lo) == cudaSuccess) {
+            pf_ok = true;
+        } else {
+            (void) cudaGetLastError();
+        }
+#endif
+        if (!pf_ok && cudaStreamCreateWithFlags(&kv_pf_stream_, cudaStreamNonBlocking) != cudaSuccess) {
+            err = "verify: early KV prefetch stream could not be created";
+            return false;
+        }
+        if (cudaEventCreateWithFlags(&kv_pf_fork_, cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags(&kv_pf_idx_done_, cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags(&kv_pf_join_, cudaEventDisableTiming) != cudaSuccess) {
+            err = "verify: early KV prefetch events could not be created";
+            return false;
+        }
+        std::fprintf(stderr, "strata verify: early KV prefetch on (lead=%d, hc=%d, rows=%d, max_miss=%lld)\n",
+                     kv_pf_lead_, kv_pf_hc_, kv_pf_rows_, (long long) kv_pf_max_miss_);
     }
     // E-6: a layer whose routed experts are all resident is planned on the device (STRATA_VERIFY_DEVICE_PLAN=1 or
     // STRATA_VERIFY_DEVICE_HITS=1: bitwise exact, off by default unless arch defaults opt in).  STRATA_VERIFY_DEVICE_HITS=1
@@ -1974,6 +2058,14 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #endif
 
 #ifdef STRATA_WITH_LOOP
+    const bool kv_pf_active = kv_pf_on_ && !batch_rec_ && !tree_rec_ && !loop_on;
+#else
+    const bool kv_pf_active = kv_pf_on_ && !batch_rec_ && !tree_rec_;
+#endif
+    int64_t kv_pf_pending_qsa = -1;
+    int64_t kv_pf_idx_pending_qsa = -1;
+
+#ifdef STRATA_WITH_LOOP
     // ---------------------------------------------------------------- pre(sidx, group): up to the ring
     auto pre = [&](size_t sidx, int grp) -> bool {
         const LoopStep& stp = loop_plan[sidx];
@@ -2204,6 +2296,154 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             inputs_pending = false;
         }
         stamp(l, 1, grp);
+#if !defined(STRATA_GPU_METAL)
+        // Early speculative KV prefetch: fork right after gr_read_group(0) at layer l = l_target - lead so
+        // R_/mixed_ and step_/pos_ are ready on cs before cs mutates R_ or mixed_. Runs on kv_pf_stream_ using
+        // dedicated scratch + QSA-only scores_/sel_ (idle during intervening GDN layers) and joins before
+        // target QSA layer's mfork_ / kv_append / idx_append / idx_select. Supports both G == 1 and G == 2.
+        if (kv_pf_active && (grp == 0 ? (kv_pf_pending_qsa < 0) : (kv_pf_pending_qsa >= 0))) {
+            const int64_t l_target = l + kv_pf_lead_;
+            int64_t qi_target = -1;
+#ifdef STRATA_WITH_LOOP
+            const size_t tidx = sidx + (size_t) kv_pf_lead_;
+            if (l_target < le_ && tidx < loop_plan.size() && loop_plan[tidx].layer == l_target &&
+                is_qsa_layer(g, l_target)) {
+                qi_target = loop_plan[tidx].qsa_slot;
+            }
+#else
+            if (l_target < le_ && is_qsa_layer(g, l_target)) {
+                qi_target = qsa_idx[(size_t) l_target];
+            }
+#endif
+            const bool grp_ok = (grp == 0) || (qi_target == kv_pf_pending_qsa);
+            const int pf_n = (kv_pf_rows_ > 0) ? std::max(0, std::min(n, kv_pf_rows_ - tb)) : n;
+            if (grp_ok && pf_n > 0 && qi_target >= 0 && ss.qsa_states[(size_t) qi_target].kv_mode == 1) {
+                const QsaState& st_t = ss.qsa_states[(size_t) qi_target];
+                const LayerView vt(wt, l_target);
+                const WeightRef* wiq_t = need(vt, "indexer.q_proj.weight", err);
+                const WeightRef* wiqn_t = need(vt, "indexer.q_norm.weight", err);
+                if (!wiq_t || !wiqn_t) return false;
+                const WeightRef *wn_t = nullptr, *wd_t = nullptr, *wu_t = nullptr;
+                if (kv_pf_hc_ != 0) {
+                    wn_t = need(vt, "hc_attn_norm.weight", err);
+                    wd_t = need(vt, "hc_attn_down.weight", err);
+                    wu_t = need(vt, "hc_attn_up.weight", err);
+                    if (!wn_t || !wd_t || !wu_t) return false;
+                }
+                float* pf_R_g = pf_R_ + (size_t) tb * HC * N;
+                float* pf_mixed_g = pf_mixed_ + (size_t) tb * N;
+                float* pf_xn_g = pf_xn_ + (size_t) tb * HC * N;
+                float* pf_qidx_g = pf_qidx_ + (size_t) tb * IQ * ID;
+                float* pf_scores_g = pf_scores_ + (size_t) tb * max_blocks_;
+                int32_t* pf_sel_g = pf_sel_ + (size_t) tb * cap_;
+                if (kv_pf_hc_ != 0) {
+                    if (cudaMemcpyAsync(pf_R_g, Rt(tb), (size_t) pf_n * HC * N * sizeof(float),
+                                        cudaMemcpyDeviceToDevice, cs) != cudaSuccess) {
+                        err = "verify: early KV prefetch R copy failed";
+                        return false;
+                    }
+                } else {
+                    if (cudaMemcpyAsync(pf_mixed_g, mixed_ + (size_t) tb * N, (size_t) pf_n * N * sizeof(float),
+                                        cudaMemcpyDeviceToDevice, cs) != cudaSuccess) {
+                        err = "verify: early KV prefetch mixed copy failed";
+                        return false;
+                    }
+                }
+                if (cudaEventRecord(kv_pf_fork_, cs) != cudaSuccess ||
+                    cudaStreamWaitEvent(kv_pf_stream_, kv_pf_fork_, 0) != cudaSuccess) {
+                    err = "verify: early KV prefetch fork failed";
+                    return false;
+                }
+                try {
+                    if (kv_pf_hc_ != 0) {
+                        FusedGrArgs pfa[kFusedGrWideT];
+                        for (int k = 0; k < pf_n; ++k) {
+                            FusedGrArgs& a = pfa[k];
+                            a.R = pf_R_g + (size_t) k * HC * N;
+                            a.R_out = nullptr;
+                            a.apply = false;
+                            a.w_norm = (const float*) wn_t->data;
+                            a.w_down = (const uint16_t*) wd_t->data;
+                            a.w_up = (const uint16_t*) wu_t->data;
+                            a.w_inject = nullptr;
+                            a.q8_down = (const uint8_t*) wd_t->hc_q8;
+                            a.q8_up = (const uint8_t*) wu_t->hc_q8;
+                            a.q8_inject = nullptr;
+                            a.s_down = wd_t->q8_scale;
+                            a.s_up = wu_t->q8_scale;
+                            a.eps = EPS;
+                            a.lo = pf_lo_ + (size_t) (tb + k) * g.hc_lr;
+                            a.rs = pf_rs_ + (size_t) (tb + k) * HC;
+                            a.inject_out = nullptr;
+                            a.mixed = pf_mixed_g + (size_t) k * N;
+                        }
+                        fused_gr_read_multi(pfa, pf_n, pf_xn_g, kv_pf_stream_);
+                    }
+                    if (pf_n > 1) {
+                        bf16_gemv_fp32_mmvf_multi(pf_mixed_g, N, (const uint16_t*) wiq_t->data, pf_qidx_g,
+                                                  IQ * ID, N, IQ * ID, pf_n, kv_pf_stream_);
+                    } else {
+                        bf16_gemv_fp32_mmvf(pf_mixed_g, (const uint16_t*) wiq_t->data, pf_qidx_g,
+                                            (int) N, (int) (IQ * ID), kv_pf_stream_);
+                    }
+                    const int pf_rows = (int) (pf_n * IQ);
+                    const int32_t* pf_pos = pos_i + (size_t) tb * IQ;
+                    if (native_qsa_enabled() && native_rope_enabled() &&
+                        native_norm_rope_usable((int) ID, (int) s.n_rot)) {
+                        native_qsa_rms_norm_rope(pf_qidx_g, (int) ID, (const float*) wiqn_t->data, pf_qidx_g,
+                                                 pf_rows, (int) ID, (int) s.n_rot, EPS, rope_scaling(),
+                                                 pf_pos, kv_pf_stream_);
+                    } else {
+                        if (native_qsa_enabled())
+                            native_qsa_rms_norm_weighted(pf_qidx_g, (const float*) wiqn_t->data, pf_qidx_g,
+                                                         (int) ID, pf_rows, EPS, kv_pf_stream_);
+                        else
+                            rms_norm_weighted(pf_qidx_g, (const float*) wiqn_t->data, pf_rows, (int) ID,
+                                              EPS, kv_pf_stream_);
+                        if (native_rope_enabled())
+                            native_rope_apply(pf_qidx_g, pf_qidx_g, pf_rows, (int) ID, (int) s.n_rot,
+                                              rope_scaling(), pf_pos, kv_pf_stream_);
+                        else
+                            rope_neox_apply(pf_qidx_g, pf_qidx_g, pf_rows, (int) ID, (int) s.n_rot,
+                                            st_t.cos_tab, st_t.sin_tab, pf_pos, kv_pf_stream_);
+                    }
+                    if (sel_long_) {
+                        qsa_block_scores_long(st_t.idx_pooled, st_t.idx_dead, pf_qidx_g,
+                                              step_ + (size_t) tb * kStepCount, pf_n, max_blocks_, s,
+                                              pf_scores_g, kv_pf_stream_, -1);
+                        qsa_block_topk_long(pf_scores_g, step_ + (size_t) tb * kStepCount, pf_n,
+                                            max_blocks_, cap_, s, pf_sel_g, kv_pf_stream_, -1, topk_scratch_);
+                        if (cudaEventRecord(kv_pf_idx_done_, kv_pf_stream_) != cudaSuccess) {
+                            err = "verify: early KV prefetch idx_done record failed";
+                            return false;
+                        }
+                    } else {
+                        qsa_block_scores(st_t.idx_pooled, st_t.idx_dead, pf_qidx_g,
+                                         step_ + (size_t) tb * kStepCount, pf_n, max_blocks_, s,
+                                         pf_scores_g, kv_pf_stream_);
+                        if (cudaEventRecord(kv_pf_idx_done_, kv_pf_stream_) != cudaSuccess) {
+                            err = "verify: early KV prefetch idx_done record failed";
+                            return false;
+                        }
+                        qsa_block_topk(pf_scores_g, step_ + (size_t) tb * kStepCount, pf_n, max_blocks_,
+                                       cap_, s, pf_sel_g, kv_pf_stream_);
+                    }
+                    kv_stream_prefetch(st_t.map, qsa_attn_pools(st_t), st_t.host, qsa_kv_format(st_t),
+                                       pf_sel_g, step_ + (size_t) tb * kStepCount, step_, pf_n, cap_,
+                                       kv_pf_max_miss_, s, kv_pf_stream_);
+                } catch (const std::exception& e) {
+                    err = std::string("verify early KV prefetch: ") + e.what();
+                    return false;
+                }
+                if (cudaEventRecord(kv_pf_join_, kv_pf_stream_) != cudaSuccess) {
+                    err = "verify: early KV prefetch join record failed";
+                    return false;
+                }
+                kv_pf_pending_qsa = qi_target;
+                kv_pf_idx_pending_qsa = qi_target;
+            }
+        }
+#endif
         float* xm = mixed_ + tb * N;
         bool il_ready = false;   // xil_ holds xq_'s interleaved copy (reset whenever xq_ is rewritten)
         // a projection input's q8_1 blocks and their interleaved copy in one launch (native_quantize_q8_1_il, the same
@@ -2915,6 +3155,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     if (!branch(mfork_, cs, side_, "fork")) return false;
                     idx_key(side_);
                     idx_snap(side_);
+                    if (kv_pf_idx_pending_qsa == qi) {
+                        if (cudaStreamWaitEvent(side_, kv_pf_idx_done_, 0) != cudaSuccess) {
+                            err = "verify: early KV prefetch idx_done join failed";
+                            return false;
+                        }
+                        kv_pf_idx_pending_qsa = -1;
+                    }
                     idx_append(side_);
                     idx_query(side_);
                     idx_select(side_);
@@ -3049,7 +3296,16 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                             kv_append_step(st.k_pool, st.v_pool, st.page_table, step_t, kc, vc, s, cs, &st.host);
                     }
                 }
-                if (!sidem) idx_append(cs);
+                if (!sidem) {
+                    if (kv_pf_idx_pending_qsa == qi) {
+                        if (cudaStreamWaitEvent(cs, kv_pf_idx_done_, 0) != cudaSuccess) {
+                            err = "verify: early KV prefetch idx_done join failed";
+                            return false;
+                        }
+                        kv_pf_idx_pending_qsa = -1;
+                    }
+                    idx_append(cs);
+                }
                 stamp(l, 9, grp);
                 if (qbr) {
                     join(1);   // the indexer query, for the block scores
@@ -3228,6 +3484,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     return false;
                 }
                 stamp(l, 11, grp);
+                if (kv_pf_pending_qsa == qi) {
+                    if (cudaStreamWaitEvent(cs, kv_pf_join_, 0) != cudaSuccess) {
+                        err = "verify: early KV prefetch join failed";
+                        return false;
+                    }
+                    kv_pf_pending_qsa = -1;
+                }
                 const int32_t* const attn_step = tree_rec_ ? (step_tree_attn_ + tb * kStepCount) : (step_ + tb * kStepCount);
                 // KV streaming: the n selections' blocks resident (device-side, inside the graph)
                 qsa_kv_resolve(st, *g_, sel_ + (size_t) tb * cap_, attn_step, n, cap_, cs);
@@ -3923,6 +4186,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             if (l + 1 < le_ && !pre(l + 1, grp)) return false;
 #endif
         }
+    if (kv_pf_pending_qsa >= 0) {
+        if (cudaStreamWaitEvent(cs, kv_pf_join_, 0) != cudaSuccess) {
+            err = "verify: early KV prefetch trailing join failed";
+            return false;
+        }
+        kv_pf_pending_qsa = -1;
+    }
 #ifdef STRATA_WITH_LOOP
     if (cyc && !cvis->head) {   // a cyclic visit before the last: the materialized residual (and m_prev) on
         float* hout = cyc_out_[(size_t) cyc_visit_];

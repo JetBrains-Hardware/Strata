@@ -86,28 +86,44 @@ __device__ int block_scan(int v, int* warp_sums, int& total) {
     return excl;
 }
 
+template <bool is_prefetch>
 __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __restrict__ ids,
-                                             const int32_t* __restrict__ steps, int n_q, int cap, int page_size) {
+                                             const int32_t* __restrict__ steps, const int32_t* __restrict__ step0,
+                                             int n_q, int cap, int page_size, int max_miss = 0) {
     __shared__ int s_nmiss, s_lookups, s_cut;
     __shared__ int warp_sums[32];
     const int epoch = m.ctl[0] + 1;
+    const int n = (int) m.n_slots;
+    const int half_n = n > 1 ? (n >> 1) : n;
+    const int miss_limit = is_prefetch ? ((max_miss > 0 && max_miss < half_n) ? max_miss : half_n) : n;
+    const int pos0_block = is_prefetch ? ((step0 != nullptr ? step0[kStepPos] : steps[kStepPos]) / page_size) : 0;
     if (threadIdx.x == 0) { s_nmiss = 0; s_lookups = 0; }
     __syncthreads();
-    // 1. hits take this epoch and their reference bit; a missing block is claimed exactly once (-1 -> -2)
+    // 1. hits take this epoch (and ref bit for exact resolve); missing blocks are claimed once (-1 -> -2)
     int lookups = 0;
     for (int q = 0; q < n_q; ++q) {
         const int width = steps[q * kStepCount + kStepWidth];
+        const int q_block = is_prefetch ? (steps[q * kStepCount + kStepPos] / page_size) : 0;
+        const int tail_block = is_prefetch ? (pos0_block < q_block ? pos0_block : q_block) : 0;
         const int32_t* qi = ids + (long long) q * cap;
         for (int i = threadIdx.x; i < width; i += RT) {
             const int b = qi[i] / page_size;
             if (i > 0 && qi[i - 1] / page_size == b) continue;   // ids are ascending: one lookup per block
+            if constexpr (is_prefetch) {
+                if (b < 0 || b >= tail_block) continue;          // never prefetch current/incomplete tail block
+            }
             ++lookups;
             const int sl = m.page_table[b];
             if (sl >= 0) {
                 m.slot_stamp[sl] = epoch;
-                m.slot_ref[sl] = 1;
+                if constexpr (!is_prefetch) m.slot_ref[sl] = 1;
             } else if (sl == -1 && atomicCAS(&m.page_table[b], -1, -2) == -1) {
-                m.miss_block[atomicAdd(&s_nmiss, 1)] = b;
+                const int idx = atomicAdd(&s_nmiss, 1);
+                if (idx < miss_limit) {
+                    m.miss_block[idx] = b;
+                } else {
+                    atomicExch(&m.page_table[b], -1);
+                }
             }
         }
     }
@@ -115,11 +131,11 @@ __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __res
     __syncthreads();
     // 2. one victim per miss: a clock sweep from the hand. A slot this call uses (stamp == epoch) is never taken;
     //    a referenced one loses its bit as the hand passes it and is taken on the next pass.
-    const int need = s_nmiss, n = (int) m.n_slots;
+    const int need = s_nmiss < miss_limit ? s_nmiss : miss_limit;
     int hand = m.ctl[1], got = 0;
     for (int scanned = 0; got < need && scanned < 3 * n; scanned += RT) {
         const int j = (int) (((long long) hand + threadIdx.x) % n);
-        const bool mine = m.slot_stamp[j] == epoch;
+        const bool mine = m.slot_stamp[j] == epoch || (is_prefetch && m.slot_block[j] >= pos0_block);
         const bool cand = !mine && (m.slot_block[j] < 0 || m.slot_ref[j] == 0);
         int total = 0;
         const int rank = block_scan(cand ? 1 : 0, warp_sums, total);
@@ -143,31 +159,45 @@ __device__ __forceinline__ void resolve_body(KvStreamMap m, const int32_t* __res
     const int placed = got < need ? got : need;
     for (int k = threadIdx.x; k < need; k += RT) {
         const int b = m.miss_block[k];
-        if (k >= placed) { m.page_table[b] = -1; continue; }   // overflow: never happens with a legal n_slots
+        if (k >= placed) { m.page_table[b] = -1; continue; }   // overflow / cap: leave unmapped
         const int sl = m.miss_slot[k];
         const int old = m.slot_block[sl];
         if (old >= 0) m.page_table[old] = -1;
         m.slot_block[sl] = b;
         m.slot_stamp[sl] = epoch;
-        m.slot_ref[sl] = 1;
+        m.slot_ref[sl] = is_prefetch ? 0 : 1;
         m.page_table[b] = sl;
     }
     if (threadIdx.x == 0) {
         m.ctl[0] = epoch;
         m.ctl[1] = hand;
         m.ctl[2] = placed;
-        if (placed < need) m.ctl[3] += 1;
-        unsigned long long* c = reinterpret_cast<unsigned long long*>(m.ctl + 4);
-        c[0] += (unsigned long long) placed;
-        c[1] += (unsigned long long) s_lookups;
-        c[2] += 1ull;
+        if constexpr (!is_prefetch) {
+            if (placed < s_nmiss) m.ctl[3] += 1;
+            unsigned long long* c = reinterpret_cast<unsigned long long*>(m.ctl + 4);
+            c[0] += (unsigned long long) placed;
+            c[1] += (unsigned long long) s_lookups;
+            c[2] += 1ull;
+        } else {
+            unsigned long long* p = reinterpret_cast<unsigned long long*>(m.ctl + 12);
+            p[0] += (unsigned long long) placed;
+            p[1] += (unsigned long long) s_lookups;
+            p[2] += 1ull;
+        }
     }
 }
 
 __global__ void __launch_bounds__(RT) resolve_kernel(KvStreamMap m, const int32_t* __restrict__ ids,
                                                      const int32_t* __restrict__ steps, int n_q, int cap,
                                                      int page_size) {
-    resolve_body(m, ids, steps, n_q, cap, page_size);
+    resolve_body<false>(m, ids, steps, steps, n_q, cap, page_size);
+}
+
+__global__ void __launch_bounds__(RT) prefetch_kernel(KvStreamMap m, const int32_t* __restrict__ ids,
+                                                      const int32_t* __restrict__ steps,
+                                                      const int32_t* __restrict__ step0, int n_q, int cap,
+                                                      int page_size, int max_miss) {
+    resolve_body<true>(m, ids, steps, step0, n_q, cap, page_size, max_miss);
 }
 
 // Lean per-kernel parameter structs to stay well within CUDA's 4 KB pass-by-value kernel argument limit.
@@ -196,7 +226,8 @@ __global__ void __launch_bounds__(RT) resolve_groups_kernel(KvResolveMapGroups m
     const KvStreamMap m = mg.map[g];
     const int first = mg.first[g];
     const int n_q = mg.ntok[g];
-    resolve_body(m, ids + (long long) first * cap, steps + (long long) first * kStepCount, n_q, cap, page_size);
+    resolve_body<false>(m, ids + (long long) first * cap, steps + (long long) first * kStepCount,
+                        steps + (long long) first * kStepCount, n_q, cap, page_size);
 }
 
 // One block-row per distinct streamed slot (blockIdx.y = g): copies that slot's missed blocks from host into VRAM.
@@ -285,6 +316,26 @@ void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const Kv
     check("resolve");
     copy_kernel<<<96, 128, 0, (cudaStream_t) stream>>>(m, runs_of(slots, host, fmt, s));
     check("copy");
+}
+
+void kv_stream_prefetch(const KvStreamMap& m, const QsaAttnPools& slots, const KvHostPools& host, int fmt,
+                        const int32_t* ids, const int32_t* steps, const int32_t* step0, int64_t n_q, int64_t cap,
+                        int64_t max_miss, const QsaShapes& s, void* stream) {
+    if (n_q <= 0) return;
+    if (s.n_head_kv * s.page_size * (s.head_dim / KV_Q8_GROUP) * 2 % 16 != 0) {
+        std::fprintf(stderr, "kv_stream: a block's scale run must be a multiple of 16 bytes\n");
+        std::exit(1);
+    }
+    if (m.n_slots < RT) {
+        std::fprintf(stderr, "kv_stream: %lld slots is fewer than the resolve block (%d): the clock sweep would take a "
+                             "slot twice\n", (long long) m.n_slots, RT);
+        std::exit(1);
+    }
+    prefetch_kernel<<<1, RT, 0, (cudaStream_t) stream>>>(m, ids, steps, step0, (int) n_q, (int) cap,
+                                                         (int) s.page_size, (int) max_miss);
+    check("prefetch");
+    copy_kernel<<<24, 128, 0, (cudaStream_t) stream>>>(m, runs_of(slots, host, fmt, s));
+    check("prefetch copy");
 }
 
 void kv_stream_resolve_groups(const KvResolveGroups& g, const int32_t* ids, const int32_t* steps, int64_t cap,
@@ -376,6 +427,10 @@ KvStreamCounters kv_stream_counters(const KvStreamMap& m) {
     r.misses = u[0];
     r.lookups = u[1];
     r.calls = u[2];
+    const unsigned long long* p = reinterpret_cast<const unsigned long long*>(c + 12);
+    r.pf_misses = p[0];
+    r.pf_lookups = p[1];
+    r.pf_calls = p[2];
     r.overflow = c[3] != 0;
     r.overflow_count = (uint32_t) c[3];
     return r;
