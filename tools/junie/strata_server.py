@@ -56,10 +56,11 @@ OPENAI_INPUT_TOKENS_ALIASES = {
 }
 
 # Canonical KV cache values verified against engine/src/inkling2/ink_main.cpp
-# (auto, fp8, fp16, k8v8, k8v4) and engine/src/program/generate.cpp
+# (auto, fp8, fp16, k8v8, k8v4, kvq) and engine/src/program/generate.cpp
 # (fp16, int8, q4_0, k8v4, fp8).
 INKLING_KV_MAP: dict[str, str] = {
     "auto": "auto",
+    "kvq": "kvq",
     "fp16": "fp16",
     "f16": "fp16",
     "bf16": "fp16",
@@ -588,6 +589,34 @@ def _find_inkling_tokenizer(model_path: Path, explicit: str | None) -> Path:
     return model_path.parent / "tokenizer"
 
 
+def _check_disallowed_family_flags(args: argparse.Namespace, family: str, flags: Sequence[tuple[str, str]]) -> None:
+    for attr, cli_name in flags:
+        if getattr(args, attr, None) is not None:
+            raise ConfigError(f"{cli_name} is not supported for {family} models")
+
+
+_QWEN4_ONLY_FLAGS: tuple[tuple[str, str], ...] = (
+    ("kv_resident", "--kv-resident"),
+    ("kv_early_pf", "--kv-early-pf"),
+    ("kv_early_lead", "--kv-early-lead"),
+    ("kv_early_max_miss", "--kv-early-max-miss"),
+    ("kv_early_rows", "--kv-early-rows"),
+    ("kv_early_hc", "--kv-early-hc"),
+)
+
+_INKLING_ONLY_FLAGS: tuple[tuple[str, str], ...] = (
+    ("chunk", "--chunk"),
+    ("kvq_rcap", "--kvq-rcap"),
+    ("kvq_lead2", "--kvq-lead2"),
+    ("kvq_score_m", "--kvq-score-m"),
+    ("kvq_phase_sep", "--kvq-phase-sep"),
+    ("kvq_exact", "--kvq-exact"),
+    ("kvq_prof", "--kvq-prof"),
+    ("dspark_kv_cap", "--dspark-kv-cap"),
+    ("emulate_vram_mib", "--emulate-vram-mib"),
+)
+
+
 def build_inkling_config(
     args: argparse.Namespace,
     detected: DetectedModel,
@@ -597,6 +626,7 @@ def build_inkling_config(
     err=None,
 ) -> dict[str, Any]:
     """Synthesize a `serve.server` run-config dict for Inkling-2-Mini."""
+    _check_disallowed_family_flags(args, "inkling", _QWEN4_ONLY_FLAGS)
     env = os.environ if environ is None else environ
     stderr = sys.stderr if err is None else err
     model_path = detected.model_path
@@ -611,6 +641,22 @@ def build_inkling_config(
     kv = map_kv_cache(args.kv_cache, "inkling")
     if kv is not None:
         engine_args += ["--kv", kv]
+
+    for attr, cli_name in (
+        ("chunk", "--chunk"),
+        ("vram_reserve_mib", "--vram-reserve-mib"),
+        ("kvq_rcap", "--kvq-rcap"),
+        ("kvq_lead2", "--kvq-lead2"),
+        ("kvq_score_m", "--kvq-score-m"),
+        ("kvq_phase_sep", "--kvq-phase-sep"),
+        ("kvq_exact", "--kvq-exact"),
+        ("kvq_prof", "--kvq-prof"),
+        ("dspark_kv_cap", "--dspark-kv-cap"),
+        ("emulate_vram_mib", "--emulate-vram-mib"),
+    ):
+        val = getattr(args, attr, None)
+        if val is not None:
+            engine_args += [cli_name, str(val)]
 
     if args.parallel is not None and args.parallel > 1:
         engine_args += ["--parallel", str(args.parallel)]
@@ -808,6 +854,7 @@ def build_qwen4_config(
     err=None,
 ) -> dict[str, Any]:
     """Synthesize a `serve.server` run-config dict for a pre-prepared Qwen4 GGUF bundle."""
+    _check_disallowed_family_flags(args, "qwen4", _INKLING_ONLY_FLAGS)
     stderr = sys.stderr if err is None else err
     bundle_dir = detected.bundle_dir or detected.model_path
     manifest = detected.manifest or {}
@@ -841,12 +888,25 @@ def build_qwen4_config(
     ]
     if profile is not None:
         engine_args += ["--expert-profile", str(profile)]
+    vram_reserve = getattr(args, "vram_reserve_mib", None)
+    vram_reserve_str = str(512 if vram_reserve is None else vram_reserve)
     engine_args += [
         "--expert-cache", "auto",
         "--prefill", "4096",
-        "--vram-reserve-mib", "512",
+        "--vram-reserve-mib", vram_reserve_str,
         "--kv", kv,
     ]
+    for attr, cli_name in (
+        ("kv_resident", "--kv-resident"),
+        ("kv_early_pf", "--kv-early-pf"),
+        ("kv_early_lead", "--kv-early-lead"),
+        ("kv_early_max_miss", "--kv-early-max-miss"),
+        ("kv_early_rows", "--kv-early-rows"),
+        ("kv_early_hc", "--kv-early-hc"),
+    ):
+        val = getattr(args, attr, None)
+        if val is not None:
+            engine_args += [cli_name, str(val)]
 
     # Vision: bare --vision flag + "vision" block pointing to strata-vision and mmproj
     vision_block: dict[str, Any] | None = None
@@ -1223,8 +1283,24 @@ def build_parser() -> argparse.ArgumentParser:
         "--kv-cache",
         default=None,
         metavar="STR",
-        help="KV cache format (Strata names or llama.cpp aliases such as f16, bf16, q8_0, q4_0).",
+        help="KV cache format (Strata names including kvq for Inkling, or llama.cpp aliases such as f16, bf16, q8_0, q4_0).",
     )
+    ap.add_argument("--vram-reserve-mib", type=int, default=None, metavar="INT", help="VRAM reserve in MiB (both families; Qwen4 default 512).")
+    ap.add_argument("--chunk", type=int, default=None, metavar="INT", help="(Inkling) Prefill chunk size (e.g. 1024 or 2048 with --kv-cache kvq).")
+    ap.add_argument("--kvq-rcap", type=int, default=None, metavar="INT", help="(Inkling, with --kv-cache kvq) Exact FP8 resident LRU rows per global visit (default 4096).")
+    ap.add_argument("--kvq-lead2", choices=("on", "off"), default=None, help="(Inkling, with --kv-cache kvq) Lead-2 async lookahead prefetch (default on).")
+    ap.add_argument("--kvq-score-m", type=int, default=None, metavar="INT", help="(Inkling, with --kv-cache kvq) Cap lookahead score_topk rows on verify trees (default 2, 0=all).")
+    ap.add_argument("--kvq-phase-sep", choices=("on", "off"), default=None, help="(Inkling, with --kv-cache kvq) PP/TG slab phase separation (default on).")
+    ap.add_argument("--kvq-exact", choices=("on", "off"), default=None, help="(Inkling, with --kv-cache kvq) Host-exact FP8 diagnostic mode without K2V1 codes (default off).")
+    ap.add_argument("--kvq-prof", choices=("on", "off"), default=None, help="(Inkling, with --kv-cache kvq) Per-op KVQ CUDA profiler (default off).")
+    ap.add_argument("--dspark-kv-cap", type=int, default=None, metavar="INT", help="(Inkling) Sliding-ring token cap for DSpark global KV layer (0=uncapped).")
+    ap.add_argument("--emulate-vram-mib", type=int, default=None, metavar="INT", help="(Inkling) Cap visible VRAM to N MiB for smaller-card testing.")
+    ap.add_argument("--kv-resident", type=int, default=None, metavar="INT", help="(Qwen4) KV streaming resident cells/layer in VRAM (0=full VRAM, e.g. 16384).")
+    ap.add_argument("--kv-early-pf", choices=("on", "off"), default=None, help="(Qwen4, with --kv-resident) Early speculative KV prefetch (default on when streaming).")
+    ap.add_argument("--kv-early-lead", type=int, default=None, metavar="INT", help="(Qwen4, with --kv-resident) Layers ahead of QSA layer for speculative prefetch (default 1, range 1..3).")
+    ap.add_argument("--kv-early-max-miss", type=int, default=None, metavar="INT", help="(Qwen4, with --kv-resident) Max KV blocks/slots prefetched per QSA call (default 512, e.g. 512 or 1024).")
+    ap.add_argument("--kv-early-rows", type=int, default=None, metavar="INT", help="(Qwen4, with --kv-resident) Verify rows scored/prefetched per step (default 0=all).")
+    ap.add_argument("--kv-early-hc", choices=("on", "off"), default=None, help="(Qwen4, with --kv-resident) Apply target QSA hc_attn read-only before speculative indexer (default on).")
     ap.add_argument("--parallel", type=int, default=None, metavar="INT", help="Concurrent request slots.")
     ap.add_argument("--reasoning", choices=("on", "off"), default=None, help="Default reasoning/thinking mode.")
     ap.add_argument("--no-vision", action="store_true", help="Disable image/vision support.")

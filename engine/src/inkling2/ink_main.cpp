@@ -1172,6 +1172,48 @@ int main(int argc, char** argv) {
             cfg.bopts.kv_offload = next();
         } else if (a == "--kv-prealloc") {
             cfg.bopts.kv_prealloc = true;
+        } else if (a == "--kvq-rcap" || a == "--kvq-lead2" || a == "--kvq-score-m" ||
+                   a == "--kvq-phase-sep" || a == "--kvq-exact" || a == "--kvq-prof" ||
+                   a == "--dspark-kv-cap" || a == "--emulate-vram-mib") {
+            auto set_ink_env = [](const char* k, const std::string& v) {
+#ifdef _WIN32
+                _putenv_s(k, v.c_str());
+#else
+                setenv(k, v.c_str(), 1);
+#endif
+            };
+            auto parse_on_off = [](const std::string& flag, const std::string& v) -> const char* {
+                if (v == "on" || v == "1" || v == "true") return "1";
+                if (v == "off" || v == "0" || v == "false") return "0";
+                fprintf(stderr, "invalid %s value '%s' (expected: on|off|1|0)\n", flag.c_str(), v.c_str());
+                std::exit(2);
+            };
+            const std::string v = next();
+            if (a == "--kvq-rcap") {
+                const int n = std::atoi(v.c_str());
+                if (n < 0) { fprintf(stderr, "--kvq-rcap must be >= 0\n"); return 2; }
+                set_ink_env("STRATA_INK_KVQ_RCAP", std::to_string(n));
+            } else if (a == "--kvq-lead2") {
+                set_ink_env("STRATA_INK_KVQ_LEAD2", parse_on_off(a, v));
+            } else if (a == "--kvq-score-m") {
+                const int n = std::atoi(v.c_str());
+                if (n < 0) { fprintf(stderr, "--kvq-score-m must be >= 0\n"); return 2; }
+                set_ink_env("STRATA_INK_KVQ_SCORE_M", std::to_string(n));
+            } else if (a == "--kvq-phase-sep") {
+                set_ink_env("STRATA_INK_KVQ_PHASE_SEP", parse_on_off(a, v));
+            } else if (a == "--kvq-exact") {
+                set_ink_env("STRATA_INK_KVQ_EXACT", parse_on_off(a, v));
+            } else if (a == "--kvq-prof") {
+                set_ink_env("STRATA_INK_KVQ_PROF", parse_on_off(a, v));
+            } else if (a == "--dspark-kv-cap") {
+                const int n = std::atoi(v.c_str());
+                if (n < 0) { fprintf(stderr, "--dspark-kv-cap must be >= 0\n"); return 2; }
+                set_ink_env("STRATA_INK_DSPARK_KV_CAP", std::to_string(n));
+            } else if (a == "--emulate-vram-mib") {
+                const int n = std::atoi(v.c_str());
+                if (n < 0) { fprintf(stderr, "--emulate-vram-mib must be >= 0\n"); return 2; }
+                set_ink_env("STRATA_INK_EMULATE_VRAM_MIB", std::to_string(n));
+            }
         } else if (a == "--draft") {
             cfg.draft_mode = next();
             cfg.bopts.enable_dspark = (cfg.draft_mode != "off");
@@ -1258,14 +1300,22 @@ int main(int argc, char** argv) {
                    "  --version\n"
                    "  --info PATH [--vision VISION] [--dspark PATH]\n"
                    "  --export-tokenizer PATH OUT_DIR\n"
-                   "  --selfcheck [--native PATH] [--verify-hash] [--cpu] [--gpu N] [--gpus 1|2] [--kv auto|fp16|fp8|k8v8|k8v4]\n"
-                   "  --bench --native PATH [--parallel 1..64] [--gpu N] [--gpus 1..4] [--layer-split auto|K1,K2,...] [--ep-split F] [--vram-experts-gb F] [--ram-experts-gb F] [--ssd-experts] [--vram-reserve-mib N] [--cpu-threads N] [--kv auto|fp16|fp8|k8v8|k8v4] [--kv-offload auto|on|off] [--prompt-len N] [--gen N]\n"
+                   "  --selfcheck [--native PATH] [--verify-hash] [--cpu] [--gpu N] [--gpus 1|2] [--kv auto|fp16|fp8|k8v8|k8v4|kvq]\n"
+                   "  --bench --native PATH [--parallel 1..64] [--gpu N] [--gpus 1..4] [--layer-split auto|K1,K2,...] [--ep-split F] [--vram-experts-gb F] [--ram-experts-gb F] [--ssd-experts] [--vram-reserve-mib N] [--cpu-threads N] [--chunk N] [--kv auto|fp16|fp8|k8v8|k8v4|kvq] [--kv-offload auto|on|off] [--prompt-len N] [--gen N]\n"
+                   "  --kvq-rcap N       (with --kv kvq) exact FP8 resident LRU rows per global visit (default 4096; STRATA_INK_KVQ_RCAP)\n"
+                   "  --kvq-lead2 on|off (with --kv kvq) Lead-2 async lookahead prefetch (default on; STRATA_INK_KVQ_LEAD2)\n"
+                   "  --kvq-score-m N    (with --kv kvq) cap lookahead score_topk rows on verify trees (default 2, 0=all; STRATA_INK_KVQ_SCORE_M)\n"
+                   "  --kvq-phase-sep on|off (with --kv kvq) PP/TG slab phase separation (default on; STRATA_INK_KVQ_PHASE_SEP)\n"
+                   "  --kvq-exact on|off (with --kv kvq) host-exact FP8 diagnostic mode without K2V1 codes (default off; STRATA_INK_KVQ_EXACT)\n"
+                   "  --kvq-prof on|off  (with --kv kvq) per-op KVQ CUDA profiler (default off; STRATA_INK_KVQ_PROF)\n"
+                   "  --dspark-kv-cap N  sliding-ring token cap for DSpark global KV layer (0=uncapped; STRATA_INK_DSPARK_KV_CAP)\n"
+                   "  --emulate-vram-mib N cap visible VRAM to N MiB for smaller-card testing (STRATA_INK_EMULATE_VRAM_MIB)\n"
                    "  --turbo | --turbo-max   opt-in speed presets (answers differ slightly; CUDA, HIP, Intel Arc B-series; see docs/INKLING_TURBO.md)\n"
                    "  --fast-kernels   this GPU's opt-in fast kernel set, the faster mode (answers differ slightly; STRATA_INK_FAST_KERNELS=1). HIP Radeon AI PRO R9700: Q8 trunk, GQA4 attention, K-coalesced MoE, Q4 unembed screen, DFlash 2 fast path, candidate rows. The default keeps the 0.2.23 answers with 512-token prompt steps above 4 slots or when VRAM is short. Any other GPU: one line, nothing changes\n"
                    "  --kld-eval REF.bin --native PATH\n"
-                   "  --kv auto (the default): NVIDIA fp8 (half the bytes of fp16); AMD fp16, fp8 from 16 slots on a card of 36 GiB or less; Mac fp16; Intel fp16, fp8 from 16 slots. fp8 is --kv fp8 anywhere; k8v8 (int8 K and V, the bytes of fp8) and k8v4 (4-bit V) only when asked for (NVIDIA / CPU). An explicit --kv always wins. The start-up line [kv] says what was chosen and why.\n"
+                   "  --kv auto (the default): NVIDIA fp8 (half the bytes of fp16); AMD fp16, fp8 from 16 slots on a card of 36 GiB or less; Mac fp16; Intel fp16, fp8 from 16 slots. fp8 is --kv fp8 anywhere; k8v8 (int8 K and V, the bytes of fp8), k8v4 (4-bit V), and kvq (two-tier KVQ for 8 global visits, single-slot CUDA) only when asked for. An explicit --kv always wins. The start-up line [kv] says what was chosen and why.\n"
                    "  --kv-prealloc   (NVIDIA, one slot) map the K/V of the whole context the card holds (at most --max-context) at start-up so nothing grows while a request runs; the start refuses, with a message, if the mapping fails (STRATA_INK_KV_PREALLOC=1). Without it the K/V grows through virtual memory with no copy, and the context is set to what the card holds once the drafter is loaded.\n"
-                   "  --serve --native PATH [--vision VISION] [--vision-reader auto|gpu|cpu] [--vision-idle-s N] [--dspark PATH] [--max-context N] [--parallel 1..64] [--gpu N] [--gpus 1..4] [--layer-split auto|K1,K2,...] [--kv auto|fp16|fp8|k8v8|k8v4] [--kv-offload auto|on|off] [--kv-prealloc] [--draft auto|dspark|off]\n",
+                   "  --serve --native PATH [--vision VISION] [--vision-reader auto|gpu|cpu] [--vision-idle-s N] [--dspark PATH] [--max-context N] [--chunk N] [--parallel 1..64] [--gpu N] [--gpus 1..4] [--layer-split auto|K1,K2,...] [--kv auto|fp16|fp8|k8v8|k8v4|kvq] [--kv-offload auto|on|off] [--kv-prealloc] [--draft auto|dspark|off]\n",
                    INKLING_VERSION);
             return 0;
         } else {

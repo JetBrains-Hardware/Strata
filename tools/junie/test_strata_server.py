@@ -443,6 +443,7 @@ class TestInklingConfigSynthesis(unittest.TestCase):
     def test_inkling_kv_mappings(self):
         expected = {
             "auto": "auto",
+            "kvq": "kvq",
             "fp16": "fp16",
             "f16": "fp16",
             "bf16": "fp16",
@@ -491,6 +492,53 @@ class TestInklingConfigSynthesis(unittest.TestCase):
             cfg3 = self._run_print_config(["--bin-dir", str(bin_dir), "--model", str(model), "--drafting", "off"])
             self.assertEqual(cfg3["drafting"], "off")
             self.assertEqual(cfg3["args"][cfg3["args"].index("--draft") + 1], "off")
+
+    def test_inkling_explicit_kvq_and_tuning_flags(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bin_dir = _make_bin_dir(root)
+            model = _write_minimal_gguf(root / "Inkling-2-Mini.gguf", {"general.architecture": "inkling2_loop"})
+            cfg = self._run_print_config(
+                [
+                    "--bin-dir", str(bin_dir),
+                    "--model", str(model),
+                    "--kv-cache", "kvq",
+                    "--chunk", "2048",
+                    "--vram-reserve-mib", "1024",
+                    "--kvq-rcap", "8192",
+                    "--kvq-lead2", "off",
+                    "--kvq-score-m", "4",
+                    "--kvq-phase-sep", "off",
+                    "--kvq-exact", "on",
+                    "--kvq-prof", "on",
+                    "--dspark-kv-cap", "8192",
+                    "--emulate-vram-mib", "16303",
+                ]
+            )
+            args = cfg["args"]
+            for flag, val in (
+                ("--kv", "kvq"),
+                ("--chunk", "2048"),
+                ("--vram-reserve-mib", "1024"),
+                ("--kvq-rcap", "8192"),
+                ("--kvq-lead2", "off"),
+                ("--kvq-score-m", "4"),
+                ("--kvq-phase-sep", "off"),
+                ("--kvq-exact", "on"),
+                ("--kvq-prof", "on"),
+                ("--dspark-kv-cap", "8192"),
+                ("--emulate-vram-mib", "16303"),
+            ):
+                self.assertIn(flag, args)
+                self.assertEqual(args[args.index(flag) + 1], val)
+
+            # Qwen4-only flags must be rejected cleanly on Inkling
+            with self.assertRaises(strata_server.ConfigError):
+                strata_server.build_inkling_config(
+                    strata_server.build_parser().parse_args(["--model", str(model), "--kv-resident", "16384"]),
+                    strata_server.DetectedModel(family="inkling", model_path=model),
+                    strata_server.resolve_layout(bin_dir=bin_dir),
+                )
 
             # Explicit --draft-model pointing to dspark GGUF
             dspark = _touch(root / "dspark-Inkling-2-Mini-Q8_0.gguf", b"dspark")
@@ -657,6 +705,46 @@ class TestQwen4ConfigSynthesis(unittest.TestCase):
             self.assertEqual(strata_server.map_kv_cache(raw, "qwen4"), mapped, raw)
         with self.assertRaises(strata_server.ConfigError):
             strata_server.map_kv_cache("bogus", "qwen4")
+
+    def test_qwen4_explicit_kv_stream_and_early_pf_flags(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bin_dir = _make_bin_dir(root)
+            bundle = _make_qwen4_bundle(root)
+            cfg = self._run_print_config(
+                [
+                    "--bin-dir", str(bin_dir),
+                    "--model", str(bundle),
+                    "--vram-reserve-mib", "16735",
+                    "--kv-resident", "16384",
+                    "--kv-early-pf", "on",
+                    "--kv-early-lead", "2",
+                    "--kv-early-max-miss", "1024",
+                    "--kv-early-rows", "2",
+                    "--kv-early-hc", "off",
+                ]
+            )
+            args = cfg["args"]
+            for flag, val in (
+                ("--vram-reserve-mib", "16735"),
+                ("--kv-resident", "16384"),
+                ("--kv-early-pf", "on"),
+                ("--kv-early-lead", "2"),
+                ("--kv-early-max-miss", "1024"),
+                ("--kv-early-rows", "2"),
+                ("--kv-early-hc", "off"),
+            ):
+                self.assertIn(flag, args)
+                self.assertEqual(args[args.index(flag) + 1], val)
+            self.assertEqual(args.count("--vram-reserve-mib"), 1)
+
+            # Inkling-only flags must be rejected cleanly on Qwen4
+            with self.assertRaises(strata_server.ConfigError):
+                strata_server.build_qwen4_config(
+                    strata_server.build_parser().parse_args(["--model", str(bundle), "--kvq-rcap", "4096"]),
+                    strata_server.DetectedModel(family="qwen4", model_path=bundle, bundle_dir=bundle),
+                    strata_server.resolve_layout(bin_dir=bin_dir),
+                )
 
     def test_qwen4_missing_ple_errors_clearly(self):
         with tempfile.TemporaryDirectory() as td:

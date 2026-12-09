@@ -848,6 +848,11 @@ struct Options {
     std::string kv = "fp16";           ///< plan v0.3 P7: KV storage, fp16 (default) or int8 (half the VRAM)
     bool kv_given = false;             ///< --kv was on the command line (the Metal build says what its int8-only KV does with another value)
     int64_t kv_resident = 0;           ///< KV streaming: resident cells per QSA layer (0: all in VRAM)
+    int kv_early_pf = -1;              ///< early speculative KV prefetch override (-1: default/env, 0: off, 1: on)
+    int kv_early_lead = -1;            ///< early KV prefetch lead layers (-1: default/env, 1..qsa_interval-1)
+    int64_t kv_early_max_miss = -1;    ///< early KV prefetch max missed blocks/slots (-1: default/env, >=0)
+    int kv_early_rows = -1;            ///< early KV prefetch verify row cap (-1: default/env, 0: all rows)
+    int kv_early_hc = -1;              ///< early KV prefetch target hc_attn read (-1: default/env, 0: off, 1: on)
     bool kv_grow = false;              ///< the elastic K/V (--kv-grow, STRATA_KV_GROW=1; kvg_ensure)
     std::string dump_residual;
     /// The head input, `bb.mixed`.  It exists so the head can be SPLIT: steps 1-4 (the per-stream norm, the two
@@ -1280,9 +1285,19 @@ void usage() {
 #endif
                  "  --kv k8v4            hybrid: INT8 K (exact attention scores) + rotated Q4_0 V, 816 B/cell\n"
                  "                       (vs int8's 1,056); streams with --kv-resident too\n"
-                 "  --kv-resident N      KV streaming: keep N cells of each QSA layer in VRAM (min 20480) and the\n"
+                 "  --kv-resident N      KV streaming: keep N cells of each QSA layer in VRAM (min 4096) and the\n"
                  "                       whole K/V in pinned RAM; the freed VRAM goes to expert slots. 0 (default):\n"
                  "                       all of it in VRAM. A context of N cells or fewer is not streamed\n"
+                 "  --kv-early-pf on|off early speculative KV prefetch on streamed QSA layers (default on when\n"
+                 "                       --kv-resident is active; STRATA_KV_EARLY_PF=1|0)\n"
+                 "  --kv-early-lead N    layers ahead of each QSA layer to run speculative indexer + prefetch\n"
+                 "                       (default 1, range 1..3; STRATA_KV_EARLY_LEAD=N)\n"
+                 "  --kv-early-max-miss N max KV blocks/slots to prefetch per QSA call (default 512, clamped to\n"
+                 "                       <= n_slots/2; 0 = up to n_slots/2; STRATA_KV_EARLY_MAX_MISS=N)\n"
+                 "  --kv-early-rows N    verify rows scored/prefetched per step (default 0 = all rows; N > 0 caps;\n"
+                 "                       STRATA_KV_EARLY_ROWS=N)\n"
+                 "  --kv-early-hc on|off apply target QSA layer hc_attn read-only before speculative indexer\n"
+                 "                       (default on; STRATA_KV_EARLY_HC=1|0)\n"
                  "  --kv-grow            the K/V takes VRAM only for the cells the requests reach and the expert\n"
                  "                       cache holds the rest, giving slots back as the context grows (one GPU, with\n"
                  "                       --expert-profile; STRATA_KV_GROW=1/0 also). Default: the whole --max-context\n"
@@ -4110,6 +4125,21 @@ int main(int argc, char** argv) {
         else if (a == "--ple-sync-submit") o.ple_sync_submit = true;
         else if (a == "--kv") { o.kv = next("--kv"); o.kv_given = true; }
         else if (a == "--kv-resident") o.kv_resident = std::atoll(next("--kv-resident"));
+        else if (a == "--kv-early-pf") {
+            const std::string v = next("--kv-early-pf");
+            if (v == "on" || v == "1" || v == "true") o.kv_early_pf = 1;
+            else if (v == "off" || v == "0" || v == "false") o.kv_early_pf = 0;
+            else { std::fprintf(stderr, "strata generate: --kv-early-pf expects on|off|1|0, got '%s'\n", v.c_str()); return 2; }
+        }
+        else if (a == "--kv-early-lead") o.kv_early_lead = std::atoi(next("--kv-early-lead"));
+        else if (a == "--kv-early-max-miss") o.kv_early_max_miss = std::atoll(next("--kv-early-max-miss"));
+        else if (a == "--kv-early-rows") o.kv_early_rows = std::atoi(next("--kv-early-rows"));
+        else if (a == "--kv-early-hc") {
+            const std::string v = next("--kv-early-hc");
+            if (v == "on" || v == "1" || v == "true") o.kv_early_hc = 1;
+            else if (v == "off" || v == "0" || v == "false") o.kv_early_hc = 0;
+            else { std::fprintf(stderr, "strata generate: --kv-early-hc expects on|off|1|0, got '%s'\n", v.c_str()); return 2; }
+        }
         else if (a == "--kv-grow") o.kv_grow = true;
         else if (a == "--no-kv-grow") o.kv_grow = false;
         else if (a == "--stream-token") o.stream_token = true;
@@ -5455,6 +5485,26 @@ int main(int argc, char** argv) {
         return 2;
     }
     strata::core::qsa_set_kv_resident(o.kv_resident);
+    {
+        auto set_env_kv = [](const char* k, const std::string& v) {
+#ifdef _WIN32
+            _putenv_s(k, v.c_str());
+#else
+            setenv(k, v.c_str(), 1);
+#endif
+        };
+        if (o.kv_early_pf >= 0) set_env_kv("STRATA_KV_EARLY_PF", o.kv_early_pf ? "1" : "0");
+        if (o.kv_early_lead >= 0) {
+            if (o.kv_early_lead < 1) {
+                std::fprintf(stderr, "strata generate: --kv-early-lead must be >= 1\n");
+                return 2;
+            }
+            set_env_kv("STRATA_KV_EARLY_LEAD", std::to_string(o.kv_early_lead));
+        }
+        if (o.kv_early_max_miss >= 0) set_env_kv("STRATA_KV_EARLY_MAX_MISS", std::to_string(o.kv_early_max_miss));
+        if (o.kv_early_rows >= 0) set_env_kv("STRATA_KV_EARLY_ROWS", std::to_string(o.kv_early_rows));
+        if (o.kv_early_hc >= 0) set_env_kv("STRATA_KV_EARLY_HC", o.kv_early_hc ? "1" : "0");
+    }
     // Prompt lookup (the suffix drafter, on by default): the MTP keeps its --spec windows and a lookup window may be
     // up to 2 tokens longer; the draft policy (strata/spec/draft_policy.hpp) takes one only where it pays. Code
     // edits +6-11%, ordinary text unchanged (bench/results/2026-09-27-spec). --suffix-draft 0 turns it off.
