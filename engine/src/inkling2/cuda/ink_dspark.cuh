@@ -207,11 +207,13 @@ __global__ void __launch_bounds__(128) k_dspark_block_attn(
 __global__ void __launch_bounds__(256) k_dspark_fill_mask(
     const float* __restrict__ mask_e,
     float* __restrict__ dst_cur,
-    int B) {
+    int B,
+    int mask_rows = 1) {
     const int s = blockIdx.x + 1;
     if (s >= B) return;
     const int tid = threadIdx.x;
-    const float4* src4 = reinterpret_cast<const float4*>(mask_e);
+    const int mr = ((s - 1) < mask_rows) ? (s - 1) : 0;
+    const float4* src4 = reinterpret_cast<const float4*>(mask_e + (size_t)mr * kInkHidden);
     float4* dst4 = reinterpret_cast<float4*>(dst_cur + (size_t)s * kInkHidden);
     for (int i = tid; i < (kInkHidden / 4); i += 256) dst4[i] = src4[i];
 }
@@ -579,7 +581,8 @@ __global__ void __launch_bounds__(256) k_dspark_markov_prep(
     const int32_t* __restrict__ apos_ptr, // [1]
     int frnn_cap,
     const uint8_t* __restrict__ mw1_raw, int mw1_fmt,
-    float* __restrict__ joint_out) {      // [5120]
+    float* __restrict__ joint_out,        // [5120]
+    int mw1_rows = kInkVocabPad) {
     constexpr int R = kInkMarkovRank;
     const int tid = threadIdx.x;
     const int32_t pt = *prev_tok_ptr;
@@ -589,11 +592,13 @@ __global__ void __launch_bounds__(256) k_dspark_markov_prep(
 
     joint_out[tid] = state[tid];
     float mv = 0.0f;
-    if (mw1_fmt == FMT_BF16) mv = bf16_to_f32(reinterpret_cast<const uint16_t*>(mw1_raw)[(size_t)pt * R + tid]);
-    else if (mw1_fmt == FMT_F32) mv = reinterpret_cast<const float*>(mw1_raw)[(size_t)pt * R + tid];
-    else {
-        const float sc = reinterpret_cast<const float*>(mw1_raw)[pt];
-        mv = (float)reinterpret_cast<const int8_t*>(mw1_raw + (size_t)kInkVocabPad * 4)[(size_t)pt * R + tid] * sc;
+    if (pt >= 0 && pt < mw1_rows) {
+        if (mw1_fmt == FMT_BF16) mv = bf16_to_f32(reinterpret_cast<const uint16_t*>(mw1_raw)[(size_t)pt * R + tid]);
+        else if (mw1_fmt == FMT_F32) mv = reinterpret_cast<const float*>(mw1_raw)[(size_t)pt * R + tid];
+        else {
+            const float sc = reinterpret_cast<const float*>(mw1_raw)[pt];
+            mv = (float)reinterpret_cast<const int8_t*>(mw1_raw + (size_t)mw1_rows * 4)[(size_t)pt * R + tid] * sc;
+        }
     }
     joint_out[R + tid] = mv;
     for (int d = tid; d < kInkHidden; d += 256) {
@@ -762,7 +767,8 @@ __global__ void __launch_bounds__(256) k_dspark_markov_prep_batch(
     int frnn_cap,
     const uint8_t* __restrict__ mw1_raw, int mw1_fmt,
     float* __restrict__ joint_out,         // [nw, 5120]
-    int nw) {
+    int nw,
+    int mw1_rows = kInkVocabPad) {
     constexpr int R = kInkMarkovRank;
     constexpr int J = 2 * R + 2 * kInkHidden;
     const int b = blockIdx.x;
@@ -776,16 +782,90 @@ __global__ void __launch_bounds__(256) k_dspark_markov_prep_batch(
 
     jo[tid] = states[(size_t)b * R + tid];
     float mv = 0.0f;
-    if (mw1_fmt == FMT_BF16) mv = bf16_to_f32(reinterpret_cast<const uint16_t*>(mw1_raw)[(size_t)pt * R + tid]);
-    else if (mw1_fmt == FMT_F32) mv = reinterpret_cast<const float*>(mw1_raw)[(size_t)pt * R + tid];
-    else {
-        const float sc = reinterpret_cast<const float*>(mw1_raw)[pt];
-        mv = (float)reinterpret_cast<const int8_t*>(mw1_raw + (size_t)kInkVocabPad * 4)[(size_t)pt * R + tid] * sc;
+    if (pt >= 0 && pt < mw1_rows) {
+        if (mw1_fmt == FMT_BF16) mv = bf16_to_f32(reinterpret_cast<const uint16_t*>(mw1_raw)[(size_t)pt * R + tid]);
+        else if (mw1_fmt == FMT_F32) mv = reinterpret_cast<const float*>(mw1_raw)[(size_t)pt * R + tid];
+        else {
+            const float sc = reinterpret_cast<const float*>(mw1_raw)[pt];
+            mv = (float)reinterpret_cast<const int8_t*>(mw1_raw + (size_t)mw1_rows * 4)[(size_t)pt * R + tid] * sc;
+        }
     }
     jo[R + tid] = mv;
     for (int d = tid; d < kInkHidden; d += 256) {
         jo[2 * R + d]              = hidden[d];
         jo[2 * R + kInkHidden + d] = ctx[d];
+    }
+}
+
+// Mainline DSpark (markov_w2 + bias) direct-logit candidate scorer across nw <= 4 beams (~3 us/step!)
+// Grid: (K_cand + 7) / 8, Block: 256 (8 warps = 1 warp per candidate row, rank R = 256 -> 8 dims/lane)
+__global__ void __launch_bounds__(256) k_dspark_score_cand_w2_batch(
+    const uint8_t* __restrict__ w2_raw,     // [w2_rows, 256] Q8ROW / BF16 / F32
+    int w2_fmt, int w2_rows,
+    const float*   __restrict__ w2_bias,    // [w2_rows] F32 (nullable)
+    const float*   __restrict__ lat,        // [nw, 256] F32
+    const int32_t* __restrict__ cand_ids,   // [K_cand]
+    const float*   __restrict__ cand_base,  // [K_cand] F32
+    int K_cand, int nw,
+    float*         __restrict__ cand_scores) { // [nw, K_cand]
+    constexpr int R = kInkMarkovRank; // 256
+    __shared__ float s_lat[kInkMaxBeam][R];
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    for (int b = 0; b < nw; ++b) {
+        s_lat[b][tid] = lat[(size_t)b * R + tid];
+    }
+    __syncthreads();
+
+    const int k = blockIdx.x * 8 + warp;
+    if (k >= K_cand) return;
+    const int32_t row = cand_ids[k];
+    float acc[kInkMaxBeam] = {};
+    if (row >= 0 && row < w2_rows) {
+        const int d0 = lane * 8;
+        float wv[8];
+        if (w2_fmt == FMT_Q8ROW) {
+            const float sc = reinterpret_cast<const float*>(w2_raw)[row];
+            const int8_t* qr = reinterpret_cast<const int8_t*>(w2_raw + (size_t)w2_rows * 4) + (size_t)row * R + d0;
+            const uint2 u = *reinterpret_cast<const uint2*>(qr);
+            wv[0] = (float)(int8_t)(u.x)       * sc; wv[1] = (float)(int8_t)(u.x >> 8)  * sc;
+            wv[2] = (float)(int8_t)(u.x >> 16) * sc; wv[3] = (float)(int8_t)(u.x >> 24) * sc;
+            wv[4] = (float)(int8_t)(u.y)       * sc; wv[5] = (float)(int8_t)(u.y >> 8)  * sc;
+            wv[6] = (float)(int8_t)(u.y >> 16) * sc; wv[7] = (float)(int8_t)(u.y >> 24) * sc;
+        } else if (w2_fmt == FMT_BF16) {
+            const uint4 u = *reinterpret_cast<const uint4*>(reinterpret_cast<const uint16_t*>(w2_raw) + (size_t)row * R + d0);
+            const float2 f0 = bf16x2_to_f32x2(u.x), f1 = bf16x2_to_f32x2(u.y);
+            const float2 f2 = bf16x2_to_f32x2(u.z), f3 = bf16x2_to_f32x2(u.w);
+            wv[0] = f0.x; wv[1] = f0.y; wv[2] = f1.x; wv[3] = f1.y;
+            wv[4] = f2.x; wv[5] = f2.y; wv[6] = f3.x; wv[7] = f3.y;
+        } else {
+            const float* fp = reinterpret_cast<const float*>(w2_raw) + (size_t)row * R + d0;
+            const float4 f0 = *reinterpret_cast<const float4*>(fp);
+            const float4 f1 = *reinterpret_cast<const float4*>(fp + 4);
+            wv[0] = f0.x; wv[1] = f0.y; wv[2] = f0.z; wv[3] = f0.w;
+            wv[4] = f1.x; wv[5] = f1.y; wv[6] = f1.z; wv[7] = f1.w;
+        }
+#pragma unroll
+        for (int b = 0; b < kInkMaxBeam; ++b) {
+            if (b < nw) {
+                const float4 x0 = *reinterpret_cast<const float4*>(&s_lat[b][d0]);
+                const float4 x1 = *reinterpret_cast<const float4*>(&s_lat[b][d0 + 4]);
+                acc[b] = wv[0] * x0.x + wv[1] * x0.y + wv[2] * x0.z + wv[3] * x0.w
+                       + wv[4] * x1.x + wv[5] * x1.y + wv[6] * x1.z + wv[7] * x1.w;
+            }
+        }
+    }
+    const float bv = (cand_base ? cand_base[k] : 0.0f) + ((w2_bias && row >= 0 && row < w2_rows) ? w2_bias[row] : 0.0f);
+#pragma unroll
+    for (int b = 0; b < kInkMaxBeam; ++b) {
+        if (b < nw) {
+            const float s = warp_sum(acc[b]);
+            if (lane == 0) {
+                cand_scores[(size_t)b * K_cand + k] = kInkSoftcap * tanhf((bv + s) * (1.0f / kInkSoftcap));
+            }
+        }
     }
 }
 
@@ -1100,6 +1180,9 @@ struct InkDSpark {
     int last_deepest_node = 0;
     float last_deepest_logp = -1e30f;
     int K_cand = 256;  // reduced-vocab L2-cached candidate pool for Markov RNN
+    bool has_markov_w2 = false; // true for mainline dflash GGUFs (markov_w2 + bias instead of hidden_out)
+    bool has_tok_norm  = false; // true when dspark.token_embd_norm.weight is present
+    int  mask_embed_rows = 1;   // 1 for old layout, 7 for mainline per-slot mask_embd
 
     // Context KV cache for 3 DSpark layers (layers 0 & 2 = compact SWA-1025 rings; layer 1 = elastic global or capped ring!) + compact f_rnn ring!
     int ctx_cap[3] = {0, 0, 0};
@@ -1502,10 +1585,16 @@ struct InkDSpark {
             if (cache_is_fp16 || m.tinfo(p + ".mlp.down_proj.weight").fmt != FMT_BF16)    tot_elems += (size_t)kInkHidden * kInkDsparkInter;
         }
         // Also pre-pack Markov RNN projections (~9 MB) so SQ-10/SQ-15 never dequantize them 7x/draft!
+        has_markov_w2 = (m.tinfo("dspark.markov_head.markov_w2.weight").bytes > 0);
+        has_tok_norm  = (m.tinfo("dspark.token_embd_norm.weight").bytes > 0);
+        {
+            const auto& ti_me = m.tinfo("dspark.mask_embed");
+            mask_embed_rows = (ti_me.shape.size() >= 2 && ti_me.shape[0] > 0) ? (int)ti_me.shape[0] : 1;
+        }
         const std::string rn_w = "dspark.markov_head.rnn_proj.weight";
         const std::string ho_w = "dspark.markov_head.hidden_out.weight";
         const bool pack_rn = (cache_is_fp16 || m.tinfo(rn_w).fmt != FMT_BF16);
-        const bool pack_ho = (cache_is_fp16 || m.tinfo(ho_w).fmt != FMT_BF16);
+        const bool pack_ho = !has_markov_w2 && (cache_is_fp16 || m.tinfo(ho_w).fmt != FMT_BF16);
         if (pack_rn) tot_elems += (size_t)m.tinfo(rn_w).rows() * m.tinfo(rn_w).cols();
         if (pack_ho) tot_elems += (size_t)m.tinfo(ho_w).rows() * m.tinfo(ho_w).cols();
         const size_t bf16_guard = ink_rtx5060ti_cfg(m.primary_gpu).pack ? (32ull << 20) : (768ull << 20);
@@ -2160,12 +2249,12 @@ struct InkDSpark {
     void emit_dspark_backbone() {
         const int B = kInkDsparkBlock;  // 8
         const auto& ei = m.tinfo("model.llm.embed.weight");
+        const float* emb_nw = (const float*)m.trunk_ptr(has_tok_norm ? "dspark.token_embd_norm.weight" : "model.llm.embed_norm.weight");
         k_ink_embed_norm<<<1, 256, 0, r.st>>>(
-            m.embed_ptr(), ei.fmt,
-            (const float*)m.trunk_ptr("model.llm.embed_norm.weight"),
+            m.embed_ptr(), ei.fmt, emb_nw,
             d_anchor_id, nullptr, nullptr, d_cur, 1, kInkHidden);
         const float* mask_e = (const float*)m.trunk_ptr("dspark.mask_embed");
-        k_dspark_fill_mask<<<B - 1, 256, 0, r.st>>>(mask_e, d_cur, B);
+        k_dspark_fill_mask<<<B - 1, 256, 0, r.st>>>(mask_e, d_cur, B, mask_embed_rows);
 
         // 2. 3 non-causal block-attention layers (Fused QKV + Fused GU cuBLAS BF16 Tensor Cores -> < 0.85 ms total!)
         for (int il = 0; il < 3; ++il) {
@@ -2272,11 +2361,10 @@ struct InkDSpark {
     void emit_draft_block8() {
         emit_dspark_backbone();
 
-        // 4. Multi-CTA 7-step on-GPU Markov RNN loop (with pre-packed BF16 weights + dp4a_i8 candidate scoring!)
+        // 4. Multi-CTA 7-step on-GPU Markov RNN loop (supports both old hidden_out and mainline markov_w2!)
         INK_CK(cudaMemsetAsync(d_rnn_state, 0, kInkMarkovRank * 4, r.st));
         const auto& ti_mw1 = m.tinfo("dspark.markov_head.markov_w1.weight");
         const auto& ti_rpb = m.tinfo("dspark.markov_head.rnn_proj.bias");
-        const auto& ti_hob = m.tinfo("dspark.markov_head.hidden_out.bias");
         const auto& ti_un  = m.tinfo("model.llm.unembed.weight");
         const bool use_dp4a_cand = (m.unembed_screen.ready && (m.sm_cc == 61 || m.sm_cc >= 75));
 
@@ -2285,23 +2373,34 @@ struct InkDSpark {
             const float* hs = d_cur + (size_t)(s + 1) * kInkHidden;
             k_dspark_markov_prep<<<1, 256, 0, r.st>>>(
                 prev_ptr, d_rnn_state, hs, d_f_rnn, d_apos, frnn_cap,
-                m.d_trunk + ti_mw1.off, ti_mw1.fmt, d_rnn_joint);
+                m.d_trunk + ti_mw1.off, ti_mw1.fmt, d_rnn_joint, (int)ti_mw1.rows());
             dspark_linear_b8("dspark.markov_head.rnn_proj.weight", d_rnn_joint, d_rnn_proj, 1);
             k_dspark_markov_gru_upd<<<1, 256, 0, r.st>>>(
                 d_rnn_proj, (const float*)(m.d_trunk + ti_rpb.off), d_rnn_state, d_rnn_lat);
-            dspark_linear_b8("dspark.markov_head.hidden_out.weight", d_rnn_lat, d_corr, 1);
-            k_dspark_add_bias_and_h<<<(kInkHidden + 255) / 256, 256, 0, r.st>>>(
-                d_corr, (const float*)(m.d_trunk + ti_hob.off), hs, m.unembed_screen.ready);
-            if (use_dp4a_cand) {
-                k_dspark_score_cand_dp4a_batch<<<(K_cand + 7) / 8, 256, 0, r.st>>>(
-                    m.unembed_screen.q8, m.unembed_screen.sc, d_corr,
-                    d_cand_ids + (size_t)s * K_cand, nullptr, K_cand, 1, d_cand_scores);
+            if (has_markov_w2) {
+                const auto& ti_w2 = m.tinfo("dspark.markov_head.markov_w2.weight");
+                const auto& ti_w2b = m.tinfo("dspark.markov_head.markov_w2.bias");
+                const float* w2b_ptr = (ti_w2b.bytes > 0) ? (const float*)(m.d_trunk + ti_w2b.off) : nullptr;
+                k_dspark_score_cand_w2_batch<<<(K_cand + 7) / 8, 256, 0, r.st>>>(
+                    m.d_trunk + ti_w2.off, ti_w2.fmt, (int)ti_w2.rows(), w2b_ptr,
+                    d_rnn_lat, d_cand_ids + (size_t)s * K_cand, d_cand_base + (size_t)s * K_cand,
+                    K_cand, 1, d_cand_scores);
             } else {
-                k_dspark_score_cand_eval<<<(K_cand + 7) / 8, 256, 0, r.st>>>(
-                    m.d_trunk + ti_un.off, ti_un.fmt, (int)ti_un.rows(),
-                    d_corr, d_cand_ids + (size_t)s * K_cand,
-                    m.unembed_screen.ready ? nullptr : (d_cand_base + (size_t)s * K_cand),
-                    K_cand, d_cand_scores);
+                const auto& ti_hob = m.tinfo("dspark.markov_head.hidden_out.bias");
+                dspark_linear_b8("dspark.markov_head.hidden_out.weight", d_rnn_lat, d_corr, 1);
+                k_dspark_add_bias_and_h<<<(kInkHidden + 255) / 256, 256, 0, r.st>>>(
+                    d_corr, (const float*)(m.d_trunk + ti_hob.off), hs, m.unembed_screen.ready);
+                if (use_dp4a_cand) {
+                    k_dspark_score_cand_dp4a_batch<<<(K_cand + 7) / 8, 256, 0, r.st>>>(
+                        m.unembed_screen.q8, m.unembed_screen.sc, d_corr,
+                        d_cand_ids + (size_t)s * K_cand, nullptr, K_cand, 1, d_cand_scores);
+                } else {
+                    k_dspark_score_cand_eval<<<(K_cand + 7) / 8, 256, 0, r.st>>>(
+                        m.d_trunk + ti_un.off, ti_un.fmt, (int)ti_un.rows(),
+                        d_corr, d_cand_ids + (size_t)s * K_cand,
+                        m.unembed_screen.ready ? nullptr : (d_cand_base + (size_t)s * K_cand),
+                        K_cand, d_cand_scores);
+                }
             }
             k_dspark_top2_reduce<<<1, 256, 0, r.st>>>(
                 d_cand_scores, d_cand_ids + (size_t)s * K_cand, K_cand,
@@ -2316,7 +2415,6 @@ struct InkDSpark {
 
         const auto& ti_mw1 = m.tinfo("dspark.markov_head.markov_w1.weight");
         const auto& ti_rpb = m.tinfo("dspark.markov_head.rnn_proj.bias");
-        const auto& ti_hob = m.tinfo("dspark.markov_head.hidden_out.bias");
         const auto& ti_un  = m.tinfo("model.llm.unembed.weight");
         const bool use_dp4a_cand = (m.unembed_screen.ready && (m.sm_cc == 61 || m.sm_cc >= 75));
 
@@ -2329,25 +2427,36 @@ struct InkDSpark {
             const float* hs = d_cur + (size_t)(s + 1) * kInkHidden;
             k_dspark_markov_prep_batch<<<nw, 256, 0, r.st>>>(
                 d_beam_prev_tok, d_beam_state, hs, d_f_rnn, d_apos, frnn_cap,
-                m.d_trunk + ti_mw1.off, ti_mw1.fmt, d_rnn_joint_b, nw);
+                m.d_trunk + ti_mw1.off, ti_mw1.fmt, d_rnn_joint_b, nw, (int)ti_mw1.rows());
             dspark_linear_b8("dspark.markov_head.rnn_proj.weight", d_rnn_joint_b, d_rnn_proj_b, nw);
             k_dspark_markov_gru_upd_batch<<<nw, 256, 0, r.st>>>(
                 d_rnn_proj_b, (const float*)(m.d_trunk + ti_rpb.off),
                 d_beam_state, d_beam_state_next, d_rnn_lat_b, nw);
-            dspark_linear_b8("dspark.markov_head.hidden_out.weight", d_rnn_lat_b, d_corr_b, nw);
-            k_dspark_add_bias_and_h_batch<<<dim3((kInkHidden + 255) / 256, nw), 256, 0, r.st>>>(
-                d_corr_b, (const float*)(m.d_trunk + ti_hob.off), hs, m.unembed_screen.ready, nw);
-            if (use_dp4a_cand) {
-                k_dspark_score_cand_dp4a_batch<<<(K_cand + 7) / 8, 256, 0, r.st>>>(
-                    m.unembed_screen.q8, m.unembed_screen.sc, d_corr_b,
-                    d_cand_ids + (size_t)s * K_cand, nullptr, K_cand, nw, d_cand_scores_b);
+            if (has_markov_w2) {
+                const auto& ti_w2 = m.tinfo("dspark.markov_head.markov_w2.weight");
+                const auto& ti_w2b = m.tinfo("dspark.markov_head.markov_w2.bias");
+                const float* w2b_ptr = (ti_w2b.bytes > 0) ? (const float*)(m.d_trunk + ti_w2b.off) : nullptr;
+                k_dspark_score_cand_w2_batch<<<(K_cand + 7) / 8, 256, 0, r.st>>>(
+                    m.d_trunk + ti_w2.off, ti_w2.fmt, (int)ti_w2.rows(), w2b_ptr,
+                    d_rnn_lat_b, d_cand_ids + (size_t)s * K_cand, d_cand_base + (size_t)s * K_cand,
+                    K_cand, nw, d_cand_scores_b);
             } else {
-                for (int b = 0; b < nw; ++b) {
-                    k_dspark_score_cand_eval<<<(K_cand + 7) / 8, 256, 0, r.st>>>(
-                        m.d_trunk + ti_un.off, ti_un.fmt, (int)ti_un.rows(),
-                        d_corr_b + (size_t)b * kInkHidden, d_cand_ids + (size_t)s * K_cand,
-                        m.unembed_screen.ready ? nullptr : (d_cand_base + (size_t)s * K_cand),
-                        K_cand, d_cand_scores_b + (size_t)b * K_cand);
+                const auto& ti_hob = m.tinfo("dspark.markov_head.hidden_out.bias");
+                dspark_linear_b8("dspark.markov_head.hidden_out.weight", d_rnn_lat_b, d_corr_b, nw);
+                k_dspark_add_bias_and_h_batch<<<dim3((kInkHidden + 255) / 256, nw), 256, 0, r.st>>>(
+                    d_corr_b, (const float*)(m.d_trunk + ti_hob.off), hs, m.unembed_screen.ready, nw);
+                if (use_dp4a_cand) {
+                    k_dspark_score_cand_dp4a_batch<<<(K_cand + 7) / 8, 256, 0, r.st>>>(
+                        m.unembed_screen.q8, m.unembed_screen.sc, d_corr_b,
+                        d_cand_ids + (size_t)s * K_cand, nullptr, K_cand, nw, d_cand_scores_b);
+                } else {
+                    for (int b = 0; b < nw; ++b) {
+                        k_dspark_score_cand_eval<<<(K_cand + 7) / 8, 256, 0, r.st>>>(
+                            m.d_trunk + ti_un.off, ti_un.fmt, (int)ti_un.rows(),
+                            d_corr_b + (size_t)b * kInkHidden, d_cand_ids + (size_t)s * K_cand,
+                            m.unembed_screen.ready ? nullptr : (d_cand_base + (size_t)s * K_cand),
+                            K_cand, d_cand_scores_b + (size_t)b * K_cand);
+                    }
                 }
             }
             k_dspark_beam_expand<<<1, 256, 0, r.st>>>(

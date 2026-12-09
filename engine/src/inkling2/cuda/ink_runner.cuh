@@ -8308,7 +8308,7 @@ struct InkCudaRunner {
         const auto& ui = m.tinfo("model.llm.unembed.weight");
         // Opt-in RTX 5090 fast exact FMT_Q8ROW argmax (SQ-20 unembed is in-place Q8_ROW -> 0 extra VRAM, 0.28 ms!)
         if (ui.fmt == FMT_Q8ROW && rtx5090::dspark_opt_on() && !rtx5090::exact_mode_on() &&
-            M <= screen_cap && !m.ls_active) {
+            M <= screen_cap && !m.ls_active && d_dot_hat != nullptr) {
             constexpr int kEvalK = 32;
             const bool dpol = (max_slots == 1 && ink_5090_draftpol_on(m.primary_gpu));
             const int M_gemm = (dpol && (((M + 3) & ~3) <= screen_cap)) ? ((M + 3) & ~3) : M;

@@ -18,7 +18,7 @@ namespace strata::core {
 
 inline bool ink_dspark_layout_check(const std::set<std::string>& plain_names, std::string* why = nullptr) {
     static const char* const kRequired[] = {
-        "fuse_weight", "mask_embed", "markov_head.hidden_out.weight", "markov_head.hidden_out.bias", "markov_head.dflare_norm.weight",
+        "fuse_weight", "mask_embed", "markov_head.dflare_norm.weight",
         "markov_head.markov_w1.weight", "layers.0.self_attn.q_proj.weight", "layers.0.dflare_norm.weight"};
     for (const char* r : kRequired) {
         if (!plain_names.count(r)) {
@@ -28,6 +28,12 @@ inline bool ink_dspark_layout_check(const std::set<std::string>& plain_names, st
             }
             return false;
         }
+    }
+    const bool has_old_head = plain_names.count("markov_head.hidden_out.weight") && plain_names.count("markov_head.hidden_out.bias");
+    const bool has_w2_head  = plain_names.count("markov_head.markov_w2.weight") != 0;
+    if (!has_old_head && !has_w2_head) {
+        if (why) *why = "missing 'markov_head.hidden_out.weight' or 'markov_head.markov_w2.weight'";
+        return false;
     }
     return true;
 }

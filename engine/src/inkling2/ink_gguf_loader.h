@@ -925,18 +925,32 @@ struct GgufAdapter {
                     err = std::string("dspark GGUF open: ") + e.what();
                     return false;
                 }
-                // Map all 54 tensors from Unsloth/llama.cpp dspark-*.gguf (dflash arch) to canonical DSpark names
+                // Map all tensors from Unsloth/llama.cpp dspark-*.gguf (both old 54-tensor and mainline ctx_mix/markov_w2 58-tensor layouts!)
                 auto map_dspark_name = [](const std::string& n) -> std::string { return strata::core::ink_dspark_plain_from_gguf(n); };
+                float ctx_mix_rows[4][4] = {};
+                int   ctx_mix_mask = 0;
                 for (size_t si = 0; si < dspark_gguf->size(); ++si) {
                     for (const auto& t : dspark_gguf->shard(si).tensors()) {
                         std::vector<float> v;
                         if (!read_tensor_f32(*dspark_gguf, t.name, v, err)) return false;
+                        // Mainline dflash layout splits fuse_weight[4,4] into 4 pre-softmaxed ctx_mix[4] vectors;
+                        // convert back to log-logits so softmax(fuse_weight[row]) reproduces ctx_mix[row] exactly!
+                        int mix_row = -1;
+                        if (t.name == "blk.0.ctx_mix.weight") mix_row = 0;
+                        else if (t.name == "blk.1.ctx_mix.weight") mix_row = 1;
+                        else if (t.name == "blk.2.ctx_mix.weight") mix_row = 2;
+                        else if (t.name == "markov_ctx_mix.weight") mix_row = 3;
+                        if (mix_row >= 0 && v.size() == 4) {
+                            for (int j = 0; j < 4; ++j) ctx_mix_rows[mix_row][j] = std::log(std::max(v[j], 1e-30f));
+                            ctx_mix_mask |= (1 << mix_row);
+                            continue;
+                        }
                         std::string cn = map_dspark_name(t.name);
                         std::vector<int64_t> sh;
                         for (auto it = t.shape.rbegin(); it != t.shape.rend(); ++it) sh.push_back(static_cast<int64_t>(*it));
                         size_t off = align64(sec1_arena.size());
                         size_t nb = v.size() * sizeof(uint16_t);
-                        bool keep_f32 = (sh.size() <= 1 || cn == "fuse_weight" || cn.find("norm") != std::string::npos || cn.find("bias") != std::string::npos);
+                        bool keep_f32 = (sh.size() <= 1 || cn == "fuse_weight" || cn == "mask_embed" || cn.find("norm") != std::string::npos || cn.find("bias") != std::string::npos);
                         TInfoT ti;
                         // Backends ask for "dspark.<name>" (#6762, #6784, #6717): the drafter GGUF carries plain names.
                         ti.name = strata::core::ink_dspark_name(cn);
@@ -983,6 +997,19 @@ struct GgufAdapter {
                         ti.bytes = nb;
                         m.dspark_tensors[ti.name] = std::move(ti);
                     }
+                }
+                if (ctx_mix_mask == 0xF && !m.dspark_tensors.count("dspark.fuse_weight")) {
+                    size_t off = align64(sec1_arena.size());
+                    size_t nb = 16 * sizeof(float);
+                    sec1_arena.resize(off + nb, 0);
+                    std::memcpy(sec1_arena.data() + off, ctx_mix_rows, nb);
+                    TInfoT ti;
+                    ti.name = "dspark.fuse_weight";
+                    ti.shape = {4, 4};
+                    ti.off = off;
+                    ti.bytes = nb;
+                    ti.fmt = 101;
+                    m.dspark_tensors[ti.name] = std::move(ti);
                 }
                 m.dspark.present = !m.dspark_tensors.empty();
             }

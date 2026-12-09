@@ -29,10 +29,13 @@ inline std::string ink_dspark_plain_from_gguf(const std::string& n) {
     if (n == "dspark_fuse.weight" || n == "dspark.fuse_weight" || n == "fuse_weight") return "fuse_weight";
     if (n == "mask_embd.weight" || n == "dspark.mask_embed" || n == "mask_embed") return "mask_embed";
     if (n == "output_norm.weight" || n == "dspark.output_norm.weight" || n == "norm.weight") return "norm.weight";
-    if (n == "dspark_norm.weight") return "markov_head.dflare_norm.weight";
+    if (n == "dspark_norm.weight" || n == "markov_ctx_norm.weight") return "markov_head.dflare_norm.weight";
     if (n == "dspark_hidden_out.weight") return "markov_head.hidden_out.weight";
     if (n == "dspark_hidden_out.bias") return "markov_head.hidden_out.bias";
     if (n == "markov_w1.weight") return "markov_head.markov_w1.weight";
+    if (n == "markov_w2.weight") return "markov_head.markov_w2.weight";
+    if (n == "markov_w2.bias") return "markov_head.markov_w2.bias";
+    if (n == "token_embd_norm.weight") return "token_embd_norm.weight";
     if (n == "joint_proj.weight") return "markov_head.rnn_proj.weight";
     if (n == "joint_proj.bias") return "markov_head.rnn_proj.bias";
     if (n.compare(0, 4, "blk.") == 0) {
@@ -41,7 +44,7 @@ inline std::string ink_dspark_plain_from_gguf(const std::string& n) {
             const std::string idx = n.substr(4, dot - 4);
             const std::string rest = n.substr(dot + 1);
             const std::string lp = "layers." + idx + ".";
-            if (rest == "dflare_norm.weight") return lp + "dflare_norm.weight";
+            if (rest == "dflare_norm.weight" || rest == "ctx_norm.weight") return lp + "dflare_norm.weight";
             if (rest == "attn_norm.weight") return lp + "input_layernorm.weight";
             if (rest == "ffn_norm.weight") return lp + "post_attention_layernorm.weight";
             if (rest == "ffn_down.weight") return lp + "mlp.down_proj.weight";
