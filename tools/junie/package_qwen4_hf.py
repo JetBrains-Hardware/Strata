@@ -546,7 +546,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--out",
         default=None,
         metavar="ZIP_PATH",
-        help="Output ZIP path (default: ./<model_name>.zip).",
+        help="Output ZIP path (default: <out-dir>/<model_name>.zip).",
+    )
+    ap.add_argument(
+        "--out-dir",
+        default=None,
+        metavar="DIR",
+        help="Output directory when --out is omitted (default: ./dist).",
     )
     ap.add_argument(
         "--zip-root",
@@ -703,10 +709,11 @@ def run_package(
         token=args.token,
     )
 
+    out_dir = Path(args.out_dir).resolve() if args.out_dir else (Path.cwd() / "dist").resolve()
     out_zip = (
         Path(args.out).resolve()
         if args.out
-        else (Path.cwd() / f"{resolved.model_name}.zip").resolve()
+        else (out_dir / f"{resolved.model_name}.zip").resolve()
     )
     if out_zip.exists() and not args.force and not args.dry_run:
         raise PackageError(f"Output ZIP already exists: {out_zip}. Pass --force to overwrite.")

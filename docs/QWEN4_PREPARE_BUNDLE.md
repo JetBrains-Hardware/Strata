@@ -14,30 +14,42 @@ pip install numpy regex
 
 ---
 
-## 1. Quick Start: Hugging Face Model ID to Verified ZIP
+## 1. Quick Start: One Command to `dist/<model>.zip`
 
-`tools/junie/package_qwen4_hf.py` downloads the source GGUFs from Hugging Face (with resume and LFS SHA-256 verification), runs `tools/junie/prepare_qwen4_gguf.py`, verifies the prepared bundle, and writes `<out>.zip` plus `<out>.zip.sha256`.
+Run the wrapper script at the repository root — it handles Python, `numpy`, and `regex` automatically (via `uv` if installed, otherwise a local venv in `build/prepare-venv`), downloads with resume and LFS SHA-256 verification into `build/hf-cache`, prepares and verifies the bundle, and writes `dist/<model_name>.zip` plus `dist/<model_name>.zip.sha256`.
 
-```bash
-# Directly from a Hugging Face tree URL (downloads shard 1, shard 2 / PLE, and mmproj-BF16.gguf):
-python tools/junie/package_qwen4_hf.py \
-  --hf https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/UD-Q3_K_XL \
-  --out dist/Qwen4-35B-A3B-UD-Q3_K_XL.zip \
-  --cache-dir build/hf-cache
+**Windows (PowerShell):**
 
-# Equivalent repo ID + --quant form:
-python tools/junie/package_qwen4_hf.py \
-  --hf unsloth/Qwen4-35B-A3B-GGUF --quant UD-Q3_K_XL \
-  --out dist/Qwen4-35B-A3B-UD-Q3_K_XL.zip \
-  --cache-dir build/hf-cache
+```powershell
+.\prepare-qwen-model.ps1 https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/UD-Q3_K_XL
 ```
 
-Inspect what will be downloaded and packaged without touching disk:
+**Linux / macOS:**
+
+```bash
+./prepare-qwen-model.sh https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/UD-Q3_K_XL
+```
+
+Equivalent forms (`--hf`, `--model`, or repo ID + `--quant`):
+
+```powershell
+.\prepare-qwen-model.ps1 --hf https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/UD-Q3_K_XL
+.\prepare-qwen-model.ps1 --hf unsloth/Qwen4-35B-A3B-GGUF --quant UD-Q3_K_XL
+```
+
+Preview what will be downloaded and packaged without touching disk:
+
+```powershell
+.\prepare-qwen-model.ps1 https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/UD-Q3_K_XL --dry-run
+```
+
+Under the hood, the wrappers invoke `tools/junie/package_qwen4_hf.py` (all flags below are forwarded directly):
 
 ```bash
 python tools/junie/package_qwen4_hf.py \
   --hf https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/main/UD-Q3_K_XL \
-  --dry-run
+  --out dist/Qwen4-35B-A3B-UD-Q3_K_XL.zip \
+  --cache-dir build/hf-cache
 ```
 
 Optional additions:
@@ -132,7 +144,8 @@ See [KVQ and Early KV Prefetch](KVQ_AND_EARLY_KV_PREFETCH.md) for full 12 / 16 /
 | `--hf REPO_OR_URL` | *(required)* | HF repo ID (`owner/repo`), `owner/repo/SUBDIR`, or tree/blob URL |
 | `--quant SUBDIR` | From `--hf` | Quant subdirectory inside the HF repo (e.g. `UD-Q3_K_XL`, `UD-Q4_K_XL`) |
 | `--revision REV` | URL rev or `main` | HF branch, tag, or commit |
-| `--out ZIP_PATH` | `./<model_name>.zip` | Output `.zip` path (`<out>.sha256` written beside it when `--sha256`) |
+| `--out ZIP_PATH` | `<out-dir>/<model_name>.zip` | Output `.zip` path (`<out>.sha256` written beside it when `--sha256`) |
+| `--out-dir DIR` | `./dist` | Output directory when `--out` is omitted |
 | `--zip-root DIRNAME` | `<model_name>` | Top-level directory inside the ZIP (pass `""` for flat archive root) |
 | `--cache-dir DIR` | Temp dir | Persistent cache directory for downloaded HF GGUFs (reused across runs) |
 | `--work-dir DIR` | Temp dir | Staging directory for the unpacked prepared bundle |
