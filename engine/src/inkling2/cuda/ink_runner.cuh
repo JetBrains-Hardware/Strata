@@ -5300,6 +5300,9 @@ struct InkCudaRunner {
 
         // 1. Attention-Residual Depth Mix (+ Fused Looped Pre-Attn Msg + CatRMS -> eliminates 48+72 launches!)
         prof_mark_start();
+        const bool kvq_prof_g = (!is_swa && kvq.enabled && kvq.prof.on && (M == 1 || mode == 2));
+        cudaEvent_t kvq_ev_pre = kvq_prof_g ? kvq.prof.mark_begin(st) : nullptr;
+        cudaEvent_t kvq_ev_post = nullptr;
         const float* nw_q = (const float*)m.trunk_ptr_stage(cur_stage, is_swa ? (p + ".attn_norm.weight") : (p + ".q_input_norm.weight"));
         const float* nw_k = (const float*)m.trunk_ptr_stage(cur_stage, is_swa ? (p + ".attn_norm.weight") : (p + ".k_input_norm.weight"));
         const float* nw_v = (const float*)m.trunk_ptr_stage(cur_stage, is_swa ? (p + ".attn_norm.weight") : (p + ".v_input_norm.weight"));
@@ -5964,6 +5967,7 @@ struct InkCudaRunner {
                                  p0_val, M, false, d_attn_out, nullptr, st);
             } else {
                 k_ink_rel_table<<<gr, 256, 0, st>>>(d_r, (const float*)m.trunk_ptr_stage(cur_stage, p + ".attn.rel_logits_proj.proj"), d_rel_table, M);
+                if (kvq_prof_g) kvq.prof.mark_end(kvq_ev_pre, kvq::InkKvqStore::KvqStepProf::B_GLOB_PRE, st);
                 const bool deep = (mode == 2 && d_tree_anc32 != nullptr);
                 kvq.decode_attn(
                     visit, d_q, d_rel_table, d_sinks, d_gate_attn, d_pos, p0_val, cur_max_pos, M, mode,
@@ -5972,8 +5976,11 @@ struct InkCudaRunner {
                     deep ? (int)kInkMaxTree : (int)kInkMaxTreeDepth, d_attn_out, cublas, st);
                 if (mode != 2) {
                     const int wp0 = (mode == 1) ? cur_max_pos : p0_val;
+                    cudaEvent_t ev_st = kvq_prof_g ? kvq.prof.mark_begin(st) : nullptr;
                     kvq.accum_stats(visit, d_q, d_gate_attn, wp0, M, cublas, st);
+                    if (kvq_prof_g) kvq.prof.mark_end(ev_st, kvq::InkKvqStore::KvqStepProf::B_STATS, st);
                 }
+                if (kvq_prof_g) kvq_ev_post = kvq.prof.mark_begin(st);
             }
         } else {
             const int cur_cc = m.ls_active ? m.stage_cc[cur_stage] : m.sm_cc;
@@ -6614,6 +6621,7 @@ struct InkCudaRunner {
             }
         }
         prof_mark_end(2);
+        if (kvq_prof_g) kvq.prof.mark_end(kvq_ev_post, kvq::InkKvqStore::KvqStepProf::B_GLOB_POST, st);
         dbg_hash(visit * 4 + 3, cur_moe_ws->r_logits, M, kInkExperts);
         dbg_hash(visit * 4 + 2, d_cur, M, kInkHidden);
     }
@@ -6632,17 +6640,20 @@ struct InkCudaRunner {
         stp.p[n_blocks] = d_cur;
         stp.count = n_blocks + 1;
         const float* q_res = (const float*)m.trunk_ptr("model.llm.attn_res.attn_queries." + std::to_string(ip - 1));
+        cudaEvent_t ev_eq = kvq.prof.mark_begin(st);
         k_ink_attn_res_mix<<<M, 256, 0, st>>>(stp, q_res, d_inp0, 1, M, kInkHidden, nw_q);
         linear(p + ".attn.wq_du.weight", d_inp0, d_q, M);
         const auto& ti_qc = m.tinfo(p + ".attn.q_l2_clip.scale");
         const float* p_qc = (ti_qc.bytes > 0) ? (const float*)m.trunk_ptr(p + ".attn.q_l2_clip.scale") : nullptr;
         const int qc_elems = (int)(ti_qc.bytes / 4);
         kvq::k_kvq_q_clip_tau<<<dim3(kInkHeads, M), 128, 0, st>>>(d_q, p_qc, qc_elems, d_pos, M);
+        kvq.prof.mark_end(ev_eq, kvq::InkKvqStore::KvqStepProf::B_EARLY_Q, st);
         kvq.start_async_prefetch(target_visit, d_q, M, st);
     }
 
     // 16-Segment SWA CUDA Graphs + Lead-2 Async Prefetch for KVQ decode/verify (covers all 40 SWA visits!)
     void emit_48_visits_kvq_segmented(int M, int mode, int slot0, int tree_p0, bool want_taps) {
+        kvq.prof.begin_step(M, mode, st);
         const size_t n_hid = (size_t)M * kInkHidden;
         const float* block_ptrs[8] = {};
         int n_blocks = 0;
@@ -6661,13 +6672,15 @@ struct InkCudaRunner {
         };
 
         auto run_seg = [&](int seg_id, auto&& body) {
-            if (!can_seg_graph) { body(); return; }
+            cudaEvent_t ev_s = kvq.prof.mark_begin(st);
+            if (!can_seg_graph) { body(); kvq.prof.mark_end(ev_s, kvq::InkKvqStore::KvqStepProf::B_SWA, st); return; }
             GraphKey key{M, 1000 + seg_id * 4 + mode, want_taps ? 1 : 0, (int)kv_dtype};
             for (const auto& e : kvq_seg_cache) {
                 if (e.key == key) {
                     if (cudaGraphLaunch(e.exec, st) == cudaSuccess) {
                         n_blocks = e.out_n_blocks;
                         std::memcpy(block_ptrs, e.out_block_ptrs, sizeof(block_ptrs));
+                        kvq.prof.mark_end(ev_s, kvq::InkKvqStore::KvqStepProf::B_SWA, st);
                         return;
                     }
                     cudaGetLastError();
@@ -6700,6 +6713,7 @@ struct InkCudaRunner {
                 (void)cudaGetLastError();
                 body();
             }
+            kvq.prof.mark_end(ev_s, kvq::InkKvqStore::KvqStepProf::B_SWA, st);
         };
 
         // 1. Prelude: SegA[0] = embed + v0..v2 | early_prefetch(5) | SegB[0] = v3..v4 + tap(5) | Global v5
@@ -6783,6 +6797,7 @@ struct InkCudaRunner {
         run_visit(47, 23, nullptr, M, mode, slot0, tree_p0, n_blocks, block_ptrs, false);
 
         // 4. Output Depth Mix + Output RMSNorm -> d_h_norm + tap 48
+        cudaEvent_t ev_on = kvq.prof.mark_begin(st);
         DepthStatePtrs stp{};
         for (int b = 0; b < n_blocks; ++b) stp.p[b] = block_ptrs[b];
         stp.p[n_blocks] = d_cur;
@@ -6790,6 +6805,8 @@ struct InkCudaRunner {
         k_ink_attn_res_mix<<<M, 256, 0, st>>>(stp, (const float*)m.trunk_ptr("model.llm.attn_res.output_query"), d_moe_in, 1, M, kInkHidden);
         k_ink_rms_norm<<<M, 256, 0, st>>>(d_moe_in, (const float*)m.trunk_ptr("model.llm.norm.weight"), d_h_norm, nullptr, M, kInkHidden);
         if (want_taps) INK_CK(cudaMemcpyAsync(d_taps[3], d_h_norm, n_hid * 4, cudaMemcpyDeviceToDevice, st));
+        kvq.prof.mark_end(ev_on, kvq::InkKvqStore::KvqStepProf::B_OUT_NORM, st);
+        kvq.prof.end_step(kvq.n_coarse, st);
     }
 
     void emit_48_visits(int M, int mode, int slot0, int tree_p0, bool want_taps) {

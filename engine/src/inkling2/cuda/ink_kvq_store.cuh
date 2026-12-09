@@ -17,6 +17,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <cstdio>
@@ -864,7 +865,7 @@ static __global__ void __launch_bounds__(128) k_kvq_q_clip_tau(
     qp[tid] = val * factor;
 }
 
-// Flat packed resident miss record (272 bytes, 16-byte aligned) -> 1 single H2D memcpy per visit!
+// Flat packed resident miss record (288 bytes, 16-byte aligned) -> zero-copy UVA mapped scatter + in-kernel ridx update!
 struct alignas(16) KvqMissRow {
     uint8_t k[kKvqD];
     uint8_t v[kKvqD];
@@ -872,27 +873,35 @@ struct alignas(16) KvqMissRow {
     float   vs;
     int32_t g;
     int32_t sl;
+    int32_t row;
+    int32_t _pad[3];
 };
 
-// Scatter flat packed missing rows into d_res_*[gv]
-// Grid: tot_miss, Block: 128
+// Scatter flat packed missing rows from UVA-mapped pinned host buffer into d_res_*[gv] + d_ridx[gv]
+// Grid: (tot_miss + 3) / 4, Block: 128 (4 warps/block, 1 warp/row, 16-byte coalesced uint4 PCIe loads)
 static __global__ void __launch_bounds__(128) k_kvq_scatter_res_flat(
     const KvqMissRow* __restrict__ misses,
     int tot_miss, int res_cap,
     uint8_t* __restrict__ res_k,   // [8, res_cap, 128]
     uint8_t* __restrict__ res_v,   // [8, res_cap, 128]
     float*   __restrict__ res_ks,  // [8, res_cap]
-    float*   __restrict__ res_vs) {// [8, res_cap]
-    const int i = blockIdx.x;
-    const int d = threadIdx.x;
+    float*   __restrict__ res_vs,  // [8, res_cap]
+    int32_t* __restrict__ ridx) {  // [8, res_cap]
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int i    = (int)blockIdx.x * 4 + warp;
     if (i >= tot_miss) return;
     const KvqMissRow& mr = misses[i];
     const size_t dst_h = (size_t)mr.g * res_cap + mr.sl;
-    res_k[dst_h * kKvqD + d] = mr.k[d];
-    res_v[dst_h * kKvqD + d] = mr.v[d];
-    if (d == 0) {
+    if (lane < 8) {
+        reinterpret_cast<uint4*>(res_k + dst_h * kKvqD)[lane] = reinterpret_cast<const uint4*>(mr.k)[lane];
+    } else if (lane < 16) {
+        const int j = lane - 8;
+        reinterpret_cast<uint4*>(res_v + dst_h * kKvqD)[j] = reinterpret_cast<const uint4*>(mr.v)[j];
+    } else if (lane == 16) {
         res_ks[dst_h] = mr.ks;
         res_vs[dst_h] = mr.vs;
+        ridx[dst_h]   = mr.row;
     }
 }
 
@@ -971,17 +980,57 @@ struct InkKvqStore {
         std::vector<int32_t>  slot_to_row; // [res_cap], -1 = empty
         std::vector<uint64_t> slot_age;    // [res_cap]
         std::vector<int16_t>  row_to_slot; // [max_ctx], -1 = not resident (O(1) flat lookup!)
-        int                   clock_hand = 0;
+        std::vector<int16_t>  lru_prev;    // [res_cap] doubly-linked list (head = MRU, tail = LRU)
+        std::vector<int16_t>  lru_next;    // [res_cap]
+        int16_t               lru_head = -1;
+        int16_t               lru_tail = -1;
         int                   first_free = 0;
+        int                   cap_limit  = 0;
         uint64_t              tick = 0;
 
         void reset(int cap, int ctx_cap, int n_sink = 4) {
             slot_to_row.assign(cap, -1);
             slot_age.assign(cap, 0);
             row_to_slot.assign(std::max(1, ctx_cap), (int16_t)-1);
-            clock_hand = n_sink;
+            lru_prev.assign(cap, (int16_t)-1);
+            lru_next.assign(cap, (int16_t)-1);
+            lru_head = -1;
+            lru_tail = -1;
             first_free = n_sink;
+            cap_limit = cap;
             tick = 0;
+        }
+
+        void push_front(int sl) {
+            lru_prev[sl] = -1;
+            lru_next[sl] = lru_head;
+            if (lru_head >= 0) lru_prev[lru_head] = (int16_t)sl;
+            else               lru_tail = (int16_t)sl;
+            lru_head = (int16_t)sl;
+        }
+
+        void move_to_front(int sl) {
+            if (sl == lru_head) return;
+            const int16_t p = lru_prev[sl];
+            const int16_t n = lru_next[sl];
+            if (p >= 0) lru_next[p] = n;
+            if (n >= 0) lru_prev[n] = p;
+            else        lru_tail = p;
+            push_front(sl);
+        }
+
+        int alloc_or_evict(uint64_t now) {
+            if (first_free < cap_limit) {
+                const int sl = first_free++;
+                push_front(sl);
+                return sl;
+            }
+            int cand = lru_tail;
+            while (cand >= 0 && slot_age[cand] >= now) {
+                cand = lru_prev[cand];
+            }
+            if (cand >= 0) move_to_front(cand);
+            return cand;
         }
     };
 
@@ -1057,16 +1106,15 @@ struct InkKvqStore {
     float*   d_res_vs[kNumGlobVisits] = {}; // [8, res_cap]
     int32_t* d_ridx[kNumGlobVisits]   = {}; // [8, res_cap]
 
-    // Resident gather/scatter staging (device + pinned host) + top-K output
+    // Resident gather/scatter staging (UVA-mapped double-buffered host miss buffer + device top-K output)
     uint8_t*    d_stg_res_slab = nullptr;
-    KvqMissRow* d_miss_buf = nullptr; // [8 * kPrefetchN]
     int32_t*    d_top_ids  = nullptr;
     float*      d_kvq_o    = nullptr;
     float*      d_kvq_l    = nullptr;
     uint8_t*    h_stg_res_slab = nullptr;
-    KvqMissRow* h_miss_buf = nullptr; // [8 * kPrefetchN]
+    KvqMissRow* h_miss_buf[2]     = {}; // [2][8 * kPrefetchN], UVA mapped!
+    KvqMissRow* h_miss_buf_dev[2] = {}; // GPU device pointers to h_miss_buf[2]
     int32_t*    h_top_ids  = nullptr;
-    int32_t*    h_ridx_pin = nullptr; // [8, res_cap] pinned mirror for fast H2D
 
     HeadLru lru[kNumGlobVisits][kKvqG];
     bool    sinks_loaded[kNumGlobVisits] = {};
@@ -1086,6 +1134,111 @@ struct InkKvqStore {
     int                     pf_tot_miss = 0;
     bool                    pf_pending  = false;
     int                     pf_pending_gv = -1;
+
+    // Opt-in KVQ per-op profiler (STRATA_INK_KVQ_PROF=1; works WITH CUDA graphs active!)
+    struct KvqStepProf {
+        enum Bucket {
+            B_SWA = 0, B_EARLY_Q, B_SCORE, B_GLOB_PRE, B_SCATTER,
+            B_ATTN_COARSE, B_ATTN_RES, B_ATTN_MCF, B_ATTN_TAIL,
+            B_STATS, B_GLOB_POST, B_OUT_NORM, B_COUNT
+        };
+        struct Span { cudaEvent_t a, b; int bkt; };
+        bool on = false;
+        int  steps = 0;
+        int  warmup = 16;
+        int  cur_M = 0;
+        int  cur_mode = 0;
+        double gpu_ms[B_COUNT] = {};
+        double step_gpu_ms = 0.0;
+        double step_wall_ms = 0.0;
+        double lru_wait_ms = 0.0;
+        double lru_cpu_ms = 0.0;
+        long long miss_sum = 0;
+        long long miss_calls = 0;
+        std::vector<cudaEvent_t> pool;
+        std::vector<Span> spans;
+        size_t used = 0;
+        cudaEvent_t ev_step0 = nullptr, ev_step1 = nullptr;
+        std::chrono::steady_clock::time_point t_step0;
+
+        cudaEvent_t next_ev() {
+            if (used == pool.size()) {
+                cudaEvent_t e = nullptr;
+                INK_CK(cudaEventCreate(&e));
+                pool.push_back(e);
+            }
+            return pool[used++];
+        }
+        cudaEvent_t mark_begin(cudaStream_t st) {
+            if (!on) return nullptr;
+            cudaEvent_t e = next_ev();
+            cudaEventRecord(e, st);
+            return e;
+        }
+        void mark_end(cudaEvent_t a, int bkt, cudaStream_t st) {
+            if (!on || !a) return;
+            cudaEvent_t b = next_ev();
+            cudaEventRecord(b, st);
+            spans.push_back({a, b, bkt});
+        }
+        void begin_step(int M, int mode, cudaStream_t st) {
+            if (!on) return;
+            used = 0;
+            spans.clear();
+            cur_M = M;
+            cur_mode = mode;
+            if (!ev_step0) { INK_CK(cudaEventCreate(&ev_step0)); INK_CK(cudaEventCreate(&ev_step1)); }
+            t_step0 = std::chrono::steady_clock::now();
+            cudaEventRecord(ev_step0, st);
+        }
+        void end_step(int n_coarse_now, cudaStream_t st) {
+            if (!on) return;
+            cudaEventRecord(ev_step1, st);
+            cudaStreamSynchronize(st);
+            const double wall = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_step0).count();
+            if (warmup > 0) { --warmup; return; }
+            float tot_g = 0.0f;
+            cudaEventElapsedTime(&tot_g, ev_step0, ev_step1);
+            step_gpu_ms += tot_g;
+            step_wall_ms += wall;
+            for (const auto& sp : spans) {
+                float dt = 0.0f;
+                cudaEventElapsedTime(&dt, sp.a, sp.b);
+                gpu_ms[sp.bkt] += dt;
+            }
+            if (++steps % 50 == 0) {
+                const double inv = 1.0 / (double)steps;
+                double sum_g = 0.0;
+                for (int i = 0; i < B_COUNT; ++i) sum_g += gpu_ms[i];
+                std::fprintf(stderr,
+                    "[KVQ-PROF M=%d mode=%d nc=%d / %d steps] wall=%.2fms gpu=%.2fms (gap=%.2f) | "
+                    "swa=%.2f earlyQ=%.2f score=%.2f gPre=%.2f scat=%.2f | "
+                    "aCoarse=%.2f aRes=%.2f aMCF=%.2f aTail=%.2f stats=%.2f gPost=%.2f out=%.2f | "
+                    "lruWait=%.2fms lruCPU=%.2fms miss=%.1f/visit\n",
+                    cur_M, cur_mode, n_coarse_now, steps,
+                    step_wall_ms * inv, step_gpu_ms * inv, (step_wall_ms - sum_g) * inv,
+                    gpu_ms[B_SWA] * inv, gpu_ms[B_EARLY_Q] * inv, gpu_ms[B_SCORE] * inv,
+                    gpu_ms[B_GLOB_PRE] * inv, gpu_ms[B_SCATTER] * inv,
+                    gpu_ms[B_ATTN_COARSE] * inv, gpu_ms[B_ATTN_RES] * inv, gpu_ms[B_ATTN_MCF] * inv,
+                    gpu_ms[B_ATTN_TAIL] * inv, gpu_ms[B_STATS] * inv, gpu_ms[B_GLOB_POST] * inv,
+                    gpu_ms[B_OUT_NORM] * inv,
+                    lru_wait_ms * inv, lru_cpu_ms * inv,
+                    (miss_calls > 0) ? ((double)miss_sum / (double)miss_calls) : 0.0);
+                std::memset(gpu_ms, 0, sizeof(gpu_ms));
+                step_gpu_ms = step_wall_ms = lru_wait_ms = lru_cpu_ms = 0.0;
+                miss_sum = miss_calls = 0;
+                steps = 0;
+            }
+        }
+        void destroy() {
+            for (auto e : pool) if (e) cudaEventDestroy(e);
+            pool.clear();
+            spans.clear();
+            if (ev_step0) { cudaEventDestroy(ev_step0); ev_step0 = nullptr; }
+            if (ev_step1) { cudaEventDestroy(ev_step1); ev_step1 = nullptr; }
+        }
+    };
+    KvqStepProf prof;
 
     // GPU trailing exact FP8 ring (single slab)
     uint8_t* d_ring_slab = nullptr;
@@ -1248,26 +1401,26 @@ struct InkKvqStore {
         d_dec_pl = reinterpret_cast<float*>(d_ws_slab + off); off += dec_m_b;
         d_dec_po = reinterpret_cast<float*>(d_ws_slab + off); off += dec_o_b;
 
-        // 5. Small decode staging buffers (~2.5 MiB GPU + ~2.5 MiB pinned host)
+        // 5. Small decode staging buffers (~0.4 MiB GPU + ~4.6 MiB UVA-mapped pinned host)
         const size_t miss_b = align256((size_t)kKvqG * kPrefetchN * sizeof(KvqMissRow));
         const size_t top_b  = align256((size_t)kKvqG * kPrefetchN * sizeof(int32_t));
         const size_t ko_b   = align256((size_t)32 * kKvqHeads * kKvqD * sizeof(float));
         const size_t kl_b   = align256((size_t)32 * kKvqHeads * sizeof(float));
-        const size_t dstg_tot = miss_b + top_b + ko_b + kl_b;
+        const size_t dstg_tot = top_b + ko_b + kl_b;
         INK_CK(cudaMalloc(&d_stg_res_slab, dstg_tot));
         off = 0;
-        d_miss_buf = reinterpret_cast<KvqMissRow*>(d_stg_res_slab + off); off += miss_b;
         d_top_ids  = reinterpret_cast<int32_t*>(d_stg_res_slab + off);    off += top_b;
         d_kvq_o    = reinterpret_cast<float*>(d_stg_res_slab + off);      off += ko_b;
         d_kvq_l    = reinterpret_cast<float*>(d_stg_res_slab + off);      off += kl_b;
 
-        const size_t ridx_b = align256((size_t)kKvqG * res_cap * sizeof(int32_t));
-        const size_t hstg_tot = miss_b + top_b + ridx_b;
-        INK_CK(cudaHostAlloc(&h_stg_res_slab, hstg_tot, cudaHostAllocPortable));
+        const size_t hstg_tot = 2 * miss_b + top_b;
+        INK_CK(cudaHostAlloc(&h_stg_res_slab, hstg_tot, cudaHostAllocPortable | cudaHostAllocMapped));
         off = 0;
-        h_miss_buf = reinterpret_cast<KvqMissRow*>(h_stg_res_slab + off); off += miss_b;
-        h_top_ids  = reinterpret_cast<int32_t*>(h_stg_res_slab + off);    off += top_b;
-        h_ridx_pin = reinterpret_cast<int32_t*>(h_stg_res_slab + off);    off += ridx_b;
+        for (int b = 0; b < 2; ++b) {
+            h_miss_buf[b] = reinterpret_cast<KvqMissRow*>(h_stg_res_slab + off); off += miss_b;
+            INK_CK(cudaHostGetDevicePointer(&h_miss_buf_dev[b], h_miss_buf[b], 0));
+        }
+        h_top_ids = reinterpret_cast<int32_t*>(h_stg_res_slab + off); off += top_b;
 
         // 6. Dedicated DMA stream & events
         INK_CK(cudaStreamCreateWithFlags(&st_dma, cudaStreamNonBlocking));
@@ -1281,6 +1434,9 @@ struct InkKvqStore {
         }
 
         lead2_enabled = !(std::getenv("STRATA_INK_KVQ_LEAD2") && std::getenv("STRATA_INK_KVQ_LEAD2")[0] == '0');
+        prof.on = (std::getenv("STRATA_INK_KVQ_PROF") && std::getenv("STRATA_INK_KVQ_PROF")[0] == '1');
+        prof.warmup = 16;
+        prof.steps = 0;
         pf_stop = false;
         pf_has_job = false;
         pf_job_done = false;
@@ -1331,6 +1487,7 @@ struct InkKvqStore {
         }
         pf_pending = false;
         pf_pending_gv = -1;
+        prof.destroy();
         if (st_dma) { cudaStreamSynchronize(st_dma); cudaStreamDestroy(st_dma); st_dma = nullptr; }
         if (ev_wr_ready)  { cudaEventDestroy(ev_wr_ready);  ev_wr_ready  = nullptr; }
         if (ev_d2h_done)  { cudaEventDestroy(ev_d2h_done);  ev_d2h_done  = nullptr; }
@@ -1945,35 +2102,36 @@ struct InkKvqStore {
     void ensure_sinks_loaded(int gv, cudaStream_t st) {
         if (sinks_loaded[gv] || n_coarse < kNSink) return;
         const HostPage& pg0 = host_pages[gv][0];
+        const int mb = gv & 1;
+        KvqMissRow* h_mb = h_miss_buf[mb];
         int tot = 0;
         for (int g = 0; g < kKvqG; ++g) {
             auto& L = lru[gv][g];
             for (int s = 0; s < kNSink; ++s) {
                 const size_t src_hb = (size_t)s * kInkKVHeads + g;
-                KvqMissRow& mr = h_miss_buf[tot++];
+                KvqMissRow& mr = h_mb[tot++];
                 std::memcpy(mr.k, pg0.k_f8 + src_hb * kKvqD, kKvqD);
                 std::memcpy(mr.v, pg0.v_f8 + src_hb * kKvqD, kKvqD);
-                mr.ks = pg0.k_sc[src_hb];
-                mr.vs = pg0.v_sc[src_hb];
-                mr.g  = g;
-                mr.sl = s;
+                mr.ks  = pg0.k_sc[src_hb];
+                mr.vs  = pg0.v_sc[src_hb];
+                mr.g   = g;
+                mr.sl  = s;
+                mr.row = s;
                 L.slot_to_row[s] = s;
                 if (s < (int)L.row_to_slot.size()) L.row_to_slot[s] = (int16_t)s;
                 L.slot_age[s]    = UINT64_MAX;
             }
-            std::memcpy(h_ridx_pin + (size_t)g * res_cap, L.slot_to_row.data(), (size_t)res_cap * sizeof(int32_t));
         }
-        INK_CK(cudaMemcpyAsync(d_miss_buf, h_miss_buf, (size_t)tot * sizeof(KvqMissRow), cudaMemcpyHostToDevice, st));
-        k_kvq_scatter_res_flat<<<tot, kKvqD, 0, st>>>(
-            d_miss_buf, tot, res_cap, d_res_k[gv], d_res_v[gv], d_res_ks[gv], d_res_vs[gv]);
-        INK_CK(cudaMemcpyAsync(d_ridx[gv], h_ridx_pin, (size_t)kKvqG * res_cap * sizeof(int32_t), cudaMemcpyHostToDevice, st));
+        k_kvq_scatter_res_flat<<<(tot + 3) / 4, 128, 0, st>>>(
+            h_miss_buf_dev[mb], tot, res_cap, d_res_k[gv], d_res_v[gv], d_res_ks[gv], d_res_vs[gv], d_ridx[gv]);
         sinks_loaded[gv] = true;
     }
 
-    // CPU-only LRU deduplication + gather missing rows into h_miss_buf[0..tot_miss) & h_ridx_pin (called on worker or main thread)
+    // CPU-only true O(1) DLL LRU deduplication + gather missing rows into h_miss_buf[gv & 1]
     int prepare_lru_misses(int gv, const int32_t* top_ids, int K) {
         int tot_miss = 0;
         int32_t miss_rows[kPrefetchN];
+        KvqMissRow* h_mb = h_miss_buf[gv & 1];
         for (int g = 0; g < kKvqG; ++g) {
             auto& L = lru[gv][g];
             ++L.tick;
@@ -1989,6 +2147,7 @@ struct InkKvqStore {
                 const int16_t sl = r2s[r];
                 if (sl >= 0) {
                     L.slot_age[sl] = now;
+                    L.move_to_front(sl);
                 } else {
                     miss_rows[n_miss++] = r;
                 }
@@ -1996,17 +2155,7 @@ struct InkKvqStore {
 
             if (n_miss > 0 && res_cap > kNSink) {
                 for (int j = 0; j < n_miss; ++j) {
-                    int sl = -1;
-                    if (L.first_free < res_cap) {
-                        sl = L.first_free++;
-                    } else {
-                        const int span = res_cap - kNSink;
-                        for (int tries = 0; tries < span; ++tries) {
-                            const int cand = L.clock_hand;
-                            L.clock_hand = (cand + 1 < res_cap) ? (cand + 1) : kNSink;
-                            if (L.slot_age[cand] < now) { sl = cand; break; }
-                        }
-                    }
+                    const int sl = L.alloc_or_evict(now);
                     if (sl < 0) break;
 
                     const int32_t row = miss_rows[j];
@@ -2020,17 +2169,15 @@ struct InkKvqStore {
                     const int pg_o = row % kKvqChunkRows;
                     const HostPage& pg = host_pages[gv][pg_i];
                     const size_t src_hb = (size_t)pg_o * kInkKVHeads + g;
-                    KvqMissRow& mr = h_miss_buf[tot_miss++];
+                    KvqMissRow& mr = h_mb[tot_miss++];
                     std::memcpy(mr.k, pg.k_f8 + src_hb * kKvqD, kKvqD);
                     std::memcpy(mr.v, pg.v_f8 + src_hb * kKvqD, kKvqD);
-                    mr.ks = pg.k_sc[src_hb];
-                    mr.vs = pg.v_sc[src_hb];
-                    mr.g  = g;
-                    mr.sl = sl;
+                    mr.ks  = pg.k_sc[src_hb];
+                    mr.vs  = pg.v_sc[src_hb];
+                    mr.g   = g;
+                    mr.sl  = sl;
+                    mr.row = row;
                 }
-            }
-            if (tot_miss > 0) {
-                std::memcpy(h_ridx_pin + (size_t)g * res_cap, L.slot_to_row.data(), (size_t)res_cap * sizeof(int32_t));
             }
         }
         return tot_miss;
@@ -2049,7 +2196,11 @@ struct InkKvqStore {
             }
             // Wait ONLY for the tiny 32 KiB D2H event on st_dma (main GPU stream keeps running SegB!)
             cudaEventSynchronize(ev_top_d2h);
+            const auto t_c0 = prof.on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             const int tot_miss = prepare_lru_misses(gv, h_top_ids, K);
+            if (prof.on && prof.warmup == 0) {
+                prof.lru_cpu_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_c0).count();
+            }
             {
                 std::lock_guard<std::mutex> lk(pf_mtx);
                 pf_tot_miss = tot_miss;
@@ -2061,12 +2212,16 @@ struct InkKvqStore {
 
     int finish_prefetch_wait() {
         if (!pf_pending) return 0;
+        const auto t_w0 = prof.on ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         int tot = 0;
         {
             std::unique_lock<std::mutex> lk(pf_mtx);
             pf_cv.wait(lk, [&]() { return pf_job_done; });
             tot = pf_tot_miss;
             pf_job_done = false;
+        }
+        if (prof.on && prof.warmup == 0) {
+            prof.lru_wait_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_w0).count();
         }
         pf_pending = false;
         pf_pending_gv = -1;
@@ -2104,7 +2259,9 @@ struct InkKvqStore {
         if (KvqAttnScratchLayout::required_bytes(n_coarse, M, res_cap, n_ch) <= ws_slab_bytes) sc = n_ch;
         else if (KvqAttnScratchLayout::required_bytes(n_coarse, M, res_cap, 16) <= ws_slab_bytes) sc = 16;
 
+        cudaEvent_t ev_sc = prof.mark_begin(st);
         launch_kvq_score_topk(a, d_ws_slab, d_top_ids, K, st, sc, n_sm);
+        prof.mark_end(ev_sc, KvqStepProf::B_SCORE, st);
         INK_CK(cudaEventRecord(ev_top_ready, st));
         INK_CK(cudaStreamWaitEvent(st_dma, ev_top_ready, 0));
         INK_CK(cudaMemcpyAsync(h_top_ids, d_top_ids, (size_t)kKvqG * K * sizeof(int32_t), cudaMemcpyDeviceToHost, st_dma));
@@ -2123,11 +2280,16 @@ struct InkKvqStore {
     }
 
     void scatter_prepared_misses(int gv, int tot_miss, cudaStream_t st) {
+        if (prof.on && prof.warmup == 0) {
+            prof.miss_sum += tot_miss;
+            prof.miss_calls += 1;
+        }
         if (tot_miss <= 0) return;
-        INK_CK(cudaMemcpyAsync(d_miss_buf, h_miss_buf, (size_t)tot_miss * sizeof(KvqMissRow), cudaMemcpyHostToDevice, st));
-        k_kvq_scatter_res_flat<<<tot_miss, kKvqD, 0, st>>>(
-            d_miss_buf, tot_miss, res_cap, d_res_k[gv], d_res_v[gv], d_res_ks[gv], d_res_vs[gv]);
-        INK_CK(cudaMemcpyAsync(d_ridx[gv], h_ridx_pin, (size_t)kKvqG * res_cap * sizeof(int32_t), cudaMemcpyHostToDevice, st));
+        cudaEvent_t ev_s = prof.mark_begin(st);
+        k_kvq_scatter_res_flat<<<(tot_miss + 3) / 4, 128, 0, st>>>(
+            h_miss_buf_dev[gv & 1], tot_miss, res_cap,
+            d_res_k[gv], d_res_v[gv], d_res_ks[gv], d_res_vs[gv], d_ridx[gv]);
+        prof.mark_end(ev_s, KvqStepProf::B_SCATTER, st);
     }
 
     // Zero-alloc O(1) flat-array LRU + clock eviction + ONE single contiguous H2D scatter!
@@ -2199,7 +2361,9 @@ struct InkKvqStore {
                 } else if (KvqAttnScratchLayout::required_bytes(n_coarse, M, res_cap, 16) <= ws_slab_bytes) {
                     sc = 16;
                 }
+                cudaEvent_t ev_sc = prof.mark_begin(st);
                 launch_kvq_score_topk(a, d_ws_slab, d_top_ids, K, st, sc, n_sm);
+                prof.mark_end(ev_sc, KvqStepProf::B_SCORE, st);
                 INK_CK(cudaMemcpyAsync(h_top_ids, d_top_ids, (size_t)kKvqG * K * sizeof(int32_t), cudaMemcpyDeviceToHost, st));
                 INK_CK(cudaStreamSynchronize(st));
                 update_lru_and_scatter(gv, h_top_ids, K, st);
@@ -2207,12 +2371,22 @@ struct InkKvqStore {
         }
 
         // 2. Mixed coarse K2V1 + resident exact FP8 attention over [0, n_coarse) -> (d_kvq_o, d_kvq_l)
-        launch_kvq_attn(a, d_ws_slab, st, n_sm);
+        if (prof.on) {
+            KvqAttnProf ap{};
+            for (int k = 0; k < 4; ++k) ap.ev[k] = prof.next_ev();
+            launch_kvq_attn(a, d_ws_slab, st, n_sm, &ap);
+            prof.spans.push_back({ap.ev[0], ap.ev[1], KvqStepProf::B_ATTN_COARSE});
+            prof.spans.push_back({ap.ev[1], ap.ev[2], KvqStepProf::B_ATTN_RES});
+            prof.spans.push_back({ap.ev[2], ap.ev[3], KvqStepProf::B_ATTN_MCF});
+        } else {
+            launch_kvq_attn(a, d_ws_slab, st, n_sm);
+        }
 
         // 3. Exact trailing GPU ring [n_coarse, total_k) (+ tree ancestors when mode==2) with rel_table
         const int tail_len = std::max(0, total_k - n_coarse);
         const dim3 gsp(kInkKVHeads, kKvqDecSplits, M);
         const dim3 gmg(kInkHeads, M);
+        cudaEvent_t ev_tl = prof.mark_begin(st);
         k_kvq_exact_decode_split<<<gsp, 128, 0, st>>>(
             d_q, d_rel_table, ring_k[gv], ring_v[gv], ring_ks[gv], ring_vs[gv], d_pos,
             n_coarse, tail_len, ring_cap,
@@ -2225,6 +2399,7 @@ struct InkKvqStore {
         // 4. Final merge: coarse+resident (d_kvq_o, d_kvq_l) + exact tail splits + sinks + sigmoid(gate) -> d_attn_out
         k_kvq_merge_coarse_tail_sink_gate<<<gmg, 128, 0, st>>>(
             d_kvq_o, d_kvq_l, d_dec_pm, d_dec_pl, d_dec_po, d_sinks, d_gate, d_attn_out, M);
+        prof.mark_end(ev_tl, KvqStepProf::B_ATTN_TAIL, st);
     }
 };
 

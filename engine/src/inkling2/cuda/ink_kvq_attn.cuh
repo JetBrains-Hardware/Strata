@@ -32,6 +32,8 @@ constexpr int   kAttnLdp      = kAttnT + 8;     // 72 halves per column of P til
 constexpr int   kAttnLdr      = kAttnT + 8;     // 72 uint32 words per word-row of staging
 constexpr int   kAttnNBuf     = 2;              // double-buffered cp.async staging
 constexpr int   kAttnResRows  = 256;            // resident FP8 rows per block
+constexpr int   kTopkBins     = 2048;           // 11-bit coarse histogram bins (bits 30..20)
+constexpr int   kTopkMaxCand  = 16384;          // per-head candidate buffer for threshold bucket
 constexpr float kAttnLog2E    = 1.4426950408889634f;
 constexpr float kAttnScale    = 0.08838834764831845f; // 1 / sqrt(128)
 constexpr float kAttnScale2   = kAttnScale * kAttnLog2E;
@@ -95,6 +97,10 @@ struct KvqAttnArgs {
     int       scp_rows;
     int       scm_cblk;
     float*    scores; // [8, n_coarse] (max across M of sum across n_rep=3)
+    uint32_t* topk_hist;     // [8, kTopkBins]
+    uint32_t* topk_meta;     // [8, 4]: thresh_b11, rem_k, out_cnt, cand_cnt
+    uint32_t* topk_cand_key; // [8, kTopkMaxCand]
+    int32_t*  topk_cand_idx; // [8, kTopkMaxCand]
 
     // Attention outputs (coarse + resident)
     float*    dst_o;  // [M, 24, 128]
@@ -708,27 +714,42 @@ static __global__ void __launch_bounds__(kAttnNThreads) k_kvq_attn_coarse(
 
 // ============================================================================
 // Kernel 3: k_kvq_precise_res (exact Strata FP8 resident slots -> partials in log2 units)
-// Grid: (n_rblk, 8, M), Block: 128 (4 warps walking up to 256 resident slots per block)
+// Grid: (n_rblk, 8, M), Block: 256 (16 sub-warps x 16 lanes, vectorized uint2 FP8 loads, 16 iters/block)
 // ============================================================================
 
-static __global__ void __launch_bounds__(128) k_kvq_precise_res(const KvqAttnArgs a) {
+static __device__ __forceinline__ float kvq_subwarp16_sum(float x, uint32_t smask) {
+    x += __shfl_xor_sync(smask, x, 8);
+    x += __shfl_xor_sync(smask, x, 4);
+    x += __shfl_xor_sync(smask, x, 2);
+    x += __shfl_xor_sync(smask, x, 1);
+    return x;
+}
+
+static __global__ void __launch_bounds__(256) k_kvq_precise_res(const KvqAttnArgs a) {
     const int rblk = blockIdx.x;
     const int g    = blockIdx.y;
     const int l    = blockIdx.z; // token index 0..M-1
     if (rblk >= a.n_rblk || g >= kKvqG || l >= a.M) return;
 
-    const int tid  = threadIdx.x;
-    const int warp = tid >> 5;
-    const int lane = tid & 31;
-    const int h0   = g * kKvqRep;
+    const int tid   = threadIdx.x;
+    const int sub   = tid >> 4;  // 0..15 (16 sub-warps per block)
+    const int slane = tid & 15;  // 0..15 (8 dims per lane -> 128 dims total)
+    const uint32_t smask = (tid & 16) ? 0xFFFF0000u : 0x0000FFFFu;
+    const int h0    = g * kKvqRep;
 
-    const float4 qv0 = *reinterpret_cast<const float4*>(a.q + ((size_t)l * kKvqHeads + h0 + 0) * kKvqD + lane * 4);
-    const float4 qv1 = *reinterpret_cast<const float4*>(a.q + ((size_t)l * kKvqHeads + h0 + 1) * kKvqD + lane * 4);
-    const float4 qv2 = *reinterpret_cast<const float4*>(a.q + ((size_t)l * kKvqHeads + h0 + 2) * kKvqD + lane * 4);
+    float4 q0a, q0b, q1a, q1b, q2a, q2b;
+    {
+        const float* qb0 = a.q + ((size_t)l * kKvqHeads + h0 + 0) * kKvqD + slane * 8;
+        const float* qb1 = a.q + ((size_t)l * kKvqHeads + h0 + 1) * kKvqD + slane * 8;
+        const float* qb2 = a.q + ((size_t)l * kKvqHeads + h0 + 2) * kKvqD + slane * 8;
+        q0a = *reinterpret_cast<const float4*>(qb0);     q0b = *reinterpret_cast<const float4*>(qb0 + 4);
+        q1a = *reinterpret_cast<const float4*>(qb1);     q1b = *reinterpret_cast<const float4*>(qb1 + 4);
+        q2a = *reinterpret_cast<const float4*>(qb2);     q2b = *reinterpret_cast<const float4*>(qb2 + 4);
+    }
 
     float mw[3] = { -INFINITY, -INFINITY, -INFINITY };
     float zw[3] = { 0.0f, 0.0f, 0.0f };
-    float oa[3][4] = {};
+    float oa[3][8] = {};
 
     const int sl_beg = rblk * kAttnResRows;
     const int sl_end = min(a.res_cap, sl_beg + kAttnResRows);
@@ -738,24 +759,39 @@ static __global__ void __launch_bounds__(128) k_kvq_precise_res(const KvqAttnArg
     const float*  rks = a.res_ks + (int64_t)g * a.res_cap;
     const float*  rvs = a.res_vs + (int64_t)g * a.res_cap;
 
-    for (int sl = sl_beg + warp; sl < sl_end; sl += 4) {
+    for (int sl = sl_beg + sub; sl < sl_end; sl += 16) {
         const int32_t idx = rg[sl];
         if (idx < 0 || idx >= a.n_coarse) continue;
 
         const float sk = rks[sl];
         const float sv = rvs[sl];
-        const uint32_t k4 = *reinterpret_cast<const uint32_t*>(rk + (size_t)sl * kKvqD + lane * 4);
-        const uint32_t v4 = *reinterpret_cast<const uint32_t*>(rv + (size_t)sl * kKvqD + lane * 4);
-        const float2 kf0 = e4m3x2_to_f32x2((uint16_t)(k4 & 0xFFFFu));
-        const float2 kf1 = e4m3x2_to_f32x2((uint16_t)(k4 >> 16));
-        const float2 vf0 = e4m3x2_to_f32x2((uint16_t)(v4 & 0xFFFFu));
-        const float2 vf1 = e4m3x2_to_f32x2((uint16_t)(v4 >> 16));
-        const float4 kv4 = make_float4(kf0.x * sk, kf0.y * sk, kf1.x * sk, kf1.y * sk);
-        const float4 vv4 = make_float4(vf0.x * sv, vf0.y * sv, vf1.x * sv, vf1.y * sv);
+        const uint2 k8 = *reinterpret_cast<const uint2*>(rk + (size_t)sl * kKvqD + slane * 8);
+        const uint2 v8 = *reinterpret_cast<const uint2*>(rv + (size_t)sl * kKvqD + slane * 8);
 
-        const float d0 = warp_sum(qv0.x * kv4.x + qv0.y * kv4.y + qv0.z * kv4.z + qv0.w * kv4.w) * kAttnScale2;
-        const float d1 = warp_sum(qv1.x * kv4.x + qv1.y * kv4.y + qv1.z * kv4.z + qv1.w * kv4.w) * kAttnScale2;
-        const float d2 = warp_sum(qv2.x * kv4.x + qv2.y * kv4.y + qv2.z * kv4.z + qv2.w * kv4.w) * kAttnScale2;
+        const float2 kf0 = e4m3x2_to_f32x2((uint16_t)(k8.x & 0xFFFFu));
+        const float2 kf1 = e4m3x2_to_f32x2((uint16_t)(k8.x >> 16));
+        const float2 kf2 = e4m3x2_to_f32x2((uint16_t)(k8.y & 0xFFFFu));
+        const float2 kf3 = e4m3x2_to_f32x2((uint16_t)(k8.y >> 16));
+        const float k0 = kf0.x * sk, k1 = kf0.y * sk, k2 = kf1.x * sk, k3 = kf1.y * sk;
+        const float k4 = kf2.x * sk, k5 = kf2.y * sk, k6 = kf3.x * sk, k7 = kf3.y * sk;
+
+        const float d0 = kvq_subwarp16_sum(
+            q0a.x * k0 + q0a.y * k1 + q0a.z * k2 + q0a.w * k3 +
+            q0b.x * k4 + q0b.y * k5 + q0b.z * k6 + q0b.w * k7, smask) * kAttnScale2;
+        const float d1 = kvq_subwarp16_sum(
+            q1a.x * k0 + q1a.y * k1 + q1a.z * k2 + q1a.w * k3 +
+            q1b.x * k4 + q1b.y * k5 + q1b.z * k6 + q1b.w * k7, smask) * kAttnScale2;
+        const float d2 = kvq_subwarp16_sum(
+            q2a.x * k0 + q2a.y * k1 + q2a.z * k2 + q2a.w * k3 +
+            q2b.x * k4 + q2b.y * k5 + q2b.z * k6 + q2b.w * k7, smask) * kAttnScale2;
+
+        const float2 vf0 = e4m3x2_to_f32x2((uint16_t)(v8.x & 0xFFFFu));
+        const float2 vf1 = e4m3x2_to_f32x2((uint16_t)(v8.x >> 16));
+        const float2 vf2 = e4m3x2_to_f32x2((uint16_t)(v8.y & 0xFFFFu));
+        const float2 vf3 = e4m3x2_to_f32x2((uint16_t)(v8.y >> 16));
+        const float v0 = vf0.x * sv, v1 = vf0.y * sv, v2 = vf1.x * sv, v3 = vf1.y * sv;
+        const float v4 = vf2.x * sv, v5 = vf2.y * sv, v6 = vf3.x * sv, v7 = vf3.y * sv;
+
         const float sc[3] = { d0, d1, d2 };
 #pragma unroll
         for (int r = 0; r < 3; ++r) {
@@ -763,43 +799,49 @@ static __global__ void __launch_bounds__(128) k_kvq_precise_res(const KvqAttnArg
             const float al = (zw[r] > 0.0f) ? exp2f(mw[r] - mn) : 0.0f;
             const float p  = exp2f(sc[r] - mn);
             zw[r] = zw[r] * al + p;
-            oa[r][0] = oa[r][0] * al + p * vv4.x;
-            oa[r][1] = oa[r][1] * al + p * vv4.y;
-            oa[r][2] = oa[r][2] * al + p * vv4.z;
-            oa[r][3] = oa[r][3] * al + p * vv4.w;
+            oa[r][0] = fmaf(p, v0, oa[r][0] * al);
+            oa[r][1] = fmaf(p, v1, oa[r][1] * al);
+            oa[r][2] = fmaf(p, v2, oa[r][2] * al);
+            oa[r][3] = fmaf(p, v3, oa[r][3] * al);
+            oa[r][4] = fmaf(p, v4, oa[r][4] * al);
+            oa[r][5] = fmaf(p, v5, oa[r][5] * al);
+            oa[r][6] = fmaf(p, v6, oa[r][6] * al);
+            oa[r][7] = fmaf(p, v7, oa[r][7] * al);
             mw[r] = mn;
         }
     }
 
-    __shared__ float sm_m[4], sm_z[4], sm_o[4][kKvqD];
+    __shared__ float sm_m[16], sm_z[16], sm_o[16][kKvqD];
     const int64_t ip = (int64_t)g * a.n_part + (a.n_cblk + rblk);
 #pragma unroll
     for (int r = 0; r < 3; ++r) {
-        if (lane == 0) { sm_m[warp] = mw[r]; sm_z[warp] = zw[r]; }
-        sm_o[warp][lane * 4 + 0] = oa[r][0];
-        sm_o[warp][lane * 4 + 1] = oa[r][1];
-        sm_o[warp][lane * 4 + 2] = oa[r][2];
-        sm_o[warp][lane * 4 + 3] = oa[r][3];
+        if (slane == 0) { sm_m[sub] = mw[r]; sm_z[sub] = zw[r]; }
+        *reinterpret_cast<float4*>(&sm_o[sub][slane * 8 + 0]) = make_float4(oa[r][0], oa[r][1], oa[r][2], oa[r][3]);
+        *reinterpret_cast<float4*>(&sm_o[sub][slane * 8 + 4]) = make_float4(oa[r][4], oa[r][5], oa[r][6], oa[r][7]);
         __syncthreads();
-        if (warp == 0) {
+        if (tid < kKvqD) {
             const int n = l * kKvqRep + r;
             float mg = -INFINITY;
-            for (int ww = 0; ww < 4; ++ww) if (sm_z[ww] > 0.0f) mg = fmaxf(mg, sm_m[ww]);
-            float w0 = (sm_z[0] > 0.0f && mg > -INFINITY) ? exp2f(sm_m[0] - mg) : 0.0f;
-            float w1 = (sm_z[1] > 0.0f && mg > -INFINITY) ? exp2f(sm_m[1] - mg) : 0.0f;
-            float w2 = (sm_z[2] > 0.0f && mg > -INFINITY) ? exp2f(sm_m[2] - mg) : 0.0f;
-            float w3 = (sm_z[3] > 0.0f && mg > -INFINITY) ? exp2f(sm_m[3] - mg) : 0.0f;
-            const float zt = sm_z[0] * w0 + sm_z[1] * w1 + sm_z[2] * w2 + sm_z[3] * w3;
-            if (lane == 0) {
+#pragma unroll
+            for (int sw = 0; sw < 16; ++sw) if (sm_z[sw] > 0.0f) mg = fmaxf(mg, sm_m[sw]);
+            float zt = 0.0f;
+            float ot = 0.0f;
+            if (mg > -INFINITY) {
+#pragma unroll
+                for (int sw = 0; sw < 16; ++sw) {
+                    if (sm_z[sw] > 0.0f) {
+                        const float w = exp2f(sm_m[sw] - mg);
+                        zt += sm_z[sw] * w;
+                        ot = fmaf(sm_o[sw][tid], w, ot);
+                    }
+                }
+            }
+            if (tid == 0) {
                 a.pm[ip * a.N + n] = mg;
                 a.pz[ip * a.N + n] = zt;
             }
             if (mg > -INFINITY) {
-                *reinterpret_cast<float4*>(a.po + (ip * a.N + n) * kKvqD + lane * 4) = make_float4(
-                    sm_o[0][lane * 4 + 0] * w0 + sm_o[1][lane * 4 + 0] * w1 + sm_o[2][lane * 4 + 0] * w2 + sm_o[3][lane * 4 + 0] * w3,
-                    sm_o[0][lane * 4 + 1] * w0 + sm_o[1][lane * 4 + 1] * w1 + sm_o[2][lane * 4 + 1] * w2 + sm_o[3][lane * 4 + 1] * w3,
-                    sm_o[0][lane * 4 + 2] * w0 + sm_o[1][lane * 4 + 2] * w1 + sm_o[2][lane * 4 + 2] * w2 + sm_o[3][lane * 4 + 2] * w3,
-                    sm_o[0][lane * 4 + 3] * w0 + sm_o[1][lane * 4 + 3] * w1 + sm_o[2][lane * 4 + 3] * w2 + sm_o[3][lane * 4 + 3] * w3);
+                a.po[(ip * a.N + n) * kKvqD + tid] = ot;
             }
         }
         __syncthreads();
@@ -964,143 +1006,328 @@ static __global__ void __launch_bounds__(kKvqD) k_kvq_attn_final(const KvqAttnAr
             a.scs[(g * 2 + 0) * a.N + n] = mx;
             a.scs[(g * 2 + 1) * a.N + n] = zs;
         }
+        // Zero per-head 2048-bin coarse histogram + meta in block n==0 (zero extra kernel launch!)
+        if (n == 0 && a.topk_hist) {
+            uint32_t* hg = a.topk_hist + (int64_t)g * kTopkBins;
+            for (int b = tid; b < kTopkBins; b += D) hg[b] = 0u;
+            if (tid < 4) a.topk_meta[(int64_t)g * 4 + tid] = 0u;
+        }
     }
 }
 
 // ============================================================================
-// Kernel 5: Striped Score Aggregation + 4-Pass Shared-Memory Radix-Select Top-K
+// Kernel 5: Striped Score Aggregation + Fused 11-Bit Histogram + Multi-Block Parallel Top-K
 // ============================================================================
 
-// Grid: (ceil(n_rows_st / 256), 8), Block: 256
+static __device__ __forceinline__ uint32_t kvq_score_key(float v) {
+    if (!(v >= 0.0f)) return 0u; // -INF / NaN -> 0 (lowest key)
+    return __float_as_uint(v) + 1u;
+}
+
+// Grid: (ceil(n_rows_st / 1024), 8), Block: 256
+// Computes per-row score = max_l sum_r normalized_weight AND fuses the 11-bit coarse histogram!
 static __global__ void __launch_bounds__(256) k_kvq_score_stripe_max(
     const KvqAttnArgs a, int c0, int n_rows_st, bool mask_sinks) {
-    const int64_t j_local = (int64_t)blockIdx.x * blockDim.x + threadIdx.x;
-    const int g = blockIdx.y;
-    if (j_local >= n_rows_st || g >= kKvqG) return;
+    const int g   = blockIdx.y;
+    const int tid = threadIdx.x;
+    if (g >= kKvqG) return;
 
-    const int64_t j = (int64_t)c0 * kKvqChunkRows + j_local;
-    if (j >= a.n_coarse) return;
-    if (mask_sinks && j < a.n_sink) {
-        a.scores[(int64_t)g * a.n_coarse + j] = -INFINITY;
-        return;
-    }
-
-    const int t_local = (int)(j_local / kKvqChunkRows);
-    const int jj      = (int)(j_local - (int64_t)t_local * kKvqChunkRows);
-    const int b       = jj / a.rows_blk;
-    const int tile    = (t_local * a.n_cbpc + b) * a.n_tiles_blk + (jj - b * a.rows_blk) / kAttnT;
-
-    const __half* p  = a.scp + ((int64_t)g * a.scp_rows + j_local) * a.N;
-    const float*  mt = a.scm + ((int64_t)g * a.scm_cblk * a.n_tiles_blk + tile) * a.cols;
-
-    float best = 0.0f;
-    for (int l = 0; l < a.M; ++l) {
-        float s = 0.0f;
+    __shared__ uint32_t s_hist[kTopkBins];
 #pragma unroll
-        for (int r = 0; r < kKvqRep; ++r) {
-            const int n = l * kKvqRep + r;
-            const float mx = a.scs[(g * 2 + 0) * a.N + n];
-            const float zs = a.scs[(g * 2 + 1) * a.N + n];
-            if (zs > 0.0f) {
-                s += __half2float(p[n]) * kvq_a_exp2(mt[n] - mx) / zs;
-            }
+    for (int b = tid; b < kTopkBins; b += 256) s_hist[b] = 0u;
+    __syncthreads();
+
+    const int64_t blk_base = (int64_t)blockIdx.x * 1024;
+#pragma unroll
+    for (int u = 0; u < 4; ++u) {
+        const int64_t j_local = blk_base + (int64_t)u * 256 + tid;
+        if (j_local >= n_rows_st) break;
+
+        const int64_t j = (int64_t)c0 * kKvqChunkRows + j_local;
+        if (j >= a.n_coarse) break;
+
+        if (mask_sinks && j < a.n_sink) {
+            a.scores[(int64_t)g * a.n_coarse + j] = -INFINITY;
+            continue;
         }
-        best = fmaxf(best, s);
+
+        const int t_local = (int)(j_local / kKvqChunkRows);
+        const int jj      = (int)(j_local - (int64_t)t_local * kKvqChunkRows);
+        const int b       = jj / a.rows_blk;
+        const int tile    = (t_local * a.n_cbpc + b) * a.n_tiles_blk + (jj - b * a.rows_blk) / kAttnT;
+
+        const __half* p  = a.scp + ((int64_t)g * a.scp_rows + j_local) * a.N;
+        const float*  mt = a.scm + ((int64_t)g * a.scm_cblk * a.n_tiles_blk + tile) * a.cols;
+
+        float best = 0.0f;
+        for (int l = 0; l < a.M; ++l) {
+            float s = 0.0f;
+#pragma unroll
+            for (int r = 0; r < kKvqRep; ++r) {
+                const int n = l * kKvqRep + r;
+                const float mx = a.scs[(g * 2 + 0) * a.N + n];
+                const float zs = a.scs[(g * 2 + 1) * a.N + n];
+                if (zs > 0.0f) {
+                    s += __half2float(p[n]) * kvq_a_exp2(mt[n] - mx) / zs;
+                }
+            }
+            best = fmaxf(best, s);
+        }
+        a.scores[(int64_t)g * a.n_coarse + j] = best;
+        const uint32_t key = kvq_score_key(best);
+        if (key > 0u) atomicAdd(&s_hist[key >> 20], 1u);
     }
-    a.scores[(int64_t)g * a.n_coarse + j] = best;
+
+    __syncthreads();
+    uint32_t* gh = a.topk_hist + (int64_t)g * kTopkBins;
+    for (int b = tid; b < kTopkBins; b += 256) {
+        const uint32_t c = s_hist[b];
+        if (c > 0u) atomicAdd(&gh[b], c);
+    }
 }
 
-// Exact top-K selection over non-negative float scores [8, n_coarse] (negative/-INF masked out)
-// Grid: 8 (one block per KV head), Block: 256
-static __global__ void __launch_bounds__(256) k_kvq_radix_topk(
-    const float* __restrict__ scores, // [8, n_coarse]
-    int32_t*     __restrict__ out_ids,// [8, K]
-    int n_coarse, int K) {
+// Step 2: Find exact 11-bit threshold bucket per KV head (Grid: 8, Block: 256)
+static __global__ void __launch_bounds__(256) k_kvq_topk_find_thresh(const KvqAttnArgs a, int K) {
     const int g   = blockIdx.x;
     const int tid = threadIdx.x;
     if (g >= kKvqG) return;
 
-    const float* sg = scores + (int64_t)g * n_coarse;
+    const uint32_t* gh = a.topk_hist + (int64_t)g * kTopkBins;
+    __shared__ uint32_t csum[256];
+
+    // Each thread sums 8 bins (highest bin first: chunk 0 = bins 2047..2040, chunk 255 = bins 7..0)
+    const int b_hi = (255 - tid) * 8 + 7;
+    uint32_t s = 0u;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) s += gh[b_hi - k];
+    csum[tid] = s;
+    __syncthreads();
+
+    if (tid == 0) {
+        const uint32_t target = (uint32_t)min(K, a.n_coarse);
+        uint32_t acc = 0u;
+        uint32_t thresh = 0u;
+        uint32_t rem = target;
+        bool found = false;
+        for (int ch = 0; ch < 256; ++ch) {
+            const uint32_t cc = csum[ch];
+            if (acc + cc >= target) {
+                const int hi = (255 - ch) * 8 + 7;
+                for (int k = 0; k < 8; ++k) {
+                    const int bin = hi - k;
+                    const uint32_t bc = gh[bin];
+                    if (acc + bc >= target) {
+                        thresh = (uint32_t)bin;
+                        rem = target - acc;
+                        found = true;
+                        break;
+                    }
+                    acc += bc;
+                }
+                break;
+            }
+            acc += cc;
+        }
+        if (!found) {
+            thresh = 0u;
+            rem = (target > acc) ? (target - acc) : 0u;
+        }
+        uint32_t* meta = a.topk_meta + (int64_t)g * 4;
+        meta[0] = thresh;
+        meta[1] = rem;
+        meta[2] = 0u; // out_cnt
+        meta[3] = 0u; // cand_cnt
+    }
+}
+
+// Step 3: Multi-block single-pass gather of > thresh_b11 + candidate collection of == thresh_b11
+// Grid: (32, 8), Block: 256
+static __global__ void __launch_bounds__(256) k_kvq_topk_gather(
+    const KvqAttnArgs a, int32_t* __restrict__ out_ids, int K) {
+    const int g = blockIdx.y;
+    if (g >= kKvqG) return;
+
+    const float* sg = a.scores + (int64_t)g * a.n_coarse;
     int32_t* dst    = out_ids + (int64_t)g * K;
+    uint32_t* meta  = a.topk_meta + (int64_t)g * 4;
+    uint32_t* ckey  = a.topk_cand_key + (int64_t)g * kTopkMaxCand;
+    int32_t*  cidx  = a.topk_cand_idx + (int64_t)g * kTopkMaxCand;
+
+    const uint32_t tb = meta[0];
+    const int stride  = (int)gridDim.x * 256;
+    const int start   = (int)blockIdx.x * 256 + threadIdx.x;
+
+    for (int i = start; i < a.n_coarse; i += stride) {
+        const uint32_t key = kvq_score_key(sg[i]);
+        if (key == 0u) continue;
+        const uint32_t b = key >> 20;
+        if (b > tb) {
+            const uint32_t pos = atomicAdd(&meta[2], 1u);
+            if ((int)pos < K) dst[pos] = i;
+        } else if (b == tb) {
+            const uint32_t cpos = atomicAdd(&meta[3], 1u);
+            if (cpos < (uint32_t)kTopkMaxCand) {
+                ckey[cpos] = key;
+                cidx[cpos] = i;
+            }
+        }
+    }
+}
+
+// Step 4: Exact tie-breaking on the small threshold-bucket candidate list (Grid: 8, Block: 256)
+static __global__ void __launch_bounds__(256) k_kvq_topk_finish(
+    const KvqAttnArgs a, int32_t* __restrict__ out_ids, int K) {
+    const int g   = blockIdx.x;
+    const int tid = threadIdx.x;
+    if (g >= kKvqG) return;
+
+    const float* sg    = a.scores + (int64_t)g * a.n_coarse;
+    int32_t* dst       = out_ids + (int64_t)g * K;
+    const uint32_t* meta = a.topk_meta + (int64_t)g * 4;
+    const uint32_t* ckey = a.topk_cand_key + (int64_t)g * kTopkMaxCand;
+    const int32_t*  cidx = a.topk_cand_idx + (int64_t)g * kTopkMaxCand;
 
     __shared__ uint32_t hist[256];
     __shared__ uint32_t prefix_val;
     __shared__ uint32_t rem_k;
     __shared__ uint32_t out_cnt;
 
+    const uint32_t tb       = meta[0];
+    const uint32_t init_out = meta[2];
+    const uint32_t cand_cnt = meta[3];
+
     if (tid == 0) {
-        prefix_val = 0u;
-        rem_k      = (uint32_t)min(K, n_coarse);
-        out_cnt    = 0u;
+        out_cnt    = min(init_out, (uint32_t)K);
+        prefix_val = tb << 20;
+        rem_k      = ((int)out_cnt < K) ? ((uint32_t)K - out_cnt) : 0u;
     }
     __syncthreads();
 
-    auto score_key = [](float v) -> uint32_t {
-        if (!(v >= 0.0f)) return 0u; // -INF / NaN -> 0 (lowest key)
-        // Add 1 to distinguish valid 0.0f from masked entries (valid non-negative IEEE-754 floats have top bit 0)
-        return __float_as_uint(v) + 1u;
-    };
-
-    // 4 passes of 8-bit MSB radix select -> finds exact K-th largest key `prefix_val`
-    uint32_t mask = 0u;
-    for (int pass = 0; pass < 4; ++pass) {
-        const int shift = 24 - pass * 8;
-        hist[tid] = 0u;
-        __syncthreads();
-
-        const uint32_t pfx = prefix_val;
-        for (int i = tid; i < n_coarse; i += 256) {
-            const uint32_t key = score_key(sg[i]);
-            if (key == 0u) continue;
-            if ((key & mask) == pfx) {
-                atomicAdd(&hist[(key >> shift) & 0xFFu], 1u);
-            }
-        }
-        __syncthreads();
-
-        if (tid == 0) {
-            uint32_t acc = 0u;
-            uint32_t chosen = 0u;
-            for (int b = 255; b >= 0; --b) {
-                const uint32_t c = hist[b];
-                if (acc + c >= rem_k) {
-                    chosen = (uint32_t)b;
-                    rem_k -= acc;
-                    break;
-                }
-                acc += c;
-            }
-            prefix_val = pfx | (chosen << shift);
-        }
-        __syncthreads();
-        mask |= (0xFFu << shift);
-    }
-
-    const uint32_t thresh = prefix_val;
-    // Pass 1: gather all strictly greater than thresh (valid key > thresh)
-    for (int i = tid; i < n_coarse; i += 256) {
-        const uint32_t key = score_key(sg[i]);
-        if (key > thresh) {
-            const uint32_t pos = atomicAdd(&out_cnt, 1u);
-            if ((int)pos < K) dst[pos] = i;
-        }
-    }
-    __syncthreads();
-
-    // Pass 2: fill remaining slots with ties == thresh (if thresh > 0)
-    if (thresh > 0u) {
-        for (int i = tid; i < n_coarse; i += 256) {
-            if ((int)out_cnt >= K) break;
-            const uint32_t key = score_key(sg[i]);
-            if (key == thresh) {
+    if (rem_k > 0u && cand_cnt > 0u) {
+        if (cand_cnt <= (uint32_t)kTopkMaxCand && cand_cnt <= rem_k) {
+            // All candidates fit directly
+            for (uint32_t i = tid; i < cand_cnt; i += 256) {
                 const uint32_t pos = atomicAdd(&out_cnt, 1u);
-                if ((int)pos < K) dst[pos] = i;
+                if ((int)pos < K) dst[pos] = cidx[i];
+            }
+        } else if (cand_cnt <= (uint32_t)kTopkMaxCand) {
+            // 3 passes on lower 20 bits: [19..12] (8b), [11..4] (8b), [3..0] (4b)
+            static constexpr int kShifts[3] = { 12, 4, 0 };
+            static constexpr uint32_t kMasks[3] = { 0xFFu, 0xFFu, 0x0Fu };
+            uint32_t pfx_mask = 0xFFF00000u;
+            for (int pass = 0; pass < 3; ++pass) {
+                const int sh = kShifts[pass];
+                const uint32_t bm = kMasks[pass];
+                const int nbins = (int)bm + 1;
+                hist[tid] = 0u;
+                __syncthreads();
+
+                const uint32_t pfx = prefix_val;
+                for (uint32_t i = tid; i < cand_cnt; i += 256) {
+                    const uint32_t key = ckey[i];
+                    if ((key & pfx_mask) == pfx) {
+                        atomicAdd(&hist[(key >> sh) & bm], 1u);
+                    }
+                }
+                __syncthreads();
+
+                if (tid == 0) {
+                    uint32_t acc = 0u;
+                    uint32_t chosen = 0u;
+                    for (int b = nbins - 1; b >= 0; --b) {
+                        const uint32_t c = hist[b];
+                        if (acc + c >= rem_k) {
+                            chosen = (uint32_t)b;
+                            rem_k -= acc;
+                            break;
+                        }
+                        acc += c;
+                    }
+                    prefix_val = pfx | (chosen << sh);
+                }
+                __syncthreads();
+                pfx_mask |= (bm << sh);
+            }
+
+            const uint32_t thresh = prefix_val;
+            for (uint32_t i = tid; i < cand_cnt; i += 256) {
+                if (ckey[i] > thresh) {
+                    const uint32_t pos = atomicAdd(&out_cnt, 1u);
+                    if ((int)pos < K) dst[pos] = cidx[i];
+                }
+            }
+            __syncthreads();
+            if (thresh > 0u) {
+                for (uint32_t i = tid; i < cand_cnt; i += 256) {
+                    if ((int)out_cnt >= K) break;
+                    if (ckey[i] == thresh) {
+                        const uint32_t pos = atomicAdd(&out_cnt, 1u);
+                        if ((int)pos < K) dst[pos] = cidx[i];
+                    }
+                }
+            }
+        } else {
+            // Rare fallback when >kTopkMaxCand elements share the exact same 11-bit bin
+            static constexpr int kShifts[3] = { 12, 4, 0 };
+            static constexpr uint32_t kMasks[3] = { 0xFFu, 0xFFu, 0x0Fu };
+            uint32_t pfx_mask = 0xFFF00000u;
+            for (int pass = 0; pass < 3; ++pass) {
+                const int sh = kShifts[pass];
+                const uint32_t bm = kMasks[pass];
+                const int nbins = (int)bm + 1;
+                hist[tid] = 0u;
+                __syncthreads();
+
+                const uint32_t pfx = prefix_val;
+                for (int i = tid; i < a.n_coarse; i += 256) {
+                    const uint32_t key = kvq_score_key(sg[i]);
+                    if (key > 0u && (key & pfx_mask) == pfx) {
+                        atomicAdd(&hist[(key >> sh) & bm], 1u);
+                    }
+                }
+                __syncthreads();
+
+                if (tid == 0) {
+                    uint32_t acc = 0u;
+                    uint32_t chosen = 0u;
+                    for (int b = nbins - 1; b >= 0; --b) {
+                        const uint32_t c = hist[b];
+                        if (acc + c >= rem_k) {
+                            chosen = (uint32_t)b;
+                            rem_k -= acc;
+                            break;
+                        }
+                        acc += c;
+                    }
+                    prefix_val = pfx | (chosen << sh);
+                }
+                __syncthreads();
+                pfx_mask |= (bm << sh);
+            }
+
+            const uint32_t thresh = prefix_val;
+            for (int i = tid; i < a.n_coarse; i += 256) {
+                const uint32_t key = kvq_score_key(sg[i]);
+                if (key > thresh && (key >> 20) == tb) {
+                    const uint32_t pos = atomicAdd(&out_cnt, 1u);
+                    if ((int)pos < K) dst[pos] = i;
+                }
+            }
+            __syncthreads();
+            if (thresh > 0u) {
+                for (int i = tid; i < a.n_coarse; i += 256) {
+                    if ((int)out_cnt >= K) break;
+                    const uint32_t key = kvq_score_key(sg[i]);
+                    if (key == thresh) {
+                        const uint32_t pos = atomicAdd(&out_cnt, 1u);
+                        if ((int)pos < K) dst[pos] = i;
+                    }
+                }
             }
         }
     }
     __syncthreads();
 
-    // Fill any remaining slots with -1
     for (int i = (int)out_cnt + tid; i < K; i += 256) dst[i] = -1;
 }
 
@@ -1206,6 +1433,10 @@ struct KvqAttnScratchLayout {
         score_b += al((size_t)kKvqG * scm_cblk * max_t_blk * (max_m * kKvqRep) * sizeof(float)); // scm
         score_b += al((size_t)kKvqG * 2 * max_N * sizeof(float));                      // scs
         score_b += al((size_t)kKvqG * max_coarse * sizeof(float));                     // scores
+        score_b += al((size_t)kKvqG * kTopkBins * sizeof(uint32_t));                   // topk_hist
+        score_b += al((size_t)kKvqG * 4 * sizeof(uint32_t));                           // topk_meta
+        score_b += al((size_t)kKvqG * kTopkMaxCand * sizeof(uint32_t));                // topk_cand_key
+        score_b += al((size_t)kKvqG * kTopkMaxCand * sizeof(int32_t));                 // topk_cand_idx
 
         return off + std::max(attn_b, score_b);
     }
@@ -1237,23 +1468,33 @@ struct KvqAttnScratchLayout {
             a.cz = (float*)take((size_t)kKvqG * a.n_chunk * a.N * sizeof(float));
             a.pmc = a.pzc = a.scm = a.scs = a.scores = nullptr;
             a.scp = nullptr;
+            a.topk_hist = a.topk_meta = a.topk_cand_key = nullptr;
+            a.topk_cand_idx = nullptr;
         } else {
             const int sc = std::min(a.n_chunk, stripe_chunks);
             a.scp_rows = std::min(a.n_coarse, sc * kKvqChunkRows);
             a.scm_cblk = sc * a.n_cbpc;
-            a.pmc    = (float*) take((size_t)kKvqG * a.n_cblk * a.N * sizeof(float));
-            a.pzc    = (float*) take((size_t)kKvqG * a.n_cblk * a.N * sizeof(float));
-            a.scp    = (__half*)take((size_t)kKvqG * a.scp_rows * a.N * sizeof(__half));
-            a.scm    = (float*) take((size_t)kKvqG * a.scm_cblk * a.n_tiles_blk * a.cols * sizeof(float));
-            a.scs    = (float*) take((size_t)kKvqG * 2 * a.N * sizeof(float));
-            a.scores = (float*) take((size_t)kKvqG * a.n_coarse * sizeof(float));
+            a.pmc           = (float*)   take((size_t)kKvqG * a.n_cblk * a.N * sizeof(float));
+            a.pzc           = (float*)   take((size_t)kKvqG * a.n_cblk * a.N * sizeof(float));
+            a.scp           = (__half*)  take((size_t)kKvqG * a.scp_rows * a.N * sizeof(__half));
+            a.scm           = (float*)   take((size_t)kKvqG * a.scm_cblk * a.n_tiles_blk * a.cols * sizeof(float));
+            a.scs           = (float*)   take((size_t)kKvqG * 2 * a.N * sizeof(float));
+            a.scores        = (float*)   take((size_t)kKvqG * a.n_coarse * sizeof(float));
+            a.topk_hist     = (uint32_t*)take((size_t)kKvqG * kTopkBins * sizeof(uint32_t));
+            a.topk_meta     = (uint32_t*)take((size_t)kKvqG * 4 * sizeof(uint32_t));
+            a.topk_cand_key = (uint32_t*)take((size_t)kKvqG * kTopkMaxCand * sizeof(uint32_t));
+            a.topk_cand_idx = (int32_t*) take((size_t)kKvqG * kTopkMaxCand * sizeof(int32_t));
             a.po = a.pm = a.pz = a.cy = a.co = a.cm = a.cz = nullptr;
         }
     }
 };
 
+struct KvqAttnProf {
+    cudaEvent_t ev[4] = {}; // 0=start, 1=after_coarse, 2=after_res, 3=after_final
+};
+
 // Launch full mixed coarse + resident attention -> writes (dst_o [M, 24, 128], dst_l [M, 24])
-inline void launch_kvq_attn(KvqAttnArgs& a, void* scratch_base, cudaStream_t st, int n_sm = 128) {
+inline void launch_kvq_attn(KvqAttnArgs& a, void* scratch_base, cudaStream_t st, int n_sm = 128, KvqAttnProf* prof = nullptr) {
     a.cols        = a.M * kKvqRep;
     a.N           = kvq_pad_N(a.cols);
     a.n_chunk     = (a.n_coarse + kKvqChunkRows - 1) / kKvqChunkRows;
@@ -1267,17 +1508,21 @@ inline void launch_kvq_attn(KvqAttnArgs& a, void* scratch_base, cudaStream_t st,
 
     KvqAttnScratchLayout::bind(a, scratch_base, /*for_score=*/false);
 
+    if (prof) cudaEventRecord(prof->ev[0], st);
+
     // 1. Prep (qt, kmax, kmu, resmap, kpair, vfld, nst)
     const int n_col_grps = a.N / 8;
     k_kvq_attn_prep<<<dim3(a.n_chunk * kKvqG, n_col_grps + 1), kKvqD, 0, st>>>(a, true);
 
     // 2. Coarse code-domain MMA
     kvq_launch_coarse_dispatch<true, false>(a, 0, a.n_chunk, st);
+    if (prof) cudaEventRecord(prof->ev[1], st);
 
-    // 3. Exact FP8 resident rows
+    // 3. Exact FP8 resident rows (256 threads = 16 sub-warps x 16 lanes)
     if (a.n_rblk > 0) {
-        k_kvq_precise_res<<<dim3(a.n_rblk, kKvqG, a.M), 128, 0, st>>>(a);
+        k_kvq_precise_res<<<dim3(a.n_rblk, kKvqG, a.M), 256, 0, st>>>(a);
     }
+    if (prof) cudaEventRecord(prof->ev[2], st);
 
     // 4. Merge coarse partials per chunk + apply V inverse once per chunk
     k_kvq_attn_merge<<<dim3(a.n_chunk * kKvqG, a.N), kKvqD, 0, st>>>(a);
@@ -1285,6 +1530,7 @@ inline void launch_kvq_attn(KvqAttnArgs& a, void* scratch_base, cudaStream_t st,
 
     // 5. Final LSE reduction across coarse chunks + resident exact partials
     k_kvq_attn_final<true, false><<<dim3(a.cols, kKvqG), kKvqD, 0, st>>>(a);
+    if (prof) cudaEventRecord(prof->ev[3], st);
 }
 
 // Launch striped score + radix-select top-K -> writes top_ids [8, K] on device
@@ -1312,7 +1558,7 @@ inline void launch_kvq_score_topk(
     if (a.n_chunk <= stripe_chunks) {
         kvq_launch_coarse_dispatch<false, true>(a, 0, a.n_chunk, st);
         k_kvq_attn_final<false, true><<<dim3(a.cols, kKvqG), kKvqD, 0, st>>>(a);
-        k_kvq_score_stripe_max<<<dim3((a.n_coarse + 255) / 256, kKvqG), 256, 0, st>>>(a, 0, a.n_coarse, true);
+        k_kvq_score_stripe_max<<<dim3((a.n_coarse + 1023) / 1024, kKvqG), 256, 0, st>>>(a, 0, a.n_coarse, true);
     } else {
         __half* saved_scp = a.scp;
         a.scp = nullptr;
@@ -1325,12 +1571,15 @@ inline void launch_kvq_score_topk(
             const int r0 = c0 * kKvqChunkRows;
             const int n_rows_st = std::min(nc * kKvqChunkRows, a.n_coarse - r0);
             kvq_launch_coarse_dispatch<false, true>(a, c0, nc, st);
-            k_kvq_score_stripe_max<<<dim3((n_rows_st + 255) / 256, kKvqG), 256, 0, st>>>(a, c0, n_rows_st, true);
+            k_kvq_score_stripe_max<<<dim3((n_rows_st + 1023) / 1024, kKvqG), 256, 0, st>>>(a, c0, n_rows_st, true);
         }
     }
 
-    // 4. Exact 4-pass radix-select top-K per KV head
-    k_kvq_radix_topk<<<kKvqG, 256, 0, st>>>(a.scores, d_top_ids, a.n_coarse, K);
+    // 4. Multi-block parallel exact top-K per KV head (uses fused 11-bit histogram from step 2)
+    k_kvq_topk_find_thresh<<<kKvqG, 256, 0, st>>>(a, K);
+    const int g_blk = std::max(1, std::min(32, (a.n_coarse + 2047) / 2048));
+    k_kvq_topk_gather<<<dim3(g_blk, kKvqG), 256, 0, st>>>(a, d_top_ids, K);
+    k_kvq_topk_finish<<<kKvqG, 256, 0, st>>>(a, d_top_ids, K);
 }
 
 } // namespace strata::ink::kvq
