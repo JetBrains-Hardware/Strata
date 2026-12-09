@@ -1256,6 +1256,11 @@ struct InkDSpark {
     // #6770: with the runner's global K/V in virtual memory (r.kv_vmm) the drafter's global context grows the same way: an address range for max_ctx, physical memory mapped as it grows, no copy
     bool ctx_vmm[3] = {false, false, false};
     strata::core::VmmRange ctx_vr_k[3], ctx_vr_v[3];
+    void drop_graphs() {
+        if (draft_graph) { cudaGraphExecDestroy(draft_graph); draft_graph = nullptr; }
+        if (beam_graph)  { cudaGraphExecDestroy(beam_graph);  beam_graph = nullptr; beam_graph_w = 0; }
+    }
+
     // --kv-prealloc: the whole max_ctx of the global context mapped now; false: it does not fit
     bool ctx_prealloc() {
         for (int il = 0; il < 3; ++il)

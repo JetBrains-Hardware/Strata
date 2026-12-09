@@ -1362,8 +1362,8 @@ struct InkKvqStore {
              + align256(kCodedTinvBytes) + align256(kCodedTauxBytes) + align256(kCodedKcBytes);
     }
 
-    static size_t estimate_vram_bytes(int chunk_max_batch, int ctx = 131072) noexcept {
-        const int rcap = (chunk_max_batch <= 1024) ? 2048 : 4096;
+    static size_t estimate_vram_bytes(int chunk_max_batch, int ctx = 131072, int dec_max_m = 16) noexcept {
+        const int rcap = (chunk_max_batch <= 1024) ? 2048 : (chunk_max_batch + kRelKeep);
         const size_t ring_b = (size_t)kNumGlobVisits * (align256((size_t)rcap * kInkKVHeads * kInkHeadDim) * 2
                                                       + align256((size_t)rcap * kInkKVHeads * sizeof(float)) * 2);
         const size_t wr_b   = align256((size_t)chunk_max_batch * kInkKVHeads * kInkHeadDim) * 2
@@ -1374,16 +1374,16 @@ struct InkKvqStore {
                             + align256((size_t)chunk_max_batch * kInkHeads * sizeof(float)) * 2
                             + align256((size_t)chunk_max_batch * kInkHeads * kInkHeadDim * sizeof(float))
                             + align256((size_t)32 * kInkHeads * kKvqDecSplits * (kInkHeadDim + 2) * sizeof(float));
-        const size_t att_ws = KvqAttnScratchLayout::required_bytes(std::max(ctx, 131072), 16, kNSink + kDefaultRcap);
+        const size_t att_ws = KvqAttnScratchLayout::required_bytes(std::max(ctx, 131072), std::max(1, dec_max_m), kNSink + kDefaultRcap);
         const size_t ws_b   = std::max({ pf_ws, fit_ws_total_bytes(), att_ws });
         return ring_b + wr_b + stat_b + ws_b;
     }
 
-    bool init(int ctx, int chunk_max_batch, const std::vector<int>& is_swa_phys, int sm_count = 128) {
+    bool init(int ctx, int chunk_max_batch, const std::vector<int>& is_swa_phys, int sm_count = 128, int dec_max_m = 16) {
         destroy();
         max_ctx   = std::max(256, ctx);
         max_batch = std::max(64, chunk_max_batch);
-        ring_cap  = (max_batch <= 1024) ? 2048 : 4096;
+        ring_cap  = (max_batch <= 1024) ? 2048 : (max_batch + kRelKeep);
         n_sm      = std::max(1, sm_count);
         if (const char* rc = std::getenv("STRATA_INK_KVQ_RCAP"); rc && std::atoi(rc) >= 0) {
             res_cap = kNSink + std::atoi(rc);
@@ -1456,7 +1456,7 @@ struct InkKvqStore {
         const size_t dec_m_b = align256((size_t)32 * kInkHeads * kKvqDecSplits * sizeof(float));
         const size_t dec_o_b = align256((size_t)32 * kInkHeads * kKvqDecSplits * kInkHeadDim * sizeof(float));
         const size_t pf_ws   = 2 * kHostPageBytes + pf_m_b * 2 + pf_o_b + dec_m_b * 2 + dec_o_b;
-        const size_t att_ws  = KvqAttnScratchLayout::required_bytes(max_ctx, 16, res_cap);
+        const size_t att_ws  = KvqAttnScratchLayout::required_bytes(max_ctx, std::max(1, dec_max_m), res_cap);
         ws_slab_bytes = std::max({ pf_ws, fit_ws_total_bytes(), att_ws });
         INK_CK(cudaMalloc(&d_ws_slab, ws_slab_bytes));
 
@@ -2142,10 +2142,10 @@ struct InkKvqStore {
             }
         }
 
-        // 2. GPU codes + tables slab (grown to need_chunks + 2 chunks margin)
+        // 2. GPU codes + tables slab (tight cap at long context to stay inside 16 GB!)
         if (need_chunks > dev_chunk_cap) {
             if (d_codes_slab) { cudaFree(d_codes_slab); d_codes_slab = nullptr; }
-            const int new_cap = need_chunks + 2;
+            const int new_cap = need_chunks + ((need_chunks < 8) ? 1 : 0);
             const size_t per_v_kc = align256((size_t)new_cap * kCodedKcBytes);
             const size_t per_v_vc = align256((size_t)new_cap * kCodedVcBytes);
             const size_t per_v_ti = align256((size_t)new_cap * kCodedTinvBytes);
@@ -2174,8 +2174,9 @@ struct InkKvqStore {
     // Settle all completed chunks + optional partial remainder up to `target_pos - kRelKeep` before decode
     void settle_for_decode(int cur_total_k, cublasHandle_t cublas, cudaStream_t st) {
         if (exact_fallback_only) return;
-        // Once settled, keep generating into the trailing GPU ring until it approaches ring_cap!
-        if (n_coarse > 0 && cur_total_k - n_coarse <= ring_cap - 64) return;
+        const bool need_reupload = (!d_codes_slab || !d_res_slab);
+        // Once settled & resident on device, keep generating into the trailing GPU ring until it approaches ring_cap!
+        if (!need_reupload && n_coarse > 0 && cur_total_k - n_coarse <= ring_cap - 64) return;
         const int target_n = cur_total_k - kRelKeep;
         if (target_n < kNSink + kPrefetchN) return; // too short for coarse region; exact ring handles it
 
@@ -2188,11 +2189,12 @@ struct InkKvqStore {
             // Must cover everything older than ring_cap so trailing ring has all [n_coarse..cur_total_k)
             want_coarse = target_n;
         }
-        if (want_coarse <= n_coarse) return;
+        if (want_coarse < n_coarse) want_coarse = n_coarse;
+        if (!need_reupload && want_coarse <= n_coarse) return;
 
         const int n_chunks = (want_coarse + kKvqChunkRows - 1) / kKvqChunkRows;
         const int old_full = n_coarse / kKvqChunkRows;
-        const int first_dirty = std::min(old_full, dev_chunks_uploaded);
+        const int first_dirty = need_reupload ? 0 : std::min(old_full, dev_chunks_uploaded);
 
         // Flush any deferred ring-only decode rows to pinned host_pages before fitting!
         for (int gv = 0; gv < kNumGlobVisits; ++gv) {

@@ -204,8 +204,18 @@ static VramPlan plan_vram_reserve(const VramPlanIn& in) {
     // the C64_SPEC part: the plan must not hold 5.7 GB of VRAM back for them at 64 slots (the 12 / 8 GB hybrid rows have no C64_SPEC and kept 0 experts on the card: PLAN-0225 item 23).
     const bool swa_host = (in.max_slots >= 16) && (p.c64_host_kv || opt5060.compact_vram);
     p.swa_host_bytes = swa_host ? (size_t)40 * in.max_slots * p.swa_r * p.per_visit_pos : 0ull;
-    const size_t kvq_fixed_bytes = kvq_req ? strata::ink::kvq::InkKvqStore::estimate_vram_bytes(std::max(p.eff_chunk, 64), opts.max_ctx) : 0ull;
-    p.min_kv_bytes = (swa_host ? 0ull : (size_t)40 * in.max_slots * p.swa_r * p.per_visit_pos)
+    // Single-slot <=20 GiB slab runs (no-draft or DSpark) use contiguous KV/act slabs + 4 MiB cuBLAS workspace.
+    static const bool slab_res_on = [] { const char* e = std::getenv("STRATA_INK_SLAB"); return !(e && e[0] == '0'); }();
+    const bool tight_slab_16g = slab_res_on && !opt5060.pack && in.max_slots == 1 &&
+                                !(in.build_screen && strata::ink::InkDFlash2::requested()) &&
+                                in.total_vram > (13ull << 30) && in.total_vram <= (20ull << 30);
+    const bool kvq_phase_16g = kvq_req && tight_slab_16g &&
+                               !(std::getenv("STRATA_INK_KVQ_PHASE_SEP") && std::getenv("STRATA_INK_KVQ_PHASE_SEP")[0] == '0');
+    const size_t eff_swa_r = kvq_phase_16g ? (size_t)(strata::ink::kInkSwaWin + 32) : p.swa_r;
+    const size_t kvq_fixed_bytes = kvq_req
+        ? strata::ink::kvq::InkKvqStore::estimate_vram_bytes(std::max(p.eff_chunk, 64), opts.max_ctx, in.build_screen ? 16 : 1)
+        : 0ull;
+    p.min_kv_bytes = (swa_host ? 0ull : (size_t)40 * in.max_slots * eff_swa_r * p.per_visit_pos)
                    + (size_t)strata::ink::kInkVisits * in.max_slots * 3 * strata::ink::kInkSconvCh * 4
                    + (size_t)8 * in.max_slots * p.init_glob * p.per_visit_pos
                    + kvq_fixed_bytes;
@@ -218,19 +228,16 @@ static VramPlan plan_vram_reserve(const VramPlanIn& in) {
         if (strata::ink::df2_5090_c1_mix_wanted(in.gpu_id, in.max_slots)) { dv.attn = 1; dv.ffn = 3; }
         p.dspark_pad += (strata::ink::sm120_cfg(in.gpu_id).fast ? (strata::ink::df2_total_mib(dv, in.max_slots) - 200ull) : (strata::ink::df2_f32_path() ? strata::ink::df2_total_mib(dv, in.max_slots) - 100ull : 42ull * (size_t)std::min(in.max_slots, 8))) << 20;   // NV-OLDER (below sm_80): the whole drafter (FP32 matrices, block weights, scratch, rings), as the RTX 50 fast branch counts it: with 4 slots the planned K/V + workspace side exceeds the 1850 MiB figure below, and the drafter then took the last MiB (2080 Ti, --parallel 4: out of memory at the first request)   // the compact (pack) loader leaves DSpark's weights off the card
     }
-    // Single-slot <=20 GiB slab runs (no-draft or DSpark) use contiguous KV/act slabs + 4 MiB cuBLAS workspace (~1.10-1.28 GiB total runner+KV+DSpark at chunk 512).
-    static const bool slab_res_on = [] { const char* e = std::getenv("STRATA_INK_SLAB"); return !(e && e[0] == '0'); }();
-    const bool tight_slab_16g = slab_res_on && !opt5060.pack && in.max_slots == 1 &&
-                                !(in.build_screen && strata::ink::InkDFlash2::requested()) &&
-                                in.total_vram > (13ull << 30) && in.total_vram <= (20ull << 30);
     p.ws_pad = opt5060.pack
         ? ((in.max_slots >= 16 ? (700ull << 20) : (420ull << 20)) + p.dspark_pad)
-        : (tight_slab_16g
-            ? ((448ull << 20) + (in.build_screen ? (192ull << 20) : 0ull))
-            : (((in.max_slots >= 8) ? (1280ull << 20)
-               : ((in.total_vram >= (20ull << 30)) ? (960ull << 20)
-                : (in.total_vram <= (13ull << 30)) ? (512ull << 20)
-                                                   : (832ull << 20))) + p.dspark_pad));
+        : (kvq_phase_16g
+            ? ((256ull << 20) + (in.build_screen ? (96ull << 20) : 0ull))
+            : (tight_slab_16g
+                ? ((448ull << 20) + (in.build_screen ? (192ull << 20) : 0ull))
+                : (((in.max_slots >= 8) ? (1280ull << 20)
+                   : ((in.total_vram >= (20ull << 30)) ? (960ull << 20)
+                    : (in.total_vram <= (13ull << 30)) ? (512ull << 20)
+                                                       : (832ull << 20))) + p.dspark_pad)));
     // LCTX (PERF-LONGCTX), "K/V before experts" (STRATA_INK_KV_FIRST=1, off by default): on a card whose experts do not all fit, the K/V of the WHOLE chosen context, the
     // DSpark state of every context token and a growth margin are set aside before the experts get the rest, so the global K/V stays in VRAM (no host tail: 64K 9.9 -> 28.5 tok/s,
     // 128K 5.6 -> 23.0 on a 5060 Ti 16 GB, f-lctx RESULTS-LCTX.md section 3). The rule keeps at least 1.5 GiB for the experts; when the K/V does not fit with that, the shipped
@@ -727,6 +734,9 @@ public:
 
         strata::ink::sm120_plan_slots_ref().store(max_slots_);
         strata::ink::sm120_plan_swa_host_bytes_ref().store(plan.swa_host_bytes);
+        const bool kvq_plan_flag = (opts.kvq || (std::getenv("STRATA_INK_KVQ") && std::getenv("STRATA_INK_KVQ")[0] == '1')) &&
+                                   max_slots_ == 1 && !(std::getenv("STRATA_INK_KVQ_PHASE_SEP") && std::getenv("STRATA_INK_KVQ_PHASE_SEP")[0] == '0');
+        strata::ink::sm120_plan_kvq_ref().store(kvq_plan_flag);
         model_.compact_elastic_ctx = std::max(256, opts.max_ctx);   // the COMPACT elastic pool is limited to the contexts it is proven for (STRATA_INK_ELASTIC_COMPACT_MAX_CTX, default 262144)
         // Load .strata v1.1 / .gguf (Unsloth + ggml-org) / HF safetensors trunk + experts (Single-GPU, EP2, Layer-Split, or 4-tier GPU+RAM+SSD!)
         // A card with too little free memory for even the shared layers (the trunk) is a refusal with a message, not the fatal GPU error that ends the engine (PLAN-0225 item 24).
@@ -898,7 +908,11 @@ public:
             }
         }
         strata::ink::ink_alloc_throws() = false;
-        if (dspark_ && dspark_->ready) runner_->tc_rule_block = true;   // the default rule of the tensor-core attention is for a run without the drafter (a drafter's 12-row verify lost 4 to 6 % with it)
+        if (dspark_ && dspark_->ready) {
+            runner_->tc_rule_block = true;   // the default rule of the tensor-core attention is for a run without the drafter (a drafter's 12-row verify lost 4 to 6 % with it)
+            runner_->on_act_realloc_ctx = dspark_.get();
+            runner_->on_act_realloc_fn  = [](void* p) { static_cast<strata::ink::InkDSpark*>(p)->drop_graphs(); };
+        }
         // #6770: the K/V of one slot grows through virtual memory (no copy), so with --kv-offload off it can use every free byte; what it can still hold after the drafter took its share
         // is what the context may be. The plan at the start (before the drafter's fused weights, the DFlash 2 codebooks and rings) cannot know that: the context the server announces is
         // set here, to what the card really reaches (never above what was asked), instead of a number that fails at run time with a gigabyte free.

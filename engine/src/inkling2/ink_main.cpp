@@ -1175,6 +1175,7 @@ int main(int argc, char** argv) {
         } else if (a == "--draft") {
             cfg.draft_mode = next();
             cfg.bopts.enable_dspark = (cfg.draft_mode != "off");
+            if (cfg.draft_mode == "off" && cfg.bopts.dspark_path.empty()) cfg.bopts.dspark_path = "none";
             cfg.bopts.draft_forced = (cfg.draft_mode == "on");
         } else if (a == "--draft-beam") {
             cfg.bopts.spec_beam = std::atoi(next().c_str());

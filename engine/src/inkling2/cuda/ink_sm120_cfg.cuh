@@ -395,6 +395,10 @@ inline std::atomic<size_t>& sm120_plan_swa_host_bytes_ref() noexcept {
     static std::atomic<size_t> v{0};
     return v;
 }
+inline std::atomic<bool>& sm120_plan_kvq_ref() noexcept {
+    static std::atomic<bool> v{false};
+    return v;
+}
 
 inline void sm120_compact_refuse(int dev) noexcept {
     Sm120Cfg& s = const_cast<Sm120Cfg&>(sm120_cfg(dev));   // static, non-const storage underneath

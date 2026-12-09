@@ -862,9 +862,9 @@ struct GgufAdapter {
 
         // 3. Optional external DSpark drafter (either mtp.safetensors or dspark-*.gguf!)
         //    Auto-discover companion dspark-*.gguf / mtp.safetensors in the model directory when not explicitly provided.
-        std::string dspark_file = explicit_dspark;
+        std::string dspark_file = (explicit_dspark == "none") ? "" : explicit_dspark;
         const size_t dspark_arena0 = sec1_arena.size();
-        if (dspark_file.empty()) {
+        if (dspark_file.empty() && explicit_dspark != "none") {
             const size_t sep = path.find_last_of("/\\");
             const std::string dir_path = (sep != std::string::npos) ? path.substr(0, sep) : ".";
             try {
