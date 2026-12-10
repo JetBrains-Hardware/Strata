@@ -102,4 +102,10 @@ int fused_gr_variant();
 void fused_gr_persist_init();
 bool fused_gr_read_persist(const FusedGrArgs* a, int n_tok, void* stream);
 
+/// CUDA sm_90+ repacked 8-bit hyper-connection read (hc8, ported from sergqwer/strata-nvfp4, MIT):
+/// repacks Q8_0 w_down / w_up weights in place into 16-byte aligned int8 codes followed by fp16 scales
+/// (identical VRAM) and runs the PDL-enabled hc8_down / hc8_upq kernels. STRATA_HC8_NV=0 disables.
+bool fused_gr_hc8_on();
+bool fused_gr_hc8_repack(void* q8, int64_t n_blocks);
+
 }  // namespace strata::kernels

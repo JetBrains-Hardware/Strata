@@ -609,6 +609,20 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 err = "native dense (STRATA_HC_Q8): quantizing the projections failed"; return false;
             }
         }
+        if (hc_q8_env() && strata::kernels::fused_gr_hc8_on()) {
+            size_t repacked = 0;
+            for (const auto& [name, ref] : table.table_) {
+                if (ref.hc_q8 == nullptr) continue;
+                if (!(name.ends_with("_down.weight") || name.ends_with("_up.weight"))) continue;
+                if (ref.elements <= 0 || (ref.elements % 32) != 0) continue;
+                if (!strata::kernels::fused_gr_hc8_repack(const_cast<void*>(ref.hc_q8), (int64_t) (ref.elements / 32))) {
+                    err = "native dense (STRATA_HC_Q8): hc8 repack failed on " + name; return false;
+                }
+                ++repacked;
+            }
+            if (repacked > 0)
+                std::fprintf(stderr, "strata: STRATA_HC_Q8: %zu hyper-connection projections repacked for the hc8 read\n", repacked);
+        }
         if (hc_q8_env()) {   // the scratches of hc_bf16_view (rows without a bf16 copy), here and not on first use
             uint64_t elems = 0;
             for (const auto& [name, ref] : table.table_)
