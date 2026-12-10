@@ -62,7 +62,7 @@ To prepare a self-contained Qwen4-35B-A3B bundle (or `.zip`) from Hugging Face a
 
 Default `--kv-resident 0` keeps full KV in VRAM (early prefetch stays inactive with zero overhead). Passing `--kv-resident N` enables streamed KV with early speculative KV prefetch active by default (`--kv-early-pf on|off` toggles it explicitly).
 
-- **16 GB / 12 GB GPU (recommended low-RAM recipe -- rolling 1 GiB shadow pool + `--ple-io direct` + `incoai/Qwen4-35B-A3B-DFlash2` `q4_0-selq4` drafter; `15.6 GiB` RAM / `274.1 t/s` on 16 GB, `19.6 GiB` RAM / `194.9 t/s` on 12 GB):**
+- **16 GB / 12 GB GPU (recommended low-RAM recipe -- rolling 1 GiB shadow pool + `--ple-io direct` + `--adapt-every 1 --adapt-decay 0.85` + `incoai/Qwen4-35B-A3B-DFlash2` `q4_0-selq4`; `UD-Q4_K_XL`: `15.6 GiB` RAM / `293.4 t/s` on 16 GB; `NVFP4-Q8`: `11.4-12.0 GiB` RAM / `312-351 t/s` on 16 GB, `16.0 GiB` RAM / `205-224 t/s` on 12 GB):**
   ```bash
   # One-time pack of incoai/Qwen4-35B-A3B-DFlash2 (Apache-2.0, long-context fine-tuned DFlash2, 222.7 MB / 399 MiB VRAM):
   python terminal/tools/dflash2_pack.py incoai-dflash2/model.safetensors incoai-dflash2/config.json \
@@ -75,7 +75,7 @@ Default `--kv-resident 0` keeps full KV in VRAM (early prefetch stays inactive w
     --kv-resident 16384 --kv-early-pf on --kv-early-lead 1 --kv-early-max-miss 512 \
     --kv-early-rows 0 --kv-early-hc on \
     --resident-experts --exchange-rotate on --resident-shadow-mb 1024 --shadow-bg-d2h 32 \
-    --ple-io direct \
+    --adapt-every 1 --adapt-decay 0.85 --ple-io direct \
     --draft dflash2 --draft-model qwen4-35b-a3b-dflash2-incoai.q4_0-selq4.pack \
     --draft-tap block-input --draft-fallback none --spec 6 --draft-conf 0.35 \
     --mtp-draft-vocab terminal/data/draft_vocab.bin
@@ -86,11 +86,15 @@ Default `--kv-resident 0` keeps full KV in VRAM (early prefetch stays inactive w
     --kv-resident 16384 --kv-early-pf on --kv-early-lead 1 --kv-early-max-miss 512 \
     --kv-early-rows 0 --kv-early-hc on \
     --resident-experts --exchange-rotate on --resident-shadow-mb 1024 --shadow-bg-d2h 32 \
-    --ple-io direct --draft-model qwen4-35b-a3b-dflash2-incoai.q4_0-selq4.pack
+    --adapt-every 1 --adapt-decay 0.85 --ple-io direct \
+    --draft-model qwen4-35b-a3b-dflash2-incoai.q4_0-selq4.pack
   # Notes:
+  # - --adapt-every 1 --adapt-decay 0.85 keeps the rolling shadow pool 99.94-100% ahead of evictions (0-19 sync D2H
+  #   swaps over 8,192 tokens) and cuts 16 GB verify step latency by 1.0-1.4 ms/step (+11.5-14.3% faster).
   # - DFlash2 q4_0-selq4 uses 399 MiB VRAM vs MTP's ~1.08 GiB (+182-185 extra GPU experts on 12/16 GB!).
   # - --ple-io direct saves 10.7 GiB RAM and ~4.5 s load time at <0.7% steady-state decode cost on NVMe.
-  # - On slow SATA/HDD storage (or 64+ GB RAM machines), pass --ple-io ram (or omit --ple-io).
+  # - For Blackwell GPUs, packing an NVFP4 GGUF (e.g. Avifenesh/Qwen4-35B-A3B-NVFP4-MTP-GGUF) cuts another ~3.6 GiB RAM
+  #   and adds +788 GPU experts on 16 GB (+15-18% faster decode).
   ```
 
 - **32 GB GPU (up to ~300k context, full-VRAM KV + 10,240/10,240 GPU experts -- duplicate 19.92 GiB host arena auto-skipped on CUDA):**
@@ -205,7 +209,11 @@ Setup: `--kv int8 --max-context 311296 --prefill 4096 --mtp --spec 4`, 2 reps (r
 | **Shadow Pool** (`--resident-experts --exchange-rotate on --resident-shadow-mb 1024`) | **16 GB** | `14.1 s` | **`26.58 GiB` (`-9.0 GiB`)** | **`11,985`** | `6,208 tok` (`25.0 s`, stop) | **`248.7 t/s`** (`10.26 ms`, `2.55`, **`96.6%`**) | `94.0%` | **`29,981 / 2,620` (`92.0%`)** |
 | **Shadow Pool + `--ple-io direct` (MTP)** | **16 GB** | **`9.1 s`** | **`15.92 GiB` (`-19.7 GiB`!)** | `11,182` | `8,192 tok` (`33.2 s`, cap) | **`246.9 t/s`** (`10.13 ms`, `2.50`, `95.9%`) | `94.4%` | `38,131 / 3,000` (`92.7%`) |
 | **Shadow Pool + `--ple-io direct` + DFlash2 RadixArk (`--spec 6`)** | **16 GB** | **`8.0 s`** | **`15.60 GiB` (`-20.0 GiB`!)** | `11,759` | `8,192 tok` (`30.5 s`, cap) | **`268.2 t/s`** (`9.80 ms`, `2.63`, **`104.2%`**) | `93.9%` | `+182` GPU exp (`4,879`) |
-| **Shadow Pool + `--ple-io direct` + DFlash2 IncoAI (`--spec 6`)** | **16 GB** | **`9.1 s`** | **`15.60 GiB` (`-20.0 GiB`!)** | `11,366` | `8,192 tok` (`29.9 s`, cap) | **`274.1 t/s`** (`11.21 ms`, **`3.07`**, **`106.5%`**) | `93.5%` | `+182` GPU exp (`4,879`) |
+| **Shadow Pool + `--ple-io direct` + DFlash2 IncoAI (`--spec 6`)** | **16 GB** | **`9.1 s`** | **`15.60 GiB` (`-20.0 GiB`!)** | `11,366` | `8,192 tok` (`29.9 s`, cap) | **`274.1 t/s`** (`11.21 ms`, `3.07`, `106.5%`) | `93.5%` | `+182` GPU exp (`4,879`) |
+| **Same + `--adapt-every 1 --adapt-decay 0.85`** | **16 GB** | **`8.9 s`** | **`15.60 GiB` (`-20.0 GiB`!)** | `11,524` | `8,192 tok` (`27.9 s`, cap) | **`293.4 t/s`** (**`9.81 ms`**, `2.88`, **`114.0%`**) | **`94.6%`** | **`33,422 / 19` (`99.94%`!)** |
+| **Strata NVFP4-Q8** (`Avifenesh`, shadow + `ple-direct` + DFlash2 IncoAI + `ae=1`) | **16 GB** | **`7.0 s`** | **`11.96 GiB` (`-23.6 GiB`!)** | `11,186` | `8,192 tok` (`26.3 s`, cap) | **`311.5 t/s`** (**`8.61 ms`**, `2.68`) | **`96.1%`** | **`22,669 / 0` (`100.0%`!)** |
+| *Strata NVFP4-Q8 (matched `15,352 MiB` VRAM, `ae=1`)* | *16 GB* | *`7.1 s`* | ***`11.37 GiB`*** | *`11,202`* | *`8,192 tok` (`23.3 s`)* | ***`351.3 t/s`*** (***`8.37 ms`***, *`2.94`*) | ***`96.9%`*** | ***`17,615 / 0` (`100.0%`!)*** |
+| *Reference: Basalt v0.7.2 NVFP4 (`15,352 MiB` VRAM, `dmtp`, `6,490` GPU exp)* | *16 GB* | *`10.5 s`* | *`21.16 GiB`* | *`14,201`* | *`8,192 tok` (`16.5 s`)* | *`496.6 t/s` (`7.14 ms`, `3.54`)* | *`97.8%`* | *n/a* |
 | Default (`arena_src`, `--ple-io ram`, MTP) | 12 GB | `13.5 s` | `35.58 GiB` | `10,311` | `7,503 tok` (`43.7 s`, stop) | **`171.7 t/s`** (`14.40 ms`, `2.47`) | `83.7%` | n/a |
 | **Shadow Pool** (`--resident-experts --exchange-rotate on --resident-shadow-mb 1024`, MTP) | **12 GB** | `14.1 s` | **`30.56 GiB` (`-5.0 GiB`)** | `10,294` | `8,192 tok` (`48.8 s`, cap) | **`167.8 t/s`** (`15.45 ms`, `2.59`, `97.7%`) | `82.4%` | `72,348 / 96` (`99.87%`!) |
 | **Shadow Pool + `--ple-io direct` (MTP)** | **12 GB** | **`9.0 s`** | **`19.92 GiB` (`-15.7 GiB`!)** | `9,697` | `8,192 tok` (`48.8 s`, cap) | **`167.7 t/s`** (`16.40 ms`, `2.75`, `97.7%`) | `81.2%` | `72,059 / 123` (`99.83%`!) |
