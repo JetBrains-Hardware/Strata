@@ -726,9 +726,15 @@ class TestQwen4ConfigSynthesis(unittest.TestCase):
                     "--kv-early-max-miss", "1024",
                     "--kv-early-rows", "2",
                     "--kv-early-hc", "off",
+                    "--resident-experts",
+                    "--exchange-rotate", "on",
+                    "--resident-shadow-mb", "1024",
+                    "--shadow-bg-d2h", "32",
+                    "--ple-io", "direct",
                 ]
             )
             args = cfg["args"]
+            self.assertIn("--resident-experts", args)
             for flag, val in (
                 ("--vram-reserve-mib", "16735"),
                 ("--kv-resident", "16384"),
@@ -737,6 +743,10 @@ class TestQwen4ConfigSynthesis(unittest.TestCase):
                 ("--kv-early-max-miss", "1024"),
                 ("--kv-early-rows", "2"),
                 ("--kv-early-hc", "off"),
+                ("--exchange-rotate", "on"),
+                ("--resident-shadow-mb", "1024"),
+                ("--shadow-bg-d2h", "32"),
+                ("--ple-io", "direct"),
             ):
                 self.assertIn(flag, args)
                 self.assertEqual(args[args.index(flag) + 1], val)

@@ -853,6 +853,9 @@ struct Options {
     int64_t kv_early_max_miss = -1;    ///< early KV prefetch max missed blocks/slots (-1: default/env, >=0)
     int kv_early_rows = -1;            ///< early KV prefetch verify row cap (-1: default/env, 0: all rows)
     int kv_early_hc = -1;              ///< early KV prefetch target hc_attn read (-1: default/env, 0: off, 1: on)
+    int exchange_rotate = -1;          ///< STRATA_EXCHANGE_ROTATE override (-1: default/env, 0: off, 1: on)
+    int64_t resident_shadow_mb = -1;   ///< STRATA_RESIDENT_SHADOW_MB override (-1: default/env, 0: off, >0: MiB)
+    int shadow_bg_d2h = -1;            ///< STRATA_SHADOW_BG_D2H override (-1: default/env, 0: off, >0: experts/round)
     bool kv_grow = false;              ///< the elastic K/V (--kv-grow, STRATA_KV_GROW=1; kvg_ensure)
     std::string dump_residual;
     /// The head input, `bb.mixed`.  It exists so the head can be SPLIT: steps 1-4 (the per-stream norm, the two
@@ -1572,6 +1575,12 @@ void usage() {
                  "  --resident-experts   the low-RAM PC's resident mode (setup): --mmap-experts --resident-cpu-experts\n"
                  "                       with the copy page-locked when possible, 4 GiB headroom, plain mmap if it\n"
                  "                       does not fit.  Same answers as --mmap-experts for the same placement.\n"
+                 "  --exchange-rotate on|off  zero-memcpy exchange buffer rotation in --resident-experts mode\n"
+                 "                       (default off; STRATA_EXCHANGE_ROTATE=1|0)\n"
+                 "  --resident-shadow-mb N    rolling quiet-PCIe shadow RAM budget in MiB for --resident-experts\n"
+                 "                       (default 1024 with rotation, 0=off, >0 implies rotation; STRATA_RESIDENT_SHADOW_MB=N)\n"
+                 "  --shadow-bg-d2h N    max quiet-PCIe async D2H pre-shadows launched per adaptive round (default 32,\n"
+                 "                       0=off; STRATA_SHADOW_BG_D2H=N)\n"
                  "  --ram-keep-gib W     RAM to leave free for your own work, in GiB (default 0; STRATA_RAM_KEEP_GIB is the\n"
                  "                       same).  The expert arena is used only if W GiB stay available after it; otherwise\n"
                  "                       the hottest experts are kept in a RAM copy that leaves max(W, 8 GiB on Windows /\n"
@@ -4495,6 +4504,20 @@ int main(int argc, char** argv) {
             if (const char* v = std::getenv("STRATA_RESIDENT_HEADROOM_GIB"); v != nullptr && std::atof(v) >= 0.0)
                 o.resident_headroom = (uint64_t) (std::atof(v) * 1073741824.0);
         }
+        else if (a == "--exchange-rotate" || a == "--resident-shadow-mb" || a == "--shadow-bg-d2h") {
+            if (a == "--exchange-rotate") {
+                const std::string v = next("--exchange-rotate");
+                if (v == "on" || v == "1" || v == "true") o.exchange_rotate = 1;
+                else if (v == "off" || v == "0" || v == "false") o.exchange_rotate = 0;
+                else { std::fprintf(stderr, "strata generate: --exchange-rotate expects on|off|1|0, got '%s'\n", v.c_str()); return 2; }
+            } else if (a == "--resident-shadow-mb") {
+                o.resident_shadow_mb = std::atoll(next("--resident-shadow-mb"));
+                if (o.resident_shadow_mb < 0) { std::fprintf(stderr, "strata generate: --resident-shadow-mb must be >= 0\n"); return 2; }
+            } else {
+                o.shadow_bg_d2h = std::atoi(next("--shadow-bg-d2h"));
+                if (o.shadow_bg_d2h < 0) { std::fprintf(stderr, "strata generate: --shadow-bg-d2h must be >= 0\n"); return 2; }
+            }
+        }
         else if (a == "--ram-keep-gib") {
             const double gib = std::atof(next("--ram-keep-gib"));
             if (!(gib >= 0.0)) { std::fprintf(stderr, "strata generate: --ram-keep-gib needs N >= 0\n"); return 2; }
@@ -5504,6 +5527,9 @@ int main(int argc, char** argv) {
         if (o.kv_early_max_miss >= 0) set_env_kv("STRATA_KV_EARLY_MAX_MISS", std::to_string(o.kv_early_max_miss));
         if (o.kv_early_rows >= 0) set_env_kv("STRATA_KV_EARLY_ROWS", std::to_string(o.kv_early_rows));
         if (o.kv_early_hc >= 0) set_env_kv("STRATA_KV_EARLY_HC", o.kv_early_hc ? "1" : "0");
+        if (o.exchange_rotate >= 0) set_env_kv("STRATA_EXCHANGE_ROTATE", o.exchange_rotate ? "1" : "0");
+        if (o.resident_shadow_mb >= 0) set_env_kv("STRATA_RESIDENT_SHADOW_MB", std::to_string(o.resident_shadow_mb));
+        if (o.shadow_bg_d2h >= 0) set_env_kv("STRATA_SHADOW_BG_D2H", std::to_string(o.shadow_bg_d2h));
     }
     // Prompt lookup (the suffix drafter, on by default): the MTP keeps its --spec windows and a lookup window may be
     // up to 2 tokens longer; the draft policy (strata/spec/draft_policy.hpp) takes one only where it pays. Code

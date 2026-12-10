@@ -591,7 +591,8 @@ def _find_inkling_tokenizer(model_path: Path, explicit: str | None) -> Path:
 
 def _check_disallowed_family_flags(args: argparse.Namespace, family: str, flags: Sequence[tuple[str, str]]) -> None:
     for attr, cli_name in flags:
-        if getattr(args, attr, None) is not None:
+        val = getattr(args, attr, None)
+        if val is not None and val is not False:
             raise ConfigError(f"{cli_name} is not supported for {family} models")
 
 
@@ -602,6 +603,11 @@ _QWEN4_ONLY_FLAGS: tuple[tuple[str, str], ...] = (
     ("kv_early_max_miss", "--kv-early-max-miss"),
     ("kv_early_rows", "--kv-early-rows"),
     ("kv_early_hc", "--kv-early-hc"),
+    ("resident_experts", "--resident-experts"),
+    ("exchange_rotate", "--exchange-rotate"),
+    ("resident_shadow_mb", "--resident-shadow-mb"),
+    ("shadow_bg_d2h", "--shadow-bg-d2h"),
+    ("ple_io", "--ple-io"),
 )
 
 _INKLING_ONLY_FLAGS: tuple[tuple[str, str], ...] = (
@@ -900,6 +906,8 @@ def build_qwen4_config(
         "--vram-reserve-mib", vram_reserve_str,
         "--kv", kv,
     ]
+    if getattr(args, "resident_experts", False):
+        engine_args.append("--resident-experts")
     for attr, cli_name in (
         ("kv_resident", "--kv-resident"),
         ("kv_early_pf", "--kv-early-pf"),
@@ -907,6 +915,10 @@ def build_qwen4_config(
         ("kv_early_max_miss", "--kv-early-max-miss"),
         ("kv_early_rows", "--kv-early-rows"),
         ("kv_early_hc", "--kv-early-hc"),
+        ("exchange_rotate", "--exchange-rotate"),
+        ("resident_shadow_mb", "--resident-shadow-mb"),
+        ("shadow_bg_d2h", "--shadow-bg-d2h"),
+        ("ple_io", "--ple-io"),
     ):
         val = getattr(args, attr, None)
         if val is not None:
@@ -1307,6 +1319,11 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--kv-early-max-miss", type=int, default=None, metavar="INT", help="(Qwen4, with --kv-resident) Max KV blocks/slots prefetched per QSA call (default 512, e.g. 512 or 1024).")
     ap.add_argument("--kv-early-rows", type=int, default=None, metavar="INT", help="(Qwen4, with --kv-resident) Verify rows scored/prefetched per step (default 0=all).")
     ap.add_argument("--kv-early-hc", choices=("on", "off"), default=None, help="(Qwen4, with --kv-resident) Apply target QSA hc_attn read-only before speculative indexer (default on).")
+    ap.add_argument("--resident-experts", action="store_true", default=False, help="(Qwen4) Keep only non-VRAM expert complement in pinned RAM (eliminates VRAM/RAM expert duplication).")
+    ap.add_argument("--exchange-rotate", choices=("on", "off"), default=None, help="(Qwen4, with --resident-experts) Zero-memcpy exchange buffer rotation (default off).")
+    ap.add_argument("--resident-shadow-mb", type=int, default=None, metavar="INT", help="(Qwen4, with --resident-experts) Rolling quiet-PCIe shadow RAM pool in MiB (default 1024 with rotation, 0=off).")
+    ap.add_argument("--shadow-bg-d2h", type=int, default=None, metavar="INT", help="(Qwen4, with --resident-shadow-mb) Max quiet-PCIe async D2H pre-shadows per adaptive round (default 32, 0=off).")
+    ap.add_argument("--ple-io", choices=("auto", "ram", "direct"), default=None, help="(Qwen4) Per-Layer Embedding table placement: ram (~10.7 GiB RAM) or direct (NVMe streaming, saves 10.7 GiB RAM).")
     ap.add_argument("--parallel", type=int, default=None, metavar="INT", help="Concurrent request slots.")
     ap.add_argument("--reasoning", choices=("on", "off"), default=None, help="Default reasoning/thinking mode.")
     ap.add_argument("--no-vision", action="store_true", help="Disable image/vision support.")
