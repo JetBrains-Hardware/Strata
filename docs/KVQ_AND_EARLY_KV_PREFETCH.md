@@ -227,16 +227,29 @@ Setup: `128k` ctx (`320k` for 300k), greedy, `--emulate-vram-mib 16303` (16 GB) 
 - 16 GB (`--chunk 2048`, 100% GPU experts): `req_32k` mean `KL = 0.006304`, `p95 = 0.0397`, top-1 **`97%`**, top-5 `100%`, `ppl_ratio = 1.0060`; `req_76k` mean `KL = 0.009450`, `p95 = 0.0515`, top-1 **`94%`**, top-5 `100%`, `ppl_ratio = 1.0095`.
 - 12 GB (`--chunk 1024 --tier-shadow-mb 1024`, hybrid shadow-complement): `req_32k` mean `KL = 0.006137`, `p95 = 0.0330`, top-1 **`97%`**, top-5 `100%`, `ppl_ratio = 1.0065`; `req_76k` mean `KL = 0.009025`, `p95 = 0.0299`, top-1 **`92%`**, top-5 `100%`, `ppl_ratio = 1.0125`.
 
-#### 3.2.1 Inkling Host RAM & Shadow-Complement `InkTier` Benchmarks (32k / 76k / 300k, RTX 5090)
+#### 3.2.1 Inkling Host RAM & Shadow-Complement `InkTier` Benchmarks (RTX 5090, no repeated requests)
 
-| Config (`UD-Q3_K_XL.gguf`, `--kv kvq --draft off`) | VRAM Cap | Pinned Expert Arena | Host RAM WS (Load / 300k) | 32k PP / TG | 76k PP / TG | 300k PP / TG | Sync D2H |
+**A. Realistic 5-turn growing-prefix agent session with long natural decode (`req_76k` turns: `46.4k -> 59.1k -> 69.5k -> 73.5k` preheat + `76.1k -> 80.2k` design-doc turn generating `4,096 tok` over `27-72 s`, `--max-context 131072`):**
+
+| Config (`UD-Q3_K_XL.gguf`, `--kv kvq`) | VRAM Cap | Pinned Expert Arena | RAM WS (Load / @80k / Peak) | T1 (`46.4k`) PP | T5 Gen Tok (Time) | T5 Steady TG (`t/s`) |
+|---|---|---:|---:|---:|---:|---:|
+| Full-dup (`--tier-shadow-mb 12288`, legacy `TIER=1` equiv) | 12 GB | `12.20 GB` | `14.14 / 16.15 / 16.22 GiB` | `3,720` | `4,096 tok` (`59.8 s`) | `68.5 t/s` |
+| Static (`STRATA_INK_TIER=0`, no swap) | 12 GB | `4.60 GB` | `7.04 / 9.06 / 9.12 GiB` | `3,983` | `4,096 tok` (`71.7 s`) | `57.1 t/s` (`-16.6%`) |
+| Zero-shadow complement (`--tier-shadow-mb 0`, sync D2H) | 12 GB | `4.60 GB` | `7.07 / 9.08 / 9.15 GiB` | `3,706` | `4,096 tok` (`61.2 s`) | `66.9 t/s` (`-2.3%`) |
+| **Shadow-Complement (`--tier-shadow-mb 1024 --tier-bg-d2h 6`)** | **12 GB** | **`5.67 GB`** | **`8.06 / 10.07 / 10.14 GiB` (`-6.08 GiB`!)** | **`3,699`** | **`4,096 tok` (`57.2 s`)** | **`71.3 t/s` (`+4.1%` vs full-dup!)** |
+| **16 GB `--kv kvq --chunk 2048 --draft off`** | **16 GB** | **`0 GB`** | **`2.78 / 4.81 / 5.32 GiB`** | **`6,747`** | **`4,096 tok` (`35.8 s`)** | **`114.5 t/s`** |
+| **16 GB `--kv kvq --chunk 2048` + `Ninnix96` DSpark** | **16 GB** | **`0 GB`** | **`2.78 / 4.89 / 6.32 GiB`** | **`6,655`** | **`4,096 tok` (`26.8 s`)** | **`152.6 t/s` (`+33.3%`)** |
+
+**B. Cold single-shot (`r0` only, `32k / 76k / 300k`, `512 tok` cap per request; `req_76k` stopped at `154-167 tok` on `tool_calls` where noted):**
+
+| Config (`UD-Q3_K_XL.gguf`, `--kv kvq --draft off`) | VRAM Cap | Pinned Expert Arena | Host RAM WS (Load / 300k) | 32k PP / TG (`512t`) | 76k PP / TG (`512t`*) | 300k PP / TG (`512t`) | Sync D2H |
 |---|---|---:|---:|---:|---:|---:|---:|
 | Legacy `STRATA_INK_TIER=1` (full-dup, pre-release) | 12 GB | `12.20 GB` | `16.24 / 23.01 GiB` | `3,570` / `68.8` | `3,855` / `69.8` | `2,864` / `59.4` | `0` |
-| Static `STRATA_INK_TIER=0` (no dup, pre-release) | 12 GB | `4.60 GB` | `9.15 / 15.92 GiB` | `3,941` / `58.8` | `3,829` / `57.4` | `3,027` / `51.7` | `0` |
+| Static `STRATA_INK_TIER=0` (no dup, pre-release) | 12 GB | `4.60 GB` | `9.15 / 15.92 GiB` | `3,941` / `58.8` | `3,829` / `57.4` (`167t`) | `3,027` / `51.7` | `0` |
 | Zero-shadow complement (`--tier-shadow-mb 0`) | 12 GB | `4.60 GB` | `7.09 / 13.86 GiB` | `3,664` / `65.3` | `4,063` / `65.4` | `2,933` / `56.7` | `2,422` |
 | **Shadow-Complement (`--tier-shadow-mb 1024 --tier-bg-d2h 6`)** | **12 GB** | **`5.67 GB`** | **`8.09 / 14.85 GiB`** | **`3,590` / `66.4`** | **`3,987` / `68.4`** | **`2,963` / `59.3`** | **`0`** |
 | 16 GB `--kv kvq --chunk 2048` (0 host experts, post-release) | 16 GB | `0 GB` | **`2.80 / 9.58 GiB`** | `6,606` / `123.3` | `6,572` / `115.0` | `4,969` / `88.7` | `0` |
-| 16 GB hybrid (`--kv fp8 --chunk 512 + DSpark`, 111 host exp) | 16 GB | **`1.47 GB`** *(was `12.20 GB`)* | **`4.13 / 4.23 GiB`** *(load/76k)* | `5,256` / `122.0` | `4,848` / `119.5` | *(use `--kv kvq` @300k)* | `0` *(at <=76k)* |
+| 16 GB hybrid (`--kv fp8 --chunk 512 + DSpark`, 111 host exp) | 16 GB | **`1.47 GB`** *(was `12.20 GB`)* | **`4.13 / 4.23 GiB`** *(load/76k)* | `5,256` / `122.0` | `4,848` / `119.5` (`154t`) | *(use `--kv kvq` @300k)* | `0` *(at <=76k)* |
 
-- **12 GB total RAM reduction**: **`-8.15 GiB` (`-50%` at load, `23.01 -> 14.85 GiB` at 300k)** via `-6.08 GiB` shadow-complement expert arena + `-2.08 GiB` `InkModelFile::release_load_buffers()`, with **0 sync D2H stalls**, `+3.4-3.5%` faster 76k/300k prefill, and matching 300k decode (`59.3` vs `59.4 t/s`).
-- **16 GB non-KVQ note**: `--kv fp8` at 300k requires `4.88 GiB` of elastic KV shedding which exceeds a `1 GiB` tail shadow pool; use `--kv kvq` for 300k on 16 GB (0 host experts, `9.58 GiB` RAM WS at 300k).
+- **12 GB total RAM reduction**: **`-8.15 GiB` (`-50%` at load, `23.01 -> 14.85 GiB` at 300k; `16.22 -> 10.14 GiB` in 80k growing-prefix session)** via `-6.08 GiB` shadow-complement expert arena + `-2.08 GiB` `InkModelFile::release_load_buffers()`, with **0 sync D2H stalls** and **`+4.1%` faster 4,096-token steady decode (`71.3` vs `68.5 t/s`)** vs full-dup.
+- **16 GB non-KVQ note**: `--kv fp8` at 300k requires `4.88 GiB` of elastic KV shedding which exceeds a `1 GiB` tail shadow pool; use `--kv kvq` for 300k on 16 GB (0 host experts, `4.81-4.89 GiB` steady RAM @80k, `9.58 GiB` @300k).
