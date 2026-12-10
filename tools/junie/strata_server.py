@@ -610,6 +610,8 @@ _QWEN4_ONLY_FLAGS: tuple[tuple[str, str], ...] = (
     ("ple_io", "--ple-io"),
     ("adapt_every", "--adapt-every"),
     ("adapt_decay", "--adapt-decay"),
+    ("adapt_nowait", "--adapt-nowait"),
+    ("draft_vocab", "--draft-vocab"),
 )
 
 _INKLING_ONLY_FLAGS: tuple[tuple[str, str], ...] = (
@@ -826,7 +828,26 @@ def _find_qwen4_dflash2(bundle_dir: Path, manifest: dict[str, Any] | None, expli
     return None
 
 
-def _find_qwen4_draft_vocab(bundle_dir: Path, layout: Layout) -> Path | None:
+def _find_qwen4_draft_vocab(bundle_dir: Path, layout: Layout, explicit: str | None = None) -> Path | None:
+    if explicit:
+        key = explicit.strip()
+        named = {
+            "default": "draft_vocab.bin",
+            "en": "draft_vocab_en.bin",
+            "latin": "draft_vocab_latin.bin",
+            "cyrillic": "draft_vocab_cyrillic.bin",
+            "fr": "draft_vocab_fr.bin",
+            "arabic": "draft_vocab_arabic.bin",
+        }
+        if key.lower() in named:
+            cand = layout.server_root / "data" / named[key.lower()]
+            if cand.is_file():
+                return cand
+            raise ConfigError(f"--draft-vocab {explicit!r} not found at {cand}")
+        p = Path(key).resolve()
+        if not p.is_file():
+            raise ConfigError(f"--draft-vocab file does not exist: {p}")
+        return p
     for cand in (
         bundle_dir / "draft_vocab.bin",
         bundle_dir / "mtp-rt" / "draft_vocab.bin",
@@ -959,6 +980,7 @@ def build_qwen4_config(
         ("ple_io", "--ple-io"),
         ("adapt_every", "--adapt-every"),
         ("adapt_decay", "--adapt-decay"),
+        ("adapt_nowait", "--adapt-nowait"),
     ):
         val = getattr(args, attr, None)
         if val is not None:
@@ -1070,7 +1092,7 @@ def build_qwen4_config(
                 "--spec", "6",
                 "--draft-conf", "0.35",
             ]
-            draft_vocab = _find_qwen4_draft_vocab(bundle_dir, layout)
+            draft_vocab = _find_qwen4_draft_vocab(bundle_dir, layout, getattr(args, "draft_vocab", None))
             if draft_vocab is not None:
                 engine_args += ["--mtp-draft-vocab", str(draft_vocab)]
         else:
@@ -1393,6 +1415,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--ple-io", choices=("direct", "mmap", "ram"), default=None, help="(Qwen4) Per-Layer Embedding table I/O: direct (unbuffered NVMe, saves 10.7 GiB RAM), mmap, or ram (lock 10.7 GiB in RAM).")
     ap.add_argument("--adapt-every", type=int, default=None, metavar="INT", help="(Qwen4) Adaptive expert tier cadence in decode windows (e.g. 1 with rolling shadow pool).")
     ap.add_argument("--adapt-decay", type=float, default=None, metavar="FLOAT", help="(Qwen4) Adaptive expert tier EMA decay per round (e.g. 0.85 with --adapt-every 1).")
+    ap.add_argument("--adapt-nowait", choices=("on", "off"), default=None, help="(Qwen4) Let the next verify window start before adaptive copies land (STRATA_ADAPT_NOWAIT=1|0).")
+    ap.add_argument("--draft-vocab", default=None, metavar="NAME|PATH", help="(Qwen4, with DFlash2) Draft vocabulary subset: default, en (40k tokens, -107 MiB VRAM & faster draft), latin, cyrillic, fr, arabic, or file path.")
     ap.add_argument("--parallel", type=int, default=None, metavar="INT", help="Concurrent request slots.")
     ap.add_argument("--reasoning", choices=("on", "off"), default=None, help="Default reasoning/thinking mode.")
     ap.add_argument("--no-vision", action="store_true", help="Disable image/vision support.")

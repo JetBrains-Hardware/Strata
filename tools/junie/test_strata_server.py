@@ -733,6 +733,7 @@ class TestQwen4ConfigSynthesis(unittest.TestCase):
                     "--ple-io", "direct",
                     "--adapt-every", "1",
                     "--adapt-decay", "0.85",
+                    "--adapt-nowait", "on",
                 ]
             )
             args = cfg["args"]
@@ -751,6 +752,7 @@ class TestQwen4ConfigSynthesis(unittest.TestCase):
                 ("--ple-io", "direct"),
                 ("--adapt-every", "1"),
                 ("--adapt-decay", "0.85"),
+                ("--adapt-nowait", "on"),
             ):
                 self.assertIn(flag, args)
                 self.assertEqual(args[args.index(flag) + 1], val)
@@ -776,6 +778,7 @@ class TestQwen4ConfigSynthesis(unittest.TestCase):
                     "--bin-dir", str(bin_dir),
                     "--model", str(bundle),
                     "--draft-model", str(df2),
+                    "--draft-vocab", "en",
                 ]
             )
             self.assertEqual(cfg["drafting"], "dflash2")
@@ -793,6 +796,8 @@ class TestQwen4ConfigSynthesis(unittest.TestCase):
             ):
                 self.assertIn(flag, args)
                 self.assertEqual(args[args.index(flag) + 1], val)
+            self.assertIn("--mtp-draft-vocab", args)
+            self.assertTrue(args[args.index("--mtp-draft-vocab") + 1].endswith("draft_vocab_en.bin"))
 
     def test_qwen4_missing_ple_errors_clearly(self):
         with tempfile.TemporaryDirectory() as td:
