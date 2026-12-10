@@ -1323,7 +1323,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--exchange-rotate", choices=("on", "off"), default=None, help="(Qwen4, with --resident-experts) Zero-memcpy exchange buffer rotation (default off).")
     ap.add_argument("--resident-shadow-mb", type=int, default=None, metavar="INT", help="(Qwen4, with --resident-experts) Rolling quiet-PCIe shadow RAM pool in MiB (default 1024 with rotation, 0=off).")
     ap.add_argument("--shadow-bg-d2h", type=int, default=None, metavar="INT", help="(Qwen4, with --resident-shadow-mb) Max quiet-PCIe async D2H pre-shadows per adaptive round (default 32, 0=off).")
-    ap.add_argument("--ple-io", choices=("auto", "ram", "direct"), default=None, help="(Qwen4) Per-Layer Embedding table placement: ram (~10.7 GiB RAM) or direct (NVMe streaming, saves 10.7 GiB RAM).")
+    ap.add_argument("--ple-io", choices=("direct", "mmap", "ram"), default=None, help="(Qwen4) Per-Layer Embedding table I/O: direct (unbuffered NVMe, saves 10.7 GiB RAM), mmap, or ram (lock 10.7 GiB in RAM).")
     ap.add_argument("--parallel", type=int, default=None, metavar="INT", help="Concurrent request slots.")
     ap.add_argument("--reasoning", choices=("on", "off"), default=None, help="Default reasoning/thinking mode.")
     ap.add_argument("--no-vision", action="store_true", help="Disable image/vision support.")

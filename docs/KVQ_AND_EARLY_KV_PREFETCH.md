@@ -106,7 +106,7 @@ CLI flags override their matching environment variables. `strata_server.py` vali
 | `--exchange-rotate on\|off` | `STRATA_EXCHANGE_ROTATE` | `off` | Zero-memcpy `ExchangeStorage` pointer rotation in `--resident-experts` mode | Eliminates host commit `memcpy` and enables the `1 GiB` rolling shadow pool by default |
 | `--resident-shadow-mb N` | `STRATA_RESIDENT_SHADOW_MB` | `1024` *(with rotation)* | Total exchange + rolling quiet-PCIe shadow RAM pool in MiB (`0` = stock rotation without shadow, `> 0` implies rotation) | Cuts blocking sync-D2H swaps by `82-97%` (`4,408 -> ~960` on 16 GB, `3,046 -> 384` on 12 GB) within `1.00 GiB` total |
 | `--shadow-bg-d2h N` | `STRATA_SHADOW_BG_D2H` | `32` | Max quiet-PCIe async D2H pre-shadows batched per adaptive round on non-blocking `shadow_stream` (`0` = off) | Single O(N) pass per round, GPU-ordered after `adapt_stream`, zero CPU sync |
-| `--ple-io auto\|ram\|direct` | `STRATA_PLE_AUTO_RAM` | `auto` | Per-Layer Embedding table (`10.7 GiB`): `ram` locks in host RAM, `direct` streams from NVMe SSD | `--ple-io direct` cuts another `10.7 GiB` RAM (`25.4 -> 14.8 GiB` on 16 GB) at `< 1.2%` decode overhead on NVMe |
+| `--ple-io direct\|mmap\|ram` | `STRATA_PLE_AUTO_RAM` | omitted *(auto: `ram` if free RAM suffices, else `direct`)* | Per-Layer Embedding table (`10.7 GiB`): `direct` = unbuffered NVMe + 95 MB row cache, `mmap` = OS page cache, `ram` = lock `10.7 GiB` in RAM | `--ple-io direct` works on **all VRAM tiers (12/16/32 GB)** and cuts `10.7 GiB` RAM at `< 1.2%` decode overhead on NVMe |
 | `--vram-reserve-mib N` | *(CLI only)* | `512` | VRAM kept free after expert cache allocation | Also useful to emulate 16 GB (`16735`) / 12 GB (`20831`) on a 32 GB card |
 
 **How Qwen4 early KV prefetch executes:**
