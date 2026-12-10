@@ -536,6 +536,12 @@ struct InkModelFile {
         return rd.read_expert_body(dir_index, out, err);
     }
 
+    // Release unpacked Section-1 trunk buffers and mmapped GGUF/safetensors file handles once a GPU backend has copied all weights.
+    void release_load_buffers() {
+        gguf_adapter.reset();
+        st_adapter.reset();
+    }
+
     bool verify_sections(std::string& err, bool verify_section4 = true) const {
         if (kind != ModelSourceKind::Strata) return true;  // safetensors/GGUF verified via header/bounds at open
         std::vector<uint8_t> chunk(8 * 1024 * 1024);

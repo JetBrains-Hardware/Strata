@@ -1497,6 +1497,9 @@ int main(int argc, char** argv) {
         else fprintf(stderr, "init: %s\n", err.c_str());
         return 1;
     }
+    if (!backend->needs_model_file_after_init() && !cfg.bopts.ssd_experts) {
+        mf.release_load_buffers();
+    }
 
     if (const char* fk = std::getenv("STRATA_INK_FAST_KERNELS");
         fk && (fk[0] == '1' || fk[0] == 't' || fk[0] == 'T' || fk[0] == 'y' || fk[0] == 'Y') && !backend->fast_kernel_set_active()) {

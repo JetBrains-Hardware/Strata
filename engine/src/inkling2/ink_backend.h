@@ -153,6 +153,8 @@ public:
 
     // Separate shared-prefix snapshot; valid only while this slot's global KV prefix is intact.
     virtual bool supports_shared_checkpoint() const { return false; }
+    // False when the backend copied all needed weights during init() and never reads InkModelFile again.
+    virtual bool needs_model_file_after_init() const { return true; }
     virtual bool save_shared_checkpoint(int slot, int seq_len) {
         (void)slot; (void)seq_len;
         return false;

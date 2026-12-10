@@ -328,6 +328,7 @@ public:
     const char* backend_name() const noexcept override {
         return model_.ls_active ? "cuda-ls" : (model_.ep2_active ? "cuda-ep2" : "cuda");
     }
+    bool needs_model_file_after_init() const override { return false; }
 
     int effective_max_ctx() const override { return initialized_ ? eff_max_ctx_ : 0; }
     int effective_chunk() const override { return initialized_ ? eff_chunk_run_ : 0; }
