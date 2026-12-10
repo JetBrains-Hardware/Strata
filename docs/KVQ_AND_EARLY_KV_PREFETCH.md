@@ -179,17 +179,29 @@ Setup: `--kv int8 --max-context 311296 --prefill 4096 --mtp --spec 4`, 2 reps (r
 - vs `JetBrains-Hardware/llama.cpp` exact sparse `f16` teacher: `99/100` (`KL = 0.003553`, `ppl = 1.0046`) at `32k`; `100/100` (`KL = 0.000238`, `ppl = 1.0031`) at `76k` MTP.
 - Rolling shadow pool `--serve` greedy parity on 16 GB `76k` (`r0` + `r1`): **`100/100` exact token match** vs default `arena_src` across `1,603` zero-D2H swaps + `545` sync-D2H swaps + `635` background D2H pre-shadows.
 
-#### 3.1.1 Qwen4-35B-A3B Host RAM & Rolling Shadow Pool Benchmarks (`32k / 76k / 300k`, `--max-context 311296 --kv-resident 16384 --mtp --spec 4`, RTX 5090)
+#### 3.1.1 Qwen4-35B-A3B Host RAM & Rolling Shadow Pool Benchmarks (RTX 5090, `--kv-resident 16384 --mtp --spec 4`, no repeated requests)
 
-| Config (`UD-Q4_K_XL`) | VRAM Cap | Host RAM WS | 32k PP / TG (r0->r1) | 76k PP / TG (r0->r1) | 300k PP (`TTFT`) / TG (r0->r1) | Zero-D2H / Sync-D2H Swaps |
-|---|---|---:|---:|---:|---:|---:|
-| Default (`arena_src`, full-dup) | 16 GB | `37.2 GiB` | `10,845` / `158.6->269.8` | `12,134` / `266.7->429.9` | `10,652` (`27.15 s`) / `197.6` | `0 / 0` |
-| Stock `--resident-experts + ROTATE=1` *(pre-fix)* | 16 GB | `25.9 GiB` | `9,748` / `141.0` | `10,377` / `258.9` | `9,065` (`31.89 s`) / `178.1` | `0 / ~4,400` |
-| **Shadow Pool (`--resident-experts --exchange-rotate on --resident-shadow-mb 1024`)** | **16 GB** | **`26.7 GiB` (`-10.5 GiB`)** | **`11,499`** / **`161.6->264.1`** | **`12,349`** / **`220.3->311.1`** | **`10,642` (`27.17 s`)** / **`165.9->209.9`** | **`7,159 / 1,517` (`82.5%` zero-D2H)** |
-| *Same + `--ple-io direct` (128k)* | *16 GB* | ***`14.8 GiB` (`-20.6 GiB`!)*** | *`10,353` / `282.2` (r1)* | *`10,526` / `425.3` (r1)* | *(--)* | *(--)* |
-| Default (`arena_src`, full-dup) | 12 GB | `37.2 GiB` | `9,103` / `118.9->177.1` | `10,461` / `199.3->264.7` | `9,841` (`29.38 s`) / `131.3` | `0 / 0` |
-| **Shadow Pool (`--resident-experts --exchange-rotate on --resident-shadow-mb 1024`)** | **12 GB** | **`30.7 GiB` (`-6.5 GiB`)** | **`9,637`** / **`109.2->177.3`** | **`10,620`** / **`123.8->243.0`** | **`9,983` (`28.97 s`)** / **`132.2->144.2`** | **`11,542 / 384` (`96.8%` zero-D2H)** |
-| **32 GB auto skip-dup (`STRATA_CUDA_SKIP_DUP_ARENA=1` default)** | **32 GB** | **`14.5 GiB` (`-22.7 GiB`!)** | **`13,087`** / **`395.3`** | **`13,535`** / **`588.8`** | *(--)* | `0 / 0` (100% GPU exp) |
+**A. Realistic 5-turn growing-prefix agent session (`ref_76k` turns: `46.9k -> 54.8k -> 65.0k -> 68.8k -> 71.1k`, `--max-context 131072`, each turn run once):**
+
+| Config (`UD-Q4_K_XL`) | VRAM Cap | Load | Peak RAM WS | T1 (`46.9k` cold) PP / TG | T2 (`+7.9k`) PP / TG | T3 (`+10.3k`) PP / TG | T4 (`+3.7k`) PP / TG | T5 (`+2.4k` @71k) TG | T2-T5 Zero-D2H % |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Default (`arena_src`, `--ple-io ram`) | 16 GB | `13.7 s` | `35.58 GiB` | `12,288` / `188.4` | `11,040` / `261.7` | `10,432` / `245.1` | `9,390` / `268.7` | `377.5` | `n/a` |
+| **Shadow Pool** (`--resident-experts --exchange-rotate on --resident-shadow-mb 1024`) | **16 GB** | `14.1 s` | **`26.56 GiB` (`-9.0 GiB`)** | **`12,268`** / `174.3` | **`10,955`** / `224.5` | **`10,472` / `247.9`** | **`9,348`** / `263.6` | `303.9` | **`88.2%`** (`98.0%` on T5) |
+| **Shadow Pool + `--ple-io direct`** | **16 GB** | **`8.9 s`** | **`15.91 GiB` (`-19.7 GiB`!)** | `11,574` / `173.7` | `10,914` / `234.2` | `10,208` / **`265.6`** | `9,294` / `262.1` | `277.3` | **`88.5%`** |
+| Default (`arena_src`, `--ple-io ram`) | 12 GB | `13.8 s` | `35.58 GiB` | `10,370` / `142.8` | `8,670` / `167.4` | `8,779` / `159.9` | `8,276` / `172.8` | `244.0` | `n/a` |
+| **Shadow Pool** (`--resident-experts --exchange-rotate on --resident-shadow-mb 1024`) | **12 GB** | `14.8 s` | **`30.56 GiB` (`-5.0 GiB`)** | **`10,572`** / `136.7` | **`9,554`** / `165.0` | `8,760` / `149.4` | `8,075` / `155.0` | `236.3` | **`99.2%`** (`6,109 / 50`) |
+| **Shadow Pool + `--ple-io direct`** | **12 GB** | **`9.1 s`** | **`19.91 GiB` (`-15.7 GiB`!)** | `9,850` / `135.1` | **`9,462`** / `162.5` | `8,618` / `148.4` | `8,084` / `155.9` | **`242.1`** | **`99.3%`** (`6,001 / 43`) |
+
+**B. Cold single-shot (`r0` only, `--max-context 311296`):**
+
+| Config (`UD-Q4_K_XL`) | VRAM Cap | Host RAM WS | 32k PP / TG (`r0`) | 76k PP / TG (`r0`) | 300k PP (`TTFT`) / TG (`r0`) |
+|---|---|---:|---:|---:|---:|
+| Default (`arena_src`, full-dup) | 16 GB | `37.2 GiB` | `10,845` / `158.6` | `12,134` / `266.7` | `10,652` (`27.15 s`) / `197.6` |
+| Stock `--resident-experts + ROTATE=1` *(pre-fix)* | 16 GB | `25.9 GiB` | `9,748` / `141.0` | `10,377` / `258.9` | `9,065` (`31.89 s`) / `178.1` |
+| **Shadow Pool** (`--resident-experts --exchange-rotate on --resident-shadow-mb 1024`) | **16 GB** | **`26.7 GiB` (`-10.5 GiB`)** | **`11,499` / `161.6`** | **`12,349`** / `220.3` | **`10,642` (`27.17 s`)** / `165.9` |
+| Default (`arena_src`, full-dup) | 12 GB | `37.2 GiB` | `9,103` / `118.9` | `10,461` / `199.3` | `9,841` (`29.38 s`) / `131.3` |
+| **Shadow Pool** (`--resident-experts --exchange-rotate on --resident-shadow-mb 1024`) | **12 GB** | **`30.7 GiB` (`-6.5 GiB`)** | **`9,637`** / `109.2` | **`10,620`** / `123.8` | **`9,983` (`28.97 s`) / `132.2`** |
+| **32 GB auto skip-dup (`STRATA_CUDA_SKIP_DUP_ARENA=1` default)** | **32 GB** | **`14.5 GiB` (`-22.7 GiB`!)** | **`13,087` / `395.3`** | **`13,535` / `588.8`** | *(--)* |
 
 ---
 
