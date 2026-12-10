@@ -799,6 +799,42 @@ def _find_qwen4_profile(bundle_dir: Path, manifest: dict[str, Any] | None) -> Pa
     return None
 
 
+def _find_qwen4_dflash2(bundle_dir: Path, manifest: dict[str, Any] | None, explicit: str | None) -> Path | None:
+    if explicit:
+        p = Path(explicit).resolve()
+        if p.is_file() and p.suffix.lower() == ".pack":
+            return p
+        return None
+    if manifest:
+        for key in ("dflash2_pack", "dflash2"):
+            val = manifest.get(key)
+            if isinstance(val, dict):
+                val = val.get("pack")
+            p = _resolve_bundle_path(bundle_dir, val)
+            if p is not None and p.is_file():
+                return p
+    for name in (
+        "qwen4-35b-a3b-dflash2-incoai.q4_0-selq4.pack",
+        "qwen4-35b-a3b-dflash2.q4_0-selq4.pack",
+        "qwen4-35b-a3b-dflash2.q4_0.pack",
+    ):
+        cand = bundle_dir / name
+        if cand.is_file():
+            return cand
+    return None
+
+
+def _find_qwen4_draft_vocab(bundle_dir: Path, layout: Layout) -> Path | None:
+    for cand in (
+        bundle_dir / "draft_vocab.bin",
+        bundle_dir / "mtp-rt" / "draft_vocab.bin",
+        layout.server_root / "data" / "draft_vocab.bin",
+    ):
+        if cand.is_file():
+            return cand
+    return None
+
+
 def _find_qwen4_mtp(bundle_dir: Path, manifest: dict[str, Any] | None, explicit: str | None) -> Path | None:
     if explicit:
         p = Path(explicit).resolve()
@@ -1001,27 +1037,54 @@ def build_qwen4_config(
     if ui_vision_enabled is False:
         cfg["ui_vision_enabled"] = False
 
-    # MTP drafting
+    # Drafting: prefer DFlash2 .pack when present (recommended: incoai/Qwen4-35B-A3B-DFlash2 q4_0-selq4),
+    # otherwise fall back to MTP runtime directory.
     draft_mode = str(args.drafting or "auto").strip().lower()
     if draft_mode == "off":
         cfg["mtp"] = False
         cfg["qwen4_mtp_mode"] = "off"
     else:
-        mtp_rt = _find_qwen4_mtp(bundle_dir, manifest, args.draft_model)
-        if mtp_rt is not None:
-            cfg["qwen4_mtp"] = str(mtp_rt)
-            cfg["qwen4_mtp_mode"] = "on" if draft_mode == "on" else "auto"
-            spec_k = manifest.get("mtp_spec") or manifest.get("spec_k") or QWEN4_DEFAULT_SPEC_K
-            try:
-                spec_k_int = int(spec_k)
-            except (TypeError, ValueError):
-                spec_k_int = QWEN4_DEFAULT_SPEC_K
-            cfg["qwen4_mtp_spec"] = spec_k_int if spec_k_int >= 2 else QWEN4_DEFAULT_SPEC_K
-        elif draft_mode == "on":
-            raise ConfigError(
-                f"--drafting on was requested for Qwen4 bundle {bundle_dir}, "
-                f"but no MTP runtime (mtp-rt / mtp-rt-blk40) was found and no --draft-model was supplied"
-            )
+        df2_pack = _find_qwen4_dflash2(bundle_dir, manifest, args.draft_model)
+        if df2_pack is not None:
+            cfg["drafting"] = "dflash2"
+            cfg["mtp"] = False
+            cfg["qwen4_mtp_mode"] = "off"
+            cfg["dflash2"] = {"pack": str(df2_pack), "family": "qwen4", "tap": "block-input"}
+            # Replace placeholder --spec 2 with direct DFlash2 flags so both server and direct engine configs match.
+            if len(engine_args) >= 2 and engine_args[-2:] == ["--spec", "2"]:
+                del engine_args[-2:]
+            else:
+                for i in range(len(engine_args) - 1):
+                    if engine_args[i] == "--spec" and engine_args[i + 1] == "2":
+                        del engine_args[i : i + 2]
+                        break
+            engine_args += [
+                "--draft", "dflash2",
+                "--draft-model", str(df2_pack),
+                "--draft-tap", "block-input",
+                "--draft-fallback", "none",
+                "--spec", "6",
+                "--draft-conf", "0.35",
+            ]
+            draft_vocab = _find_qwen4_draft_vocab(bundle_dir, layout)
+            if draft_vocab is not None:
+                engine_args += ["--mtp-draft-vocab", str(draft_vocab)]
+        else:
+            mtp_rt = _find_qwen4_mtp(bundle_dir, manifest, args.draft_model)
+            if mtp_rt is not None:
+                cfg["qwen4_mtp"] = str(mtp_rt)
+                cfg["qwen4_mtp_mode"] = "on" if draft_mode == "on" else "auto"
+                spec_k = manifest.get("mtp_spec") or manifest.get("spec_k") or QWEN4_DEFAULT_SPEC_K
+                try:
+                    spec_k_int = int(spec_k)
+                except (TypeError, ValueError):
+                    spec_k_int = QWEN4_DEFAULT_SPEC_K
+                cfg["qwen4_mtp_spec"] = spec_k_int if spec_k_int >= 2 else QWEN4_DEFAULT_SPEC_K
+            elif draft_mode == "on":
+                raise ConfigError(
+                    f"--drafting on was requested for Qwen4 bundle {bundle_dir}, "
+                    f"but no DFlash2 pack or MTP runtime (mtp-rt / mtp-rt-blk40) was found and no --draft-model was supplied"
+                )
 
     if args.parallel is not None:
         cfg["parallel"] = args.parallel

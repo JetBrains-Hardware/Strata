@@ -760,6 +760,36 @@ class TestQwen4ConfigSynthesis(unittest.TestCase):
                     strata_server.resolve_layout(bin_dir=bin_dir),
                 )
 
+    def test_qwen4_dflash2_pack_drafting(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bin_dir = _make_bin_dir(root)
+            bundle = _make_qwen4_bundle(root)
+            df2 = bundle / "qwen4-35b-a3b-dflash2-incoai.q4_0-selq4.pack"
+            df2.write_bytes(b"DF2P")
+            cfg = self._run_print_config(
+                [
+                    "--bin-dir", str(bin_dir),
+                    "--model", str(bundle),
+                    "--draft-model", str(df2),
+                ]
+            )
+            self.assertEqual(cfg["drafting"], "dflash2")
+            self.assertEqual(cfg["dflash2"]["pack"], str(df2.resolve()))
+            self.assertEqual(cfg["dflash2"]["tap"], "block-input")
+            self.assertFalse(cfg["mtp"])
+            args = cfg["args"]
+            for flag, val in (
+                ("--draft", "dflash2"),
+                ("--draft-model", str(df2.resolve())),
+                ("--draft-tap", "block-input"),
+                ("--draft-fallback", "none"),
+                ("--spec", "6"),
+                ("--draft-conf", "0.35"),
+            ):
+                self.assertIn(flag, args)
+                self.assertEqual(args[args.index(flag) + 1], val)
+
     def test_qwen4_missing_ple_errors_clearly(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
