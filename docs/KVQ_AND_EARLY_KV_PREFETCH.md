@@ -62,8 +62,12 @@ To prepare a self-contained Qwen4-35B-A3B bundle (or `.zip`) from Hugging Face a
 
 Default `--kv-resident 0` keeps full KV in VRAM (early prefetch stays inactive with zero overhead). Passing `--kv-resident N` enables streamed KV with early speculative KV prefetch active by default (`--kv-early-pf on|off` toggles it explicitly).
 
-- **16 GB / 12 GB GPU (recommended low-RAM recipe -- eliminates VRAM/RAM expert duplication + quiet-PCIe 1 GiB shadow pool + `--ple-io direct` NVMe streaming; `15.9 GiB` RAM on 16 GB, `19.9 GiB` RAM on 12 GB):**
+- **16 GB / 12 GB GPU (recommended low-RAM recipe -- rolling 1 GiB shadow pool + `--ple-io direct` + `incoai/Qwen4-35B-A3B-DFlash2` `q4_0-selq4` drafter; `15.6 GiB` RAM / `274.1 t/s` on 16 GB, `19.6 GiB` RAM / `194.9 t/s` on 12 GB):**
   ```bash
+  # One-time pack of incoai/Qwen4-35B-A3B-DFlash2 (Apache-2.0, long-context fine-tuned DFlash2, 222.7 MB / 399 MiB VRAM):
+  python terminal/tools/dflash2_pack.py incoai-dflash2/model.safetensors incoai-dflash2/config.json \
+    qwen4-35b-a3b-dflash2-incoai.q4_0-selq4.pack --q4_0 --q4_0-selector
+
   # Direct strata (q4_lite):
   strata --serve --pack <pack> --native trunk40.gguf --native-dense-gguf trunk40.gguf \
     --ple-gguf <ple.gguf> --expert-profile expert-profile-40x256.bin \
@@ -71,7 +75,10 @@ Default `--kv-resident 0` keeps full KV in VRAM (early prefetch stays inactive w
     --kv-resident 16384 --kv-early-pf on --kv-early-lead 1 --kv-early-max-miss 512 \
     --kv-early-rows 0 --kv-early-hc on \
     --resident-experts --exchange-rotate on --resident-shadow-mb 1024 --shadow-bg-d2h 32 \
-    --ple-io direct --mtp <mtp-rt> --spec 4
+    --ple-io direct \
+    --draft dflash2 --draft-model qwen4-35b-a3b-dflash2-incoai.q4_0-selq4.pack \
+    --draft-tap block-input --draft-fallback none --spec 6 --draft-conf 0.35 \
+    --mtp-draft-vocab terminal/data/draft_vocab.bin
 
   # Via tools/junie/strata_server.py:
   python tools/junie/strata_server.py --model <qwen4-bundle-dir> \
@@ -79,9 +86,11 @@ Default `--kv-resident 0` keeps full KV in VRAM (early prefetch stays inactive w
     --kv-resident 16384 --kv-early-pf on --kv-early-lead 1 --kv-early-max-miss 512 \
     --kv-early-rows 0 --kv-early-hc on \
     --resident-experts --exchange-rotate on --resident-shadow-mb 1024 --shadow-bg-d2h 32 \
-    --ple-io direct
-  # Note: --ple-io direct saves 10.7 GiB RAM and speeds startup by ~4.5 s at <0.7% steady-state decode cost on NVMe.
-  # On slow SATA/HDD storage (or 64+ GB RAM machines), pass --ple-io ram (or omit --ple-io to auto-lock in RAM).
+    --ple-io direct --draft-model qwen4-35b-a3b-dflash2-incoai.q4_0-selq4.pack
+  # Notes:
+  # - DFlash2 q4_0-selq4 uses 399 MiB VRAM vs MTP's ~1.08 GiB (+182-185 extra GPU experts on 12/16 GB!).
+  # - --ple-io direct saves 10.7 GiB RAM and ~4.5 s load time at <0.7% steady-state decode cost on NVMe.
+  # - On slow SATA/HDD storage (or 64+ GB RAM machines), pass --ple-io ram (or omit --ple-io).
   ```
 
 - **32 GB GPU (up to ~300k context, full-VRAM KV + 10,240/10,240 GPU experts -- duplicate 19.92 GiB host arena auto-skipped on CUDA):**
@@ -194,10 +203,14 @@ Setup: `--kv int8 --max-context 311296 --prefill 4096 --mtp --spec 4`, 2 reps (r
 |---|---|---:|---:|---:|---:|---:|---:|---:|
 | Default (`arena_src`, `--ple-io ram`) | 16 GB | `11.9 s` | `35.58 GiB` | `11,935` | `6,070 tok` (`23.6 s`, stop) | **`257.4 t/s`** (`9.74 ms`, `2.51`) | `94.4%` | n/a |
 | **Shadow Pool** (`--resident-experts --exchange-rotate on --resident-shadow-mb 1024`) | **16 GB** | `14.1 s` | **`26.58 GiB` (`-9.0 GiB`)** | **`11,985`** | `6,208 tok` (`25.0 s`, stop) | **`248.7 t/s`** (`10.26 ms`, `2.55`, **`96.6%`**) | `94.0%` | **`29,981 / 2,620` (`92.0%`)** |
-| **Shadow Pool + `--ple-io direct`** | **16 GB** | **`9.1 s`** | **`15.92 GiB` (`-19.7 GiB`!)** | `11,182` | `8,192 tok` (`33.2 s`, cap) | **`246.9 t/s`** (`10.13 ms`, `2.50`, **`95.9%`**) | `94.4%` | **`38,131 / 3,000` (`92.7%`)** |
-| Default (`arena_src`, `--ple-io ram`) | 12 GB | `13.5 s` | `35.58 GiB` | `10,311` | `7,503 tok` (`43.7 s`, stop) | **`171.7 t/s`** (`14.40 ms`, `2.47`) | `83.7%` | n/a |
-| **Shadow Pool** (`--resident-experts --exchange-rotate on --resident-shadow-mb 1024`) | **12 GB** | `14.1 s` | **`30.56 GiB` (`-5.0 GiB`)** | `10,294` | `8,192 tok` (`48.8 s`, cap) | **`167.8 t/s`** (`15.45 ms`, `2.59`, **`97.7%`**) | `82.4%` | **`72,348 / 96` (`99.87%`!)** |
-| **Shadow Pool + `--ple-io direct`** | **12 GB** | **`9.0 s`** | **`19.92 GiB` (`-15.7 GiB`!)** | `9,697` | `8,192 tok` (`48.8 s`, cap) | **`167.7 t/s`** (`16.40 ms`, `2.75`, **`97.7%`**) | `81.2%` | **`72,059 / 123` (`99.83%`!)** |
+| **Shadow Pool + `--ple-io direct` (MTP)** | **16 GB** | **`9.1 s`** | **`15.92 GiB` (`-19.7 GiB`!)** | `11,182` | `8,192 tok` (`33.2 s`, cap) | **`246.9 t/s`** (`10.13 ms`, `2.50`, `95.9%`) | `94.4%` | `38,131 / 3,000` (`92.7%`) |
+| **Shadow Pool + `--ple-io direct` + DFlash2 RadixArk (`--spec 6`)** | **16 GB** | **`8.0 s`** | **`15.60 GiB` (`-20.0 GiB`!)** | `11,759` | `8,192 tok` (`30.5 s`, cap) | **`268.2 t/s`** (`9.80 ms`, `2.63`, **`104.2%`**) | `93.9%` | `+182` GPU exp (`4,879`) |
+| **Shadow Pool + `--ple-io direct` + DFlash2 IncoAI (`--spec 6`)** | **16 GB** | **`9.1 s`** | **`15.60 GiB` (`-20.0 GiB`!)** | `11,366` | `8,192 tok` (`29.9 s`, cap) | **`274.1 t/s`** (`11.21 ms`, **`3.07`**, **`106.5%`**) | `93.5%` | `+182` GPU exp (`4,879`) |
+| Default (`arena_src`, `--ple-io ram`, MTP) | 12 GB | `13.5 s` | `35.58 GiB` | `10,311` | `7,503 tok` (`43.7 s`, stop) | **`171.7 t/s`** (`14.40 ms`, `2.47`) | `83.7%` | n/a |
+| **Shadow Pool** (`--resident-experts --exchange-rotate on --resident-shadow-mb 1024`, MTP) | **12 GB** | `14.1 s` | **`30.56 GiB` (`-5.0 GiB`)** | `10,294` | `8,192 tok` (`48.8 s`, cap) | **`167.8 t/s`** (`15.45 ms`, `2.59`, `97.7%`) | `82.4%` | `72,348 / 96` (`99.87%`!) |
+| **Shadow Pool + `--ple-io direct` (MTP)** | **12 GB** | **`9.0 s`** | **`19.92 GiB` (`-15.7 GiB`!)** | `9,697` | `8,192 tok` (`48.8 s`, cap) | **`167.7 t/s`** (`16.40 ms`, `2.75`, `97.7%`) | `81.2%` | `72,059 / 123` (`99.83%`!) |
+| **Shadow Pool + `--ple-io direct` + DFlash2 RadixArk (`--spec 6`)** | **12 GB** | **`8.7 s`** | **`19.62 GiB` (`-16.0 GiB`!)** | `10,065` | `8,192 tok` (`45.0 s`, cap) | **`182.2 t/s`** (`14.28 ms`, `2.60`, **`106.1%`**) | `84.3%` | `+185` GPU exp (`2,824`) |
+| **Shadow Pool + `--ple-io direct` + DFlash2 IncoAI (`--spec 6`)** | **12 GB** | **`8.7 s`** | **`19.60 GiB` (`-16.0 GiB`!)** | `9,783` | `7,393 tok` (`37.9 s`, stop) | **`194.9 t/s`** (`14.83 ms`, **`2.89`**, **`113.5%`**) | **`84.5%`** | `+185` GPU exp (`2,824`) |
 
 *On 12 GB over 8,192 continuous tokens (48.8 s decode), the 1 GiB rolling shadow pool eliminates `99.83-99.87%` of blocking sync-D2H swaps (`72k` zero-D2H vs `~100` sync-D2H), delivering `97.7%` of full-RAM TG while cutting `15.7 GiB` RAM with `--ple-io direct`. On 16 GB, `Shadow Pool + --ple-io direct` cuts `19.7 GiB` RAM (`35.6 -> 15.9 GiB`) at `95.9%` of full-RAM TG (`246.9` vs `257.4 t/s`).*
 
