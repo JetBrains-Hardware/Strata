@@ -9431,6 +9431,26 @@ int main(int argc, char** argv) {
             o.mmap_experts = true;
         }
     }
+#elif !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    // On discrete CUDA GPUs where 100% of experts fit in VRAM (e.g. Qwen4-35B-A3B on 32 GB), skip the
+    // full-model ArenaExpertSource (~20 GiB duplicate host RAM) and use --resident-experts so only
+    // prefill-lent slots (if any) stay pinned in RAM. Opt out with STRATA_CUDA_SKIP_DUP_ARENA=0.
+    if (!o.mmap_experts && !multi_gpu && !profile.empty() && o.shared_expert_arena.empty() &&
+        (o.expert_cache < 0 || (int64_t) o.expert_cache >= g.n_layers * g.n_expert) &&
+        (int64_t) profile.size() >= g.n_layers * g.n_expert &&
+        !(std::getenv("STRATA_CUDA_SKIP_DUP_ARENA") && std::getenv("STRATA_CUDA_SKIP_DUP_ARENA")[0] == '0')) {
+        const uint64_t gpu_free = strata::core::device_free_bytes();
+        const uint64_t exp_tot = strata::kernels::cpu::expert_layout().total;
+        const uint64_t res_b = o.vram_reserve_mib > 0 ? ((uint64_t) o.vram_reserve_mib << 20) : 0ull;
+        if (exp_tot > 0 && exp_tot + res_b + (1024ull << 20) <= gpu_free) {
+            std::fprintf(stderr, "strata generate: all %.2f GiB of experts fit in GPU VRAM (%.2f GiB free, reserve %.2f GiB); "
+                                 "skipping duplicate host RAM arena (STRATA_CUDA_SKIP_DUP_ARENA=0 restores)\n",
+                         (double) exp_tot / 1073741824.0, (double) gpu_free / 1073741824.0,
+                         (double) res_b / 1073741824.0);
+            o.mmap_experts = true;
+            o.resident_cpu_experts = o.resident_pin = o.resident_soft = true;
+        }
+    }
 #endif
     for (bool again = true; again;) {
     again = false;
@@ -11993,20 +12013,34 @@ int main(int argc, char** argv) {
     // and its last token through the first verify window - the path all three model files share.  Decoding is greedy.
     // The expert-cache slots (from the end of the cache) that hold the prompt path's buffers for a chunk, and the
     // bytes from the first of them to the end.
-    // the share of expert bytes the arena could pin (sizes the prompt path's streamed ring and its lend cap)
-    if (srcp != nullptr && o.prefill_chunk > 0) {
-        uint64_t pinned = 0, total = 0;
-        const auto& lay = strata::kernels::cpu::expert_layout();
-        for (int64_t l = 0; l < g.n_layers; ++l)
-            for (int64_t e = 0; e < g.n_expert; ++e) {
-                const uint64_t b = lay.blob_bytes(l);
-                total += b;
-                if (srcp->pinned(l, e)) pinned += b;
-            }
-        double share = total ? (double) pinned / (double) total : 1.0;
+    // the share of streamed expert bytes pinned in RAM (sizes the prompt path's streamed ring and its lend cap).
+    // For --resident-experts, pin_cache_complement() runs later; estimate 1.0 here when pinning is requested so
+    // lend_from sizes the full pinned ring, then recompute from actual pinned residency right after pinning.
+    auto refresh_pinned_share = [&](int64_t complement_lend_from) {
+        if (srcp == nullptr || o.prefill_chunk <= 0) return;
+        double share = 1.0;
+        if (o.resident_cpu_experts && o.resident_pin && srcp == &src && !src.complement_ready()) {
+            share = 1.0;
+        } else {
+            uint64_t pinned = 0, total = 0;
+            const auto& lay = strata::kernels::cpu::expert_layout();
+            const bool comp = (srcp == &src && src.complement_ready());
+            for (int64_t l = 0; l < g.n_layers; ++l)
+                for (int64_t e = 0; e < g.n_expert; ++e) {
+                    if (comp) {
+                        const int32_t sl = xcache.slot_of(l, e);
+                        if (sl >= 0 && (complement_lend_from < 0 || sl < complement_lend_from)) continue;
+                    }
+                    const uint64_t b = lay.blob_bytes(l);
+                    total += b;
+                    if (srcp->pinned(l, e)) pinned += b;
+                }
+            share = total ? (double) pinned / (double) total : 1.0;
+        }
         if (const char* t = std::getenv("STRATA_TEST_PINNED_SHARE")) share = std::atof(t);   // tests: the Windows-like ring rule
         strata::prefill::Prefill::set_pinned_share(share);
-    }
+    };
+    refresh_pinned_share(-1);
     // bytes -> slots for CUDA0's cache: exact when it knows its per-slot offsets (a native pack's blobs differ
     // per layer), otherwise max_blob each.
     auto slots_from_bytes = [&](uint64_t need) -> int64_t {
@@ -13093,6 +13127,7 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "strata generate: CPU expert residency: %s\n", err.c_str());
             return 1;
         }
+        refresh_pinned_share(lend_from);
         // #577: the unbuffered choice above was made before the RAM copy existed, from the budget asked for; now the
         // copy is built, decide again from the RAM it really holds and the expert bytes outside it (on a 96 GB PC
         // the file cache keeps those, and every refill after a prompt read the drive instead).  Windows and Linux: the
