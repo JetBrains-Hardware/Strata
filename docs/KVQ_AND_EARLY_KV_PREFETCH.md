@@ -26,12 +26,19 @@ Default `--kv auto` remains all-VRAM FP8 (stock behavior). Pass `--kv kvq` (or `
   # Add --draft-model Ninnix96_333M.gguf --drafting on for mainline DSpark (~159-172 t/s).
   ```
 
-- **12 GB GPU (~1,820/3,072 GPU experts, 0 eviction up to 300k, `10.0-10.6 GiB` peak):**
+- **12 GB GPU (~1,815/3,072 GPU experts, 0 eviction up to 300k, `10.0-10.6 GiB` VRAM, `8.1-14.9 GiB` host RAM):**
   ```bash
+  # Direct strata-inkling:
+  strata-inkling --serve --native Inkling-2-Mini-UD-Q3_K_XL.gguf \
+    --kv kvq --chunk 1024 --kvq-rcap 4096 --kvq-lead2 on --kvq-score-m 2 --kvq-phase-sep on \
+    --tier-shadow-mb 1024 --tier-bg-d2h 6 --draft off --max-context 131072
+
+  # Via tools/junie/strata_server.py:
   python tools/junie/strata_server.py --model Inkling-2-Mini-UD-Q3_K_XL.gguf \
     --kv-cache kvq --chunk 1024 --kvq-rcap 4096 --kvq-lead2 on --kvq-score-m 2 \
-    --kvq-phase-sep on --drafting off --ctx-size 131072
+    --kvq-phase-sep on --tier-shadow-mb 1024 --tier-bg-d2h 6 --drafting off --ctx-size 131072
   ```
+  *(Note: `--tier-shadow-mb 1024 --tier-bg-d2h 6` are the defaults for hybrid runs; explicit flags shown for reproducibility. On very tight host RAM, e.g. 16 GB RAM at 300k, `--tier-shadow-mb 512` trims another `~512 MiB` with near-identical hit rate.)*
 
 - **32 GB GPU (all-VRAM FP8, zero KVQ overhead):**
   ```bash
@@ -114,10 +121,16 @@ CLI flags override their matching environment variables. `strata_server.py` vali
 | `--kvq-exact on\|off` | `STRATA_INK_KVQ_EXACT` | `off` | `on`/`1` bypasses K2V1 codes and attends over host-exact FP8 KV | Diagnostic mode to separate K2V1 quantization KL from engine differences |
 | `--kvq-prof on\|off` | `STRATA_INK_KVQ_PROF` | `off` | `on`/`1` enables per-op KVQ CUDA-event profiler (works with CUDA graphs active) | Reports `score`, `scat`, `aRes`, `aCode`, `stats` ms/step |
 | `--dspark-kv-cap N` | `STRATA_INK_DSPARK_KV_CAP` | `8192` on `<= 20 GiB`, else `0` | Sliding-ring token cap for DSpark global KV layer (`0` = uncapped) | Fixes DSpark KV at `34 MiB` (`-160 MiB` @76k, `-1,170 MiB` @300k) |
+| `--tier-shadow-mb N` | `STRATA_INK_TIER_SHADOW_MB` | `1024` | Adaptive expert tier shadow RAM buffer in MiB (`0` = zero-shadow sync-D2H complement, `-1` = legacy 100% RAM duplication) | Replaces `12.20 GB` full RAM duplication with complement + bounded shadow (`5.67 GB` on 12 GB, `1.47 GB` on 16 GB hybrid); `0` sync D2H stalls |
+| `--tier-bg-d2h N` | `STRATA_INK_TIER_BG_D2H` | `6` | Max quiet-PCIe async D2H pre-shadows batched per tier round on non-blocking `shadow_st` (`0` = disable background D2H) | Keeps the coldest VRAM experts pre-shadowed in RAM between swap rounds with zero CPU sync and zero per-token WDDM flush |
 | `--emulate-vram-mib N` | `STRATA_INK_EMULATE_VRAM_MIB` | Unset (off) | Caps reported VRAM to `N` MiB and disables DXGI guard bypass (`0` = off) | Use `16303` (16 GB) or `12227` (12 GB) to benchmark smaller cards on a 32 GB GPU |
 | `--vram-reserve-mib N` | *(CLI only)* | Auto | Minimum VRAM reserve in MiB held back from expert placement | Useful for leaving extra headroom for other processes or testing tight budgets |
 
 Additional low-level Inkling diagnostic env vars (default ON unless noted):
+- `STRATA_INK_TIER=0` (default `1`): disable adaptive expert tiering (falls back to static core-first VRAM fill + 256 MiB promotion ring).
+- `STRATA_INK_TIER_CORE_BONUS=F` (default `1.0`): keep-bonus added to 3x-looped core experts (`L6..17`) during decode eviction comparisons, reducing subsequent prefill PCIe streaming.
+- `STRATA_INK_TIER_ROWS=N` / `STRATA_INK_TIER_SWAPS=N` (defaults `4` / `16`): token cadence and swap cap per adaptive tier round.
+- `STRATA_INK_TIER_LOG=1` (default off): log periodic `[InkTier]` round/swap/D2H counters.
 - `STRATA_INK_DSPARK_BF16=1` (default `0`): widen 2D DSpark GGUF weights back to BF16 (`+296 MiB` vs `Q8ROW`).
 - `STRATA_INK_SLAB=0` (default `1`): disable contiguous KV + activation slabs on single-GPU runs.
 - `STRATA_INK_SM120_PF_ATTN=0` (default `1` on `sm_120`): disable zero-DRAM FlashAttention prefill (`-144 MiB`, `+18-59%` PP when on).
@@ -172,6 +185,20 @@ Setup: `128k` ctx (`320k` for 300k), greedy, `--emulate-vram-mib 16303` (16 GB) 
 | **This branch (`--kv kvq --chunk 1024`, no draft)** | **12 GB** | **`3,508` / `69.0`** | **`3,876` / `64.2`** | **`2,800` / `57.4` (`116.2 s`)** | **`10.02` / `10.62 GiB`** | **1,815-1,826/3,072 GPU (0 eviction)**, KVQ |
 | **This branch (`--kv fp8 --chunk 4096`, no draft)** | **32 GB** | **`16,422` / `167.7`** | **`14,832` / `155.0`** | **`6,384` / `114.5` (`51.7 s`)** | `20.21` / `22.26 GiB` | **3,072/3,072 (100%) GPU**, FP8 |
 
-**Inkling teacher-forced KL vs `llama.cpp` exact `q8_0` (`N=100`, `V=200,058`, `--kv kvq --chunk 2048`):**
-- `req_32k`: mean `KL = 0.006304`, `p95 = 0.0397`, top-1 **`97%`**, top-5 `100%`, `ppl_ratio = 1.0060` (tighter than `strata --kv fp8` `0.006750`).
-- `req_76k`: mean `KL = 0.009450`, `p95 = 0.0515`, top-1 **`94%`**, top-5 `100%`, `ppl_ratio = 1.0095` (tighter than `strata --kv fp16` `0.010288`).
+**Inkling teacher-forced KL vs `llama.cpp` exact `q8_0` (`N=100`, `V=200,058`, `--kv kvq`):**
+- 16 GB (`--chunk 2048`, 100% GPU experts): `req_32k` mean `KL = 0.006304`, `p95 = 0.0397`, top-1 **`97%`**, top-5 `100%`, `ppl_ratio = 1.0060`; `req_76k` mean `KL = 0.009450`, `p95 = 0.0515`, top-1 **`94%`**, top-5 `100%`, `ppl_ratio = 1.0095`.
+- 12 GB (`--chunk 1024 --tier-shadow-mb 1024`, hybrid shadow-complement): `req_32k` mean `KL = 0.006137`, `p95 = 0.0330`, top-1 **`97%`**, top-5 `100%`, `ppl_ratio = 1.0065`; `req_76k` mean `KL = 0.009025`, `p95 = 0.0299`, top-1 **`92%`**, top-5 `100%`, `ppl_ratio = 1.0125`.
+
+#### 3.2.1 Inkling Host RAM & Shadow-Complement `InkTier` Benchmarks (32k / 76k / 300k, RTX 5090)
+
+| Config (`UD-Q3_K_XL.gguf`, `--kv kvq --draft off`) | VRAM Cap | Pinned Expert Arena | Host RAM WS (Load / 300k) | 32k PP / TG | 76k PP / TG | 300k PP / TG | Sync D2H |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Legacy `STRATA_INK_TIER=1` (full-dup, pre-release) | 12 GB | `12.20 GB` | `16.24 / 23.01 GiB` | `3,570` / `68.8` | `3,855` / `69.8` | `2,864` / `59.4` | `0` |
+| Static `STRATA_INK_TIER=0` (no dup, pre-release) | 12 GB | `4.60 GB` | `9.15 / 15.92 GiB` | `3,941` / `58.8` | `3,829` / `57.4` | `3,027` / `51.7` | `0` |
+| Zero-shadow complement (`--tier-shadow-mb 0`) | 12 GB | `4.60 GB` | `7.09 / 13.86 GiB` | `3,664` / `65.3` | `4,063` / `65.4` | `2,933` / `56.7` | `2,422` |
+| **Shadow-Complement (`--tier-shadow-mb 1024 --tier-bg-d2h 6`)** | **12 GB** | **`5.67 GB`** | **`8.09 / 14.85 GiB`** | **`3,590` / `66.4`** | **`3,987` / `68.4`** | **`2,963` / `59.3`** | **`0`** |
+| 16 GB `--kv kvq --chunk 2048` (0 host experts, post-release) | 16 GB | `0 GB` | **`2.80 / 9.58 GiB`** | `6,606` / `123.3` | `6,572` / `115.0` | `4,969` / `88.7` | `0` |
+| 16 GB hybrid (`--kv fp8 --chunk 512 + DSpark`, 111 host exp) | 16 GB | **`1.47 GB`** *(was `12.20 GB`)* | **`4.13 / 4.23 GiB`** *(load/76k)* | `5,256` / `122.0` | `4,848` / `119.5` | *(use `--kv kvq` @300k)* | `0` *(at <=76k)* |
+
+- **12 GB total RAM reduction**: **`-8.15 GiB` (`-50%` at load, `23.01 -> 14.85 GiB` at 300k)** via `-6.08 GiB` shadow-complement expert arena + `-2.08 GiB` `InkModelFile::release_load_buffers()`, with **0 sync D2H stalls**, `+3.4-3.5%` faster 76k/300k prefill, and matching 300k decode (`59.3` vs `59.4 t/s`).
+- **16 GB non-KVQ note**: `--kv fp8` at 300k requires `4.88 GiB` of elastic KV shedding which exceeds a `1 GiB` tail shadow pool; use `--kv kvq` for 300k on 16 GB (0 host experts, `9.58 GiB` RAM WS at 300k).
