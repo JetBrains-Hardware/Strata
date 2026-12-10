@@ -16162,6 +16162,49 @@ int main(int argc, char** argv) {
         std::vector<void*> pin_live;   // the swaps' locked arena pages (pin_blob), unlocked once they have landed
         cudaEvent_t adapt_ev = nullptr;
         cudaEventCreateWithFlags(&adapt_ev, cudaEventDisableTiming);
+        // Rolling quiet-PCIe D2H shadow pool scheduler (active when ExchangeStorage shadow buffers are reserved).
+        cudaStream_t shadow_stream = nullptr;
+        cudaEvent_t shadow_ev = nullptr, shadow_dep_ev = nullptr;
+        struct ShadowInFlight { int32_t layer, expert; size_t buf_id; };
+        std::vector<ShadowInFlight> shadow_pending;
+        std::vector<uint8_t> shadow_busy;
+        bool shadow_inflight = false;
+        const int shadow_bg_budget = [] {
+            const char* e = std::getenv("STRATA_SHADOW_BG_D2H");
+            return (e && *e) ? std::max(0, std::atoi(e)) : 32;
+        }();
+        uint64_t shadow_zero_d2h_swaps = 0, shadow_sync_d2h_swaps = 0, shadow_bg_d2h_done = 0;
+        const int32_t shadow_lend_protect = (borrow != nullptr && lend_first >= 0) ? (int32_t) lend_first : INT32_MAX;
+        if (src.shadow_active() && !multi_gpu && stages.empty() && o.pipeline_windows == 0) {
+            if (cudaStreamCreateWithFlags(&shadow_stream, cudaStreamNonBlocking) == cudaSuccess) {
+                cudaEventCreateWithFlags(&shadow_ev, cudaEventDisableTiming);
+                cudaEventCreateWithFlags(&shadow_dep_ev, cudaEventDisableTiming);
+                shadow_busy.assign((size_t) g.n_layers * (size_t) g.n_expert, 0);
+            } else {
+                (void) cudaGetLastError();
+                shadow_stream = nullptr;
+            }
+        }
+        auto shadow_reap = [&](bool wait) {
+            if (!shadow_inflight || shadow_ev == nullptr) return;
+            if (wait) {
+                cudaEventSynchronize(shadow_ev);
+            } else if (cudaEventQuery(shadow_ev) != cudaSuccess) {
+                return;
+            }
+            for (const auto& sp : shadow_pending) {
+                const size_t idx = (size_t) sp.layer * (size_t) g.n_expert + (size_t) sp.expert;
+                shadow_busy[idx] = 0;
+                if (host_res[idx] >= 0 && !src.has_resident(sp.layer, sp.expert) &&
+                    src.shadow_attach_expert(sp.layer, sp.expert, sp.buf_id)) {
+                    ++shadow_bg_d2h_done;
+                } else {
+                    src.shadow_return_buf(sp.layer, sp.buf_id);
+                }
+            }
+            shadow_pending.clear();
+            shadow_inflight = false;
+        };
         // 0.1.43 STRATA_ADAPT_OVERLAP=1 (adapt_overlap above): the single-GPU, plain-RAM-arena decode loop only
         strata::core::AdaptGate agate;
         bool aflipped = false;   // the pending swaps are in the tables and their copies may still be landing
@@ -16247,6 +16290,7 @@ int main(int argc, char** argv) {
             return r;
         };
         auto apply_pending = [&](bool wait) {
+            shadow_reap(wait);
             if (peer.valid()) peer.apply_pending(wait);
             if (pending.empty()) {
                 // a round where only the peer swapped: its copies have landed (or, without the wait, are still in
@@ -16399,11 +16443,14 @@ int main(int argc, char** argv) {
         };
         // the VRAM tier follows the conversation (the same rule as the speculative loop below)
         auto adapt = [&](const std::vector<float>& usage_snap) -> bool {
+            shadow_reap(false);
             if (!pending.empty()) return true;   // the previous swaps are still in flight
             if (remote_opt && !remote_opt->adapt(usage_snap, host_res, pending, o.adapt_swaps, *srcp)) return false;
-            struct Swap { float gain; int32_t layer, in, out; };
+            struct Swap { float gain; int32_t layer, in, out; bool shadowed; };
             std::vector<Swap> swaps;
-            std::vector<std::pair<float, int32_t>> cand, vict;
+            std::vector<Swap> swaps_un;
+            std::vector<std::pair<float, int32_t>> cand, vict, vict_un;
+            const bool use_shadow = (shadow_stream != nullptr && src.shadow_active());
             for (int64_t l = 0; l < g.n_layers; ++l) {
                 // STRATA_ADAPT_FETCH=2: where the PCIe share fetched since the last round, its fetchable experts are
                 // the admission's; the tier keeps the rest (no share there, or not pinned)
@@ -16411,24 +16458,70 @@ int main(int argc, char** argv) {
                 if (!drive.d.fetch_avail.empty()) drive.d.fetch_avail[(size_t) l] = 0;
                 cand.clear();
                 vict.clear();
+                vict_un.clear();
                 const float* u = usage_snap.data() + l * g.n_expert;
                 const int32_t* r = host_res.data() + l * g.n_expert;
                 for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
-                    if (r[e] < 0) { if (u[e] >= 2.0f && !(peer.valid() && peer.has(l, e)) && !(remote_opt && remote_opt->owns(l, e)) && !helper_holds(l, e) && !(fetched && srcp->pinned(l, e))) cand.emplace_back(u[e], e); }
-                    else if (pinned_pair.empty() || pinned_pair[(size_t) l * (size_t) g.n_expert + (size_t) e] == 0) vict.emplace_back(u[e], e);
+                    const size_t idx = (size_t) l * (size_t) g.n_expert + (size_t) e;
+                    if (r[e] < 0) {
+                        if (u[e] >= 2.0f && !(peer.valid() && peer.has(l, e)) && !(remote_opt && remote_opt->owns(l, e)) &&
+                            !helper_holds(l, e) && !(fetched && srcp->pinned(l, e)))
+                            cand.emplace_back(u[e], e);
+                    } else if (pinned_pair.empty() || pinned_pair[idx] == 0) {
+                        if (use_shadow) {
+                            if (!shadow_busy.empty() && shadow_busy[idx]) continue;
+                            if (src.has_resident(l, e)) vict.emplace_back(u[e], e);
+                            else vict_un.emplace_back(u[e], e);
+                        } else {
+                            vict.emplace_back(u[e], e);
+                        }
+                    }
                 }
-                if (cand.empty() || vict.empty()) continue;
+                if (cand.empty() || (vict.empty() && vict_un.empty())) continue;
                 std::sort(cand.begin(), cand.end(), [](auto& a, auto& b) { return a.first > b.first; });
-                const size_t nc = std::min(cand.size(), vict.size());
-                std::partial_sort(vict.begin(), vict.begin() + (ptrdiff_t) nc, vict.end(),
-                                  [](auto& a, auto& b) { return a.first < b.first; });
-                for (size_t i = 0; i < nc; ++i) {
-                    if (cand[i].first < vict[i].first + o.adapt_min_gain) break;
-                    swaps.push_back({cand[i].first - vict[i].first, (int32_t) l, cand[i].second, vict[i].second});
+                if (!use_shadow) {
+                    const size_t nc = std::min(cand.size(), vict.size());
+                    std::partial_sort(vict.begin(), vict.begin() + (ptrdiff_t) nc, vict.end(),
+                                      [](auto& a, auto& b) { return a.first < b.first; });
+                    for (size_t i = 0; i < nc; ++i) {
+                        if (cand[i].first < vict[i].first + o.adapt_min_gain) break;
+                        swaps.push_back({cand[i].first - vict[i].first, (int32_t) l, cand[i].second, vict[i].second, false});
+                    }
+                } else {
+                    std::sort(vict.begin(), vict.end(), [](auto& a, auto& b) { return a.first < b.first; });
+                    std::sort(vict_un.begin(), vict_un.end(), [](auto& a, auto& b) { return a.first < b.first; });
+                    size_t si = 0, ui = 0;
+                    for (size_t ci = 0; ci < cand.size(); ++ci) {
+                        const float cu = cand[ci].first;
+                        const bool has_sh = (si < vict.size()) && (cu >= vict[si].first + o.adapt_min_gain);
+                        const bool has_un = (ui < vict_un.size()) && (cu >= vict_un[ui].first + o.adapt_min_gain + 1.0f);
+                        if (has_sh && (!has_un || vict[si].first <= vict_un[ui].first + 1.5f)) {
+                            swaps.push_back({cu - vict[si].first, (int32_t) l, cand[ci].second, vict[si].second, true});
+                            ++si;
+                        } else if (has_un) {
+                            swaps_un.push_back({cu - vict_un[ui].first, (int32_t) l, cand[ci].second, vict_un[ui].second, false});
+                            ++ui;
+                        } else if (has_sh) {
+                            swaps.push_back({cu - vict[si].first, (int32_t) l, cand[ci].second, vict[si].second, true});
+                            ++si;
+                        } else {
+                            break;
+                        }
+                    }
                 }
             }
-            std::sort(swaps.begin(), swaps.end(), [](const Swap& a, const Swap& b) { return a.gain > b.gain; });
-            if ((int) swaps.size() > o.adapt_swaps) swaps.resize((size_t) o.adapt_swaps);
+            if (use_shadow) {
+                std::sort(swaps.begin(), swaps.end(), [](const Swap& a, const Swap& b) { return a.gain > b.gain; });
+                std::sort(swaps_un.begin(), swaps_un.end(), [](const Swap& a, const Swap& b) { return a.gain > b.gain; });
+                const size_t cap_un = (size_t) std::max<int64_t>(0, src.exchange_capacity());
+                if (swaps_un.size() > cap_un) swaps_un.resize(cap_un);
+                swaps.insert(swaps.end(), swaps_un.begin(), swaps_un.end());
+                std::sort(swaps.begin(), swaps.end(), [](const Swap& a, const Swap& b) { return a.gain > b.gain; });
+                if ((int) swaps.size() > o.adapt_swaps) swaps.resize((size_t) o.adapt_swaps);
+            } else {
+                std::sort(swaps.begin(), swaps.end(), [](const Swap& a, const Swap& b) { return a.gain > b.gain; });
+                if ((int) swaps.size() > o.adapt_swaps) swaps.resize((size_t) o.adapt_swaps);
+            }
             if (aov) {   // 0.1.43: the copies go in layer order and each layer's landing is told to the verify window
                 std::stable_sort(swaps.begin(), swaps.end(), [](const Swap& a, const Swap& b) { return a.layer < b.layer; });
                 agate.landed.store(-1, std::memory_order_release);
@@ -16451,6 +16544,12 @@ int main(int argc, char** argv) {
                 return {&xcache, adapt_stream, -1};
             };
             if (!resident_stage_swaps(src, host_res, g.n_expert, swaps, home_of)) return false;
+            if (use_shadow) {
+                for (const Swap& s : swaps) {
+                    if (s.shadowed) ++shadow_zero_d2h_swaps;
+                    else ++shadow_sync_d2h_swaps;
+                }
+            }
             adapt_nswaps += (int64_t) swaps.size();   // (read after the thread's join)
             if (pin_blobs_on()) {   // lock the batch's source pages (a file-backed arena on AMD; see pin_blobs)
                 std::vector<std::pair<uintptr_t, uintptr_t>> spans;
@@ -16562,6 +16661,89 @@ int main(int argc, char** argv) {
                                 o.peer_adapt_swaps >= 0 ? o.peer_adapt_swaps : o.adapt_swaps, perr)) {
                     std::fprintf(stderr, "strata serve: %s\n", perr.c_str());
                     return false;
+                }
+            }
+            // Quiet-PCIe background D2H pre-shadowing: single O(N) pass to find coldest unshadowed VRAM experts
+            // and hottest reclaimable shadowed VRAM experts per size class, then batch async D2H on shadow_stream.
+            if (use_shadow && !shadow_inflight && shadow_bg_budget > 0) {
+                struct ShCand { float u; int32_t l, e, slot; };
+                struct ShHot { float u; int32_t l, e; };
+                std::vector<ShCand> cold;
+                cold.reserve(256);
+                std::vector<uint64_t> cls_b;
+                std::vector<std::vector<ShHot>> hot_cls;
+                auto cls_idx_of = [&](uint64_t b) -> size_t {
+                    for (size_t i = 0; i < cls_b.size(); ++i) if (cls_b[i] == b) return i;
+                    cls_b.push_back(b);
+                    hot_cls.emplace_back();
+                    return cls_b.size() - 1;
+                };
+                for (int64_t l = 0; l < g.n_layers; ++l) {
+                    const size_t ci = cls_idx_of(src.blob_bytes(l));
+                    const float* u = usage_snap.data() + l * g.n_expert;
+                    const int32_t* r = host_res.data() + l * g.n_expert;
+                    for (int32_t e = 0; e < (int32_t) g.n_expert; ++e) {
+                        const int32_t sl = r[e];
+                        if (sl < 0 || sl >= shadow_lend_protect) continue;
+                        const size_t idx = (size_t) l * (size_t) g.n_expert + (size_t) e;
+                        if (shadow_busy[idx]) continue;
+                        if (src.has_resident(l, e)) {
+                            hot_cls[ci].push_back({u[e], (int32_t) l, e});
+                        } else if (pinned_pair.empty() || !pinned_pair[idx]) {
+                            cold.push_back({u[e], (int32_t) l, e, sl});
+                        }
+                    }
+                }
+                if (!cold.empty()) {
+                    const size_t take = std::min<size_t>(cold.size(), (size_t) shadow_bg_budget);
+                    std::partial_sort(cold.begin(), cold.begin() + (ptrdiff_t) take, cold.end(),
+                                      [](const ShCand& a, const ShCand& b) { return a.u < b.u; });
+                    std::vector<size_t> hot_pos(cls_b.size(), 0);
+                    for (size_t ci = 0; ci < hot_cls.size(); ++ci) {
+                        auto& hv = hot_cls[ci];
+                        if (!hv.empty()) {
+                            const size_t ht = std::min<size_t>(hv.size(), take);
+                            std::partial_sort(hv.begin(), hv.begin() + (ptrdiff_t) ht, hv.end(),
+                                              [](const ShHot& a, const ShHot& b) { return a.u > b.u; });
+                        }
+                    }
+                    bool waited = false;
+                    int launched = 0;
+                    for (size_t i = 0; i < take; ++i) {
+                        const ShCand& c = cold[i];
+                        size_t buf_id = 0;
+                        uint8_t* dst = nullptr;
+                        if (!src.shadow_acquire_free(c.l, buf_id, dst)) {
+                            const size_t ci = cls_idx_of(src.blob_bytes(c.l));
+                            auto& hv = hot_cls[ci];
+                            size_t& hp = hot_pos[ci];
+                            bool reclaimed = false;
+                            while (hp < hv.size() && hv[hp].u > c.u + 1.0f) {
+                                const ShHot& h = hv[hp++];
+                                if (src.shadow_detach_expert(h.l, h.e, buf_id, dst)) { reclaimed = true; break; }
+                            }
+                            if (!reclaimed) continue;
+                        }
+                        if (!waited) {
+                            cudaEventRecord(shadow_dep_ev, adapt_stream);
+                            cudaStreamWaitEvent(shadow_stream, shadow_dep_ev, 0);
+                            waited = true;
+                        }
+                        if (cudaMemcpyAsync(dst, xcache.device_slot(c.slot), (size_t) src.blob_bytes(c.l),
+                                            cudaMemcpyDeviceToHost, shadow_stream) == cudaSuccess) {
+                            shadow_busy[(size_t) c.l * (size_t) g.n_expert + (size_t) c.e] = 1;
+                            shadow_pending.push_back({c.l, c.e, buf_id});
+                            ++launched;
+                        } else {
+                            (void) cudaGetLastError();
+                            src.shadow_return_buf(c.l, buf_id);
+                            break;
+                        }
+                    }
+                    if (launched > 0) {
+                        cudaEventRecord(shadow_ev, shadow_stream);
+                        shadow_inflight = true;
+                    }
                 }
             }
             return true;
@@ -25535,6 +25717,11 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "strata serve: exchange rotation: %llu blocks, %llu host memcpy bytes avoided (cumulative payload)\n",
                              (unsigned long long)src.rotated_exchanges(),
                              (unsigned long long)src.avoided_exchange_copy_bytes());
+            if (src.shadow_active())
+                std::fprintf(stderr, "strata serve: rolling shadow pool: %llu zero-d2h swaps, %llu sync-d2h swaps, %llu bg d2h pre-shadows (cumulative)\n",
+                             (unsigned long long) shadow_zero_d2h_swaps,
+                             (unsigned long long) shadow_sync_d2h_swaps,
+                             (unsigned long long) shadow_bg_d2h_done);
             // CS-T: the tiers, cumulative - GPU cache hits (the decode lookups above), RAM copy, files (SSD / OS cache)
             if (srcp == &src) {
                 std::fprintf(stderr, "strata serve: expert tiers: GPU %lld hits this request; since the start RAM %lld blobs, files %lld blobs "

@@ -169,11 +169,84 @@ public:
         return true;
     }
 
+    /// Append page-locked, GPU-mapped rolling shadow buffers (`counts[c]` buffers of size `classes_[c]`)
+    /// carved from `shadow_host` / `shadow_device`. Call once after `initialize_sized`.
+    bool add_shadow_buffers(uint8_t* shadow_host, const uint8_t* shadow_device, uint64_t shadow_bytes,
+                            const std::vector<size_t>& counts, std::string& error) {
+        error.clear();
+        if (!active() || !shadow_host || !shadow_device || counts.size() != classes_.size()) {
+            error = "invalid shadow buffer geometry"; return false;
+        }
+        uint64_t need = 0;
+        for (size_t c = 0; c < classes_.size(); ++c) need += (uint64_t) counts[c] * (uint64_t) classes_[c];
+        if (need == 0 || need > shadow_bytes) {
+            error = "shadow allocation too small"; return false;
+        }
+        free_shadows_.assign(classes_.size(), {});
+        uint64_t at = 0;
+        size_t total_slots = 0;
+        for (size_t c = 0; c < classes_.size(); ++c) {
+            free_shadows_[c].reserve(counts[c]);
+            for (size_t i = 0; i < counts[c]; ++i) {
+                const size_t id = buffers_.size();
+                buffers_.push_back({shadow_host + (size_t) at, shadow_device + (size_t) at});
+                buffer_bytes_.push_back(classes_[c]);
+                free_shadows_[c].push_back(id);
+                at += classes_[c];
+                ++total_slots;
+            }
+        }
+        shadow_slots_ = total_slots;
+        return true;
+    }
+
+    bool shadow_active() const { return shadow_slots_ != 0; }
+    size_t shadow_slots() const { return shadow_slots_; }
+    const std::vector<size_t>& classes() const { return classes_; }
+
+    /// Pop a free shadow buffer of exact size `bytes` (no expert detached).
+    bool acquire_free_shadow(size_t bytes, size_t& out_buf_id, View& out_view) {
+        const size_t c = class_of(bytes);
+        if (c == kAbsent || c >= free_shadows_.size() || free_shadows_[c].empty()) return false;
+        out_buf_id = free_shadows_[c].back();
+        free_shadows_[c].pop_back();
+        out_view = buffers_[out_buf_id];
+        return true;
+    }
+
+    /// Detach a currently-resident VRAM_SHADOWED expert (`expert` stays live in VRAM!) and reuse its buffer.
+    bool detach_shadow_expert(size_t expert, size_t bytes, size_t& out_buf_id, View& out_view) {
+        if (!active() || expert >= expert_count_) return false;
+        const size_t id = experts_[expert].load(std::memory_order_acquire);
+        if (id == kAbsent || buffer_bytes_[id] != bytes) return false;
+        experts_[expert].store(kAbsent, std::memory_order_release);
+        out_buf_id = id;
+        out_view = buffers_[id];
+        return true;
+    }
+
+    /// Publish a completed async D2H shadow copy of `expert` into `buf_id`.
+    bool attach_shadow_expert(size_t expert, size_t buf_id, size_t bytes) {
+        if (!active() || expert >= expert_count_ || buf_id >= buffers_.size()) return false;
+        if (buffer_bytes_[buf_id] != bytes || expert_bytes_[expert] != bytes) return false;
+        if (experts_[expert].load(std::memory_order_acquire) != kAbsent) return false;
+        experts_[expert].store(buf_id, std::memory_order_release);
+        return true;
+    }
+
+    /// Return an unused shadow buffer back to the free list (e.g. if target was evicted before D2H completed).
+    void return_shadow_buf(size_t buf_id, size_t bytes) {
+        const size_t c = class_of(bytes);
+        if (c != kAbsent && c < free_shadows_.size() && buf_id < buffers_.size() && buffer_bytes_[buf_id] == bytes)
+            free_shadows_[c].push_back(buf_id);
+    }
+
     uint64_t exchanges() const { return exchanges_; }
     uint64_t avoided_bytes() const { return avoided_bytes_; } // memcpy payload, not read+write total
     size_t block_sizes() const { return classes_.size(); }
     void clear() {
         experts_.reset(); expert_count_ = 0; expert_bytes_.clear(); buffers_.clear(); buffer_bytes_.clear(); spares_.clear();
+        free_shadows_.clear(); shadow_slots_ = 0;
         classes_.clear();
         count_ = 0; blob_bytes_ = 0; exchanges_ = avoided_bytes_ = 0;
     }
@@ -198,6 +271,8 @@ private:
     std::vector<View> buffers_; // immutable physical addresses after initialize
     std::vector<size_t> buffer_bytes_; // each buffer's block size, immutable
     std::vector<size_t> spares_; // [size class * count_ + q]; touched only by the serialized cache manager
+    std::vector<std::vector<size_t>> free_shadows_; // per-class free rolling shadow buffer IDs
+    size_t shadow_slots_ = 0;
     std::vector<size_t> classes_; // the distinct block sizes, ascending
     size_t count_ = 0;
     size_t blob_bytes_ = 0; // the largest block size; 0 = not initialized

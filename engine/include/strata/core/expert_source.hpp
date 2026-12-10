@@ -905,6 +905,14 @@ public:
     bool exchange_rotation() const { return exchange_storage_.active(); }
     uint64_t rotated_exchanges() const { return exchange_storage_.exchanges(); }
     uint64_t avoided_exchange_copy_bytes() const { return exchange_storage_.avoided_bytes(); }
+    // Rolling quiet-PCIe shadow pool inside ExchangeStorage (STRATA_RESIDENT_SHADOW_MB, default 1024 MiB with rotation).
+    bool shadow_active() const { return exchange_storage_.shadow_active(); }
+    size_t shadow_slots() const { return exchange_storage_.shadow_slots(); }
+    uint64_t shadow_bytes() const { return shadow_bytes_; }
+    bool shadow_acquire_free(int64_t layer, size_t& out_buf_id, uint8_t*& out_host);
+    bool shadow_detach_expert(int64_t layer, int32_t expert, size_t& out_buf_id, uint8_t*& out_host);
+    bool shadow_attach_expert(int64_t layer, int32_t expert, size_t buf_id);
+    void shadow_return_buf(int64_t layer, size_t buf_id);
     /// With the compact copy ready: blobs read from the mapped file since (what the plain mmap mode may read from
     /// the SSD).  0 in a steady resident mode; lend-region experts that did not fit the RAM count here.
     int64_t file_reads() const { return file_reads_.load(std::memory_order_relaxed); }
@@ -1313,6 +1321,8 @@ private:
     bool xstage_pinned_ = false;
     int64_t xstage_cap_ = 0;
     uint64_t xstage_blob_ = 0;
+    uint8_t* shadow_arena_ = nullptr;         ///< page-locked, GPU-mapped rolling shadow buffers
+    uint64_t shadow_bytes_ = 0;
     int64_t exchanges_ = 0;
     std::atomic<int64_t> file_reads_{0};
     std::atomic<int64_t> reads_{0};   ///< (a counter only; two threads can read blobs at once)

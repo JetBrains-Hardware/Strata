@@ -1709,6 +1709,11 @@ void FileExpertSource::close() {
     xstage_pinned_ = false;
     xstage_cap_ = 0;
     xstage_blob_ = 0;
+    if (shadow_arena_ != nullptr) {
+        (void) cudaFreeHost(shadow_arena_);
+        shadow_arena_ = nullptr;
+    }
+    shadow_bytes_ = 0;
     override_.clear();
     staged_.clear();
     exchange_storage_.clear();
@@ -4876,14 +4881,24 @@ bool FileExpertSource::reserve_exchanges(int64_t n, std::string& err, int64_t bo
         err = "FileExpertSource: exchange allocation size overflow"; return false;
     }
     const char* rotate_env = std::getenv("STRATA_EXCHANGE_ROTATE");
-    const bool requested = rotate_env && std::strcmp(rotate_env, "1") == 0;
+    const char* shadow_env = std::getenv("STRATA_RESIDENT_SHADOW_MB");
+    const long shadow_mb_raw = (shadow_env && *shadow_env) ? std::strtol(shadow_env, nullptr, 10) : -1L;
+    const bool requested = (rotate_env && std::strcmp(rotate_env, "1") == 0) || (shadow_mb_raw > 0);
+    // Rolling shadow pool: default 1024 MiB when rotation is active and bounce == 0 (override with STRATA_RESIDENT_SHADOW_MB=0 to disable).
+    const uint64_t shadow_budget = (requested && bounce == 0)
+        ? ((shadow_mb_raw >= 0) ? ((uint64_t) shadow_mb_raw << 20) : (1024ull << 20))
+        : 0ull;
     // layers of several block sizes (a GGUF's mixed i-quants): spares of every size, see ExchangeStorage
     bounce = std::max<int64_t>(0, std::min(bounce, n));
-    const uint64_t rotate_total = detail::ExchangeStorage::exchange_bytes_needed(layer_blob_bytes_, (size_t) n, (size_t) bounce);
+    // With a rolling shadow pool active, keep at most 32 fallback exchange spares per size class so
+    // (exchange + shadow) stays within ~STRATA_RESIDENT_SHADOW_MB instead of stacking 1.12 GiB + 1 GiB.
+    const int64_t n_alloc = (shadow_budget > 0 && bounce == 0) ? std::min<int64_t>(n, 32) : n;
+    const uint64_t rotate_total = detail::ExchangeStorage::exchange_bytes_needed(layer_blob_bytes_, (size_t) n_alloc, (size_t) bounce);
     const bool eligible = requested && rotate_total != 0 && rotate_total <= std::numeric_limits<size_t>::max() &&
                           complement_pinned_ && !complement_partial_ &&
                           complement_host_ && complement_device_ && complement_bytes_ > 0;
-    const size_t total = eligible ? (size_t) rotate_total : (size_t) n * (size_t) blob;
+    const int64_t eff_n = eligible ? n_alloc : n;
+    const size_t total = eligible ? (size_t) rotate_total : (size_t) eff_n * (size_t) blob;
     void* p = nullptr;
     if (cudaHostAlloc(&p, total, eligible ? cudaHostAllocMapped : cudaHostAllocDefault) == cudaSuccess && p != nullptr) {
         xstage_pinned_ = true;
@@ -4894,7 +4909,7 @@ bool FileExpertSource::reserve_exchanges(int64_t n, std::string& err, int64_t bo
         if (p == nullptr) { err = "FileExpertSource: cannot allocate the exchange buffers"; return false; }
     }
     xstage_ = (uint8_t*) p;
-    xstage_cap_ = n;
+    xstage_cap_ = eff_n;
     xstage_blob_ = blob;
     if (requested) {
         std::string reason = "requires a fully mapped/pinned RAM complement";
@@ -4907,11 +4922,42 @@ bool FileExpertSource::reserve_exchanges(int64_t n, std::string& err, int64_t bo
                     sizes[i] = layer < layer_blob_bytes_.size() ? layer_blob_bytes_[layer] : 0;
                 }
                 if (exchange_storage_.initialize_sized(complement_offsets_, sizes, (uint8_t*)complement_host_, complement_device_,
-                        complement_bytes_, xstage_, (const uint8_t*)device, (uint64_t)total, (size_t)n, (size_t)bounce, reason)) {
+                        complement_bytes_, xstage_, (const uint8_t*)device, (uint64_t)total, (size_t)eff_n, (size_t)bounce, reason)) {
                     std::fprintf(stderr, "FileExpertSource: exchange buffer rotation enabled: %lld buffers in %zu block sizes "
                                          "(largest %llu bytes, %.2f GiB page-locked); no host commit memcpy\n",
-                                 (long long)n, exchange_storage_.block_sizes(), (unsigned long long)blob,
+                                 (long long)eff_n, exchange_storage_.block_sizes(), (unsigned long long)blob,
                                  (double)total / 1073741824.0);
+                    if (shadow_budget > total) {
+                        const auto& cls = exchange_storage_.classes();
+                        uint64_t cls_sum = 0;
+                        for (size_t cb : cls) cls_sum += cb;
+                        const uint64_t rem = shadow_budget - (uint64_t) total;
+                        const size_t per_cls = cls_sum > 0 ? (size_t) (rem / cls_sum) : 0;
+                        if (per_cls > 0) {
+                            const uint64_t sh_bytes = (uint64_t) per_cls * cls_sum;
+                            void* sp = nullptr;
+                            void* sdev = nullptr;
+                            if (cudaHostAlloc(&sp, (size_t) sh_bytes, cudaHostAllocMapped) == cudaSuccess && sp != nullptr &&
+                                cudaHostGetDevicePointer(&sdev, sp, 0) == cudaSuccess && sdev != nullptr) {
+                                std::vector<size_t> counts(cls.size(), per_cls);
+                                std::string serr;
+                                if (exchange_storage_.add_shadow_buffers((uint8_t*) sp, (const uint8_t*) sdev, sh_bytes, counts, serr)) {
+                                    shadow_arena_ = (uint8_t*) sp;
+                                    shadow_bytes_ = sh_bytes;
+                                    std::fprintf(stderr, "FileExpertSource: rolling shadow pool enabled: %zu slots (%zu/size x %zu sizes, "
+                                                         "%.2f GiB page-locked; total exchange+shadow %.2f GiB)\n",
+                                                 exchange_storage_.shadow_slots(), per_cls, cls.size(),
+                                                 (double) sh_bytes / 1073741824.0,
+                                                 (double) (total + sh_bytes) / 1073741824.0);
+                                } else {
+                                    (void) cudaFreeHost(sp);
+                                }
+                            } else {
+                                (void) cudaGetLastError();
+                                if (sp != nullptr) (void) cudaFreeHost(sp);
+                            }
+                        }
+                    }
                 }
             } catch (const std::bad_alloc&) { reason = "buffer metadata allocation failed"; }
         } else if (eligible) {
@@ -4922,6 +4968,36 @@ bool FileExpertSource::reserve_exchanges(int64_t n, std::string& err, int64_t bo
             std::fprintf(stderr, "FileExpertSource: exchange rotation unavailable; retaining copy path: %s\n", reason.c_str());
     }
     return true;
+}
+
+bool FileExpertSource::shadow_acquire_free(int64_t layer, size_t& out_buf_id, uint8_t*& out_host) {
+    if (!exchange_storage_.shadow_active() || layer < 0 || (size_t) layer >= layer_blob_bytes_.size()) return false;
+    detail::ExchangeStorage::View v{};
+    if (!exchange_storage_.acquire_free_shadow((size_t) layer_blob_bytes_[(size_t) layer], out_buf_id, v)) return false;
+    out_host = v.host;
+    return true;
+}
+
+bool FileExpertSource::shadow_detach_expert(int64_t layer, int32_t expert, size_t& out_buf_id, uint8_t*& out_host) {
+    if (!exchange_storage_.shadow_active() || layer < 0 || (size_t) layer >= layer_blob_bytes_.size() ||
+        expert < 0 || expert >= n_expert_) return false;
+    const size_t idx = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
+    detail::ExchangeStorage::View v{};
+    if (!exchange_storage_.detach_shadow_expert(idx, (size_t) layer_blob_bytes_[(size_t) layer], out_buf_id, v)) return false;
+    out_host = v.host;
+    return true;
+}
+
+bool FileExpertSource::shadow_attach_expert(int64_t layer, int32_t expert, size_t buf_id) {
+    if (!exchange_storage_.shadow_active() || layer < 0 || (size_t) layer >= layer_blob_bytes_.size() ||
+        expert < 0 || expert >= n_expert_) return false;
+    const size_t idx = (size_t) layer * (size_t) n_expert_ + (size_t) expert;
+    return exchange_storage_.attach_shadow_expert(idx, buf_id, (size_t) layer_blob_bytes_[(size_t) layer]);
+}
+
+void FileExpertSource::shadow_return_buf(int64_t layer, size_t buf_id) {
+    if (layer < 0 || (size_t) layer >= layer_blob_bytes_.size()) return;
+    exchange_storage_.return_shadow_buf(buf_id, (size_t) layer_blob_bytes_[(size_t) layer]);
 }
 
 uint8_t* FileExpertSource::exchange_buffer(int64_t q, int64_t layer) const {
