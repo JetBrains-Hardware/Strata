@@ -57,23 +57,27 @@ To prepare a self-contained Qwen4-35B-A3B bundle (or `.zip`) from Hugging Face a
 
 Default `--kv-resident 0` keeps full KV in VRAM (early prefetch stays inactive with zero overhead). Passing `--kv-resident N` enables streamed KV with early speculative KV prefetch active by default (`--kv-early-pf on|off` toggles it explicitly).
 
-- **16 GB / 12 GB GPU (or 32 GB at 512k+ context) with streamed KV + early prefetch:**
+- **16 GB / 12 GB GPU (low host RAM -- eliminates VRAM/RAM expert duplication + quiet-PCIe 1 GiB shadow pool):**
   ```bash
   # Direct strata (q4_lite):
   strata --serve --pack <pack> --native trunk40.gguf --native-dense-gguf trunk40.gguf \
     --ple-gguf <ple.gguf> --expert-profile expert-profile-40x256.bin \
     --expert-cache auto --prefill 4096 --kv int8 --max-context 311296 \
     --kv-resident 16384 --kv-early-pf on --kv-early-lead 1 --kv-early-max-miss 512 \
-    --kv-early-rows 0 --kv-early-hc on --mtp <mtp-rt> --spec 4
+    --kv-early-rows 0 --kv-early-hc on \
+    --resident-experts --exchange-rotate on --resident-shadow-mb 1024 --shadow-bg-d2h 32 \
+    --mtp <mtp-rt> --spec 4
 
   # Via tools/junie/strata_server.py:
   python tools/junie/strata_server.py --model <qwen4-bundle-dir> \
     --kv-cache int8 --ctx-size 311296 \
     --kv-resident 16384 --kv-early-pf on --kv-early-lead 1 --kv-early-max-miss 512 \
-    --kv-early-rows 0 --kv-early-hc on
+    --kv-early-rows 0 --kv-early-hc on \
+    --resident-experts --exchange-rotate on --resident-shadow-mb 1024 --shadow-bg-d2h 32
+  # On 16-32 GB RAM PCs with NVMe SSD, add --ple-io direct to save another 10.7 GiB RAM (~14.8 GiB total WS on 16 GB VRAM!).
   ```
 
-- **32 GB GPU (up to ~300k context, full-VRAM KV + 10,240/10,240 GPU experts):**
+- **32 GB GPU (up to ~300k context, full-VRAM KV + 10,240/10,240 GPU experts -- duplicate 19.92 GiB host arena auto-skipped on CUDA):**
   ```bash
   python tools/junie/strata_server.py --model <qwen4-bundle-dir> \
     --kv-cache int8 --ctx-size 311296 --kv-resident 0
@@ -98,6 +102,11 @@ CLI flags override their matching environment variables. `strata_server.py` vali
 | `--kv-early-max-miss N` | `STRATA_KV_EARLY_MAX_MISS` | `512` | Max blocks (slots) prefetched per QSA call (`0` = up to `n_slots / 2`, always clamped to `<= n_slots / 2`) | `512` is the sweet spot; `1024` raises hit rate (`94.5-97%`) at slightly higher PCIe traffic; `256` lowers host DDR5 contention when CPU experts dominate |
 | `--kv-early-rows N` | `STRATA_KV_EARLY_ROWS` | `0` | `0` = score/prefetch all rows in verify window; `N > 0` = cap to first `N` rows | Try `1` or `2` to cut speculative `qsa_block_scores` / `topk` work on long verify batches (`T = 4..12`) |
 | `--kv-early-hc on\|off` | `STRATA_KV_EARLY_HC` | `on` | `on`/`1` applies target QSA layer's `hc_attn` read-only (`apply=false`) before indexer; `off`/`0` reuses current `mixed_` | Keep `on`; `off` degrades hit rate and adds false-positive fetches |
+| `--resident-experts` | *(CLI only)* | Off *(auto-on for 100%-VRAM CUDA)* | Keep only non-VRAM expert complement (+ prefill lent slots) in pinned RAM instead of full `19.92 GiB` arena | Saves `10.5 GiB` WS on 16 GB, `6.5 GiB` on 12 GB, `22.7 GiB` on 32 GB; `set_pinned_share` refreshed after pinning for full prefill speed |
+| `--exchange-rotate on\|off` | `STRATA_EXCHANGE_ROTATE` | `off` | Zero-memcpy `ExchangeStorage` pointer rotation in `--resident-experts` mode | Eliminates host commit `memcpy` and enables the `1 GiB` rolling shadow pool by default |
+| `--resident-shadow-mb N` | `STRATA_RESIDENT_SHADOW_MB` | `1024` *(with rotation)* | Total exchange + rolling quiet-PCIe shadow RAM pool in MiB (`0` = stock rotation without shadow, `> 0` implies rotation) | Cuts blocking sync-D2H swaps by `82-97%` (`4,408 -> ~960` on 16 GB, `3,046 -> 384` on 12 GB) within `1.00 GiB` total |
+| `--shadow-bg-d2h N` | `STRATA_SHADOW_BG_D2H` | `32` | Max quiet-PCIe async D2H pre-shadows batched per adaptive round on non-blocking `shadow_stream` (`0` = off) | Single O(N) pass per round, GPU-ordered after `adapt_stream`, zero CPU sync |
+| `--ple-io auto\|ram\|direct` | `STRATA_PLE_AUTO_RAM` | `auto` | Per-Layer Embedding table (`10.7 GiB`): `ram` locks in host RAM, `direct` streams from NVMe SSD | `--ple-io direct` cuts another `10.7 GiB` RAM (`25.4 -> 14.8 GiB` on 16 GB) at `< 1.2%` decode overhead on NVMe |
 | `--vram-reserve-mib N` | *(CLI only)* | `512` | VRAM kept free after expert cache allocation | Also useful to emulate 16 GB (`16735`) / 12 GB (`20831`) on a 32 GB card |
 
 **How Qwen4 early KV prefetch executes:**
@@ -168,6 +177,19 @@ Setup: `--kv int8 --max-context 311296 --prefill 4096 --mtp --spec 4`, 2 reps (r
 **Qwen4 teacher-forced KL (`N=100`, `V=248,320`, `--kv int8 --kv-resident 16384`):**
 - vs `jetbrains-hw/main`: **`100/100 (100.0%)` top-1, `KL = 0.000000`, `max = 0.000000` (bit-exact)** on both `32k` (`T=1`) and `76k` (MTP `T<=6`).
 - vs `JetBrains-Hardware/llama.cpp` exact sparse `f16` teacher: `99/100` (`KL = 0.003553`, `ppl = 1.0046`) at `32k`; `100/100` (`KL = 0.000238`, `ppl = 1.0031`) at `76k` MTP.
+- Rolling shadow pool `--serve` greedy parity on 16 GB `76k` (`r0` + `r1`): **`100/100` exact token match** vs default `arena_src` across `1,603` zero-D2H swaps + `545` sync-D2H swaps + `635` background D2H pre-shadows.
+
+#### 3.1.1 Qwen4-35B-A3B Host RAM & Rolling Shadow Pool Benchmarks (`32k / 76k / 300k`, `--max-context 311296 --kv-resident 16384 --mtp --spec 4`, RTX 5090)
+
+| Config (`UD-Q4_K_XL`) | VRAM Cap | Host RAM WS | 32k PP / TG (r0->r1) | 76k PP / TG (r0->r1) | 300k PP (`TTFT`) / TG (r0->r1) | Zero-D2H / Sync-D2H Swaps |
+|---|---|---:|---:|---:|---:|---:|
+| Default (`arena_src`, full-dup) | 16 GB | `37.2 GiB` | `10,845` / `158.6->269.8` | `12,134` / `266.7->429.9` | `10,652` (`27.15 s`) / `197.6` | `0 / 0` |
+| Stock `--resident-experts + ROTATE=1` *(pre-fix)* | 16 GB | `25.9 GiB` | `9,748` / `141.0` | `10,377` / `258.9` | `9,065` (`31.89 s`) / `178.1` | `0 / ~4,400` |
+| **Shadow Pool (`--resident-experts --exchange-rotate on --resident-shadow-mb 1024`)** | **16 GB** | **`26.7 GiB` (`-10.5 GiB`)** | **`11,499`** / **`161.6->264.1`** | **`12,349`** / **`220.3->311.1`** | **`10,642` (`27.17 s`)** / **`165.9->209.9`** | **`7,159 / 1,517` (`82.5%` zero-D2H)** |
+| *Same + `--ple-io direct` (128k)* | *16 GB* | ***`14.8 GiB` (`-20.6 GiB`!)*** | *`10,353` / `282.2` (r1)* | *`10,526` / `425.3` (r1)* | *(--)* | *(--)* |
+| Default (`arena_src`, full-dup) | 12 GB | `37.2 GiB` | `9,103` / `118.9->177.1` | `10,461` / `199.3->264.7` | `9,841` (`29.38 s`) / `131.3` | `0 / 0` |
+| **Shadow Pool (`--resident-experts --exchange-rotate on --resident-shadow-mb 1024`)** | **12 GB** | **`30.7 GiB` (`-6.5 GiB`)** | **`9,637`** / **`109.2->177.3`** | **`10,620`** / **`123.8->243.0`** | **`9,983` (`28.97 s`)** / **`132.2->144.2`** | **`11,542 / 384` (`96.8%` zero-D2H)** |
+| **32 GB auto skip-dup (`STRATA_CUDA_SKIP_DUP_ARENA=1` default)** | **32 GB** | **`14.5 GiB` (`-22.7 GiB`!)** | **`13,087`** / **`395.3`** | **`13,535`** / **`588.8`** | *(--)* | `0 / 0` (100% GPU exp) |
 
 ---
 
