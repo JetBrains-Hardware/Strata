@@ -181,18 +181,18 @@ Setup: `--kv int8 --max-context 311296 --prefill 4096 --mtp --spec 4`, 2 reps (r
 
 #### 3.1.1 Qwen4-35B-A3B Host RAM & Rolling Shadow Pool Benchmarks (RTX 5090, `--kv-resident 16384 --mtp --spec 4`, no repeated requests)
 
-**A. Realistic 5-turn growing-prefix agent session (`ref_76k` turns: `46.9k -> 54.8k -> 65.0k -> 68.8k -> 71.1k`, `--max-context 131072`, `--eos-ids 999999999`, exact `256 / 256 / 256 / 256 / 512` generated tokens, each turn run once):**
+**A. Realistic 5-turn growing-prefix agent session with long natural decode (`46.9k -> 54.8k -> 65.0k -> 68.8k` preheat turns + `71.2k` natural-EOS design-doc turn generating `6,070-8,192 tok` over `24-49 s`, `--max-context 131072`, each turn run once):**
 
-| Config (`UD-Q4_K_XL`) | VRAM Cap | Load | Peak RAM WS | T1 (`46.9k`, `256 tok`) PP / TG | T2-T4 avg (`256 tok`/turn) TG | T5 (`71.1k`, **`512 tok`**) TG (`ms/step`, `tok/step` MTP) | T5 `exp_hit` |
-|---|---|---:|---:|---:|---:|---:|---:|
-| Default (`arena_src`, `--ple-io ram`) | 16 GB | `13.7 s` | `35.58 GiB` | `12,237` / `183.1` | `235.1` | `235.0 t/s` (`11.23 ms`, `2.64`) | `91.0%` |
-| **Shadow Pool** (`--resident-experts --exchange-rotate on --resident-shadow-mb 1024`) | **16 GB** | `14.0 s` | **`26.56 GiB` (`-9.0 GiB`)** | **`12,325` / `190.7`** | **`257.5`** | **`277.4 t/s`** (**`8.31 ms`**, `2.31`) | **`93.7%`** |
-| **Shadow Pool + `--ple-io direct`** | **16 GB** | **`9.0 s`** | **`15.91 GiB` (`-19.7 GiB`!)** | `11,539` / `189.4` | `231.6` | **`238.9 t/s`** (`14.10 ms`, `3.37`) | `87.8%` |
-| Default (`arena_src`, `--ple-io ram`) | 12 GB | `13.2 s` | `35.58 GiB` | `10,609` / `159.9` | `166.1` | `206.7 t/s` (`18.08 ms`, `3.74`) | `78.9%` |
-| **Shadow Pool** (`--resident-experts --exchange-rotate on --resident-shadow-mb 1024`) | **12 GB** | `13.8 s` | **`30.56 GiB` (`-5.0 GiB`)** | **`10,612`** / `134.3` | `133.3` | `161.1 t/s` (**`16.56 ms`**, `2.67`) | **`80.5%`** |
-| **Shadow Pool + `--ple-io direct`** | **12 GB** | **`9.0 s`** | **`19.92 GiB` (`-15.7 GiB`!)** | `9,686` / `130.0` | `151.2` | `151.8 t/s` (**`18.03 ms`**, `2.74`) | `77.3%` |
+| Config (`UD-Q4_K_XL`) | VRAM Cap | Load | Peak RAM WS | T1 (`46.9k`) PP | T5 (`71.2k`->`79k`) Gen Tok (Time) | T5 Steady TG (`ms/step`, MTP `tok/step`) | T5 `exp_hit` | T5 Zero-D2H / Sync-D2H |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| Default (`arena_src`, `--ple-io ram`) | 16 GB | `11.9 s` | `35.58 GiB` | `11,935` | `6,070 tok` (`23.6 s`, stop) | **`257.4 t/s`** (`9.74 ms`, `2.51`) | `94.4%` | n/a |
+| **Shadow Pool** (`--resident-experts --exchange-rotate on --resident-shadow-mb 1024`) | **16 GB** | `14.1 s` | **`26.58 GiB` (`-9.0 GiB`)** | **`11,985`** | `6,208 tok` (`25.0 s`, stop) | **`248.7 t/s`** (`10.26 ms`, `2.55`, **`96.6%`**) | `94.0%` | **`29,981 / 2,620` (`92.0%`)** |
+| **Shadow Pool + `--ple-io direct`** | **16 GB** | **`9.1 s`** | **`15.92 GiB` (`-19.7 GiB`!)** | `11,182` | `8,192 tok` (`33.2 s`, cap) | **`246.9 t/s`** (`10.13 ms`, `2.50`, **`95.9%`**) | `94.4%` | **`38,131 / 3,000` (`92.7%`)** |
+| Default (`arena_src`, `--ple-io ram`) | 12 GB | `13.5 s` | `35.58 GiB` | `10,311` | `7,503 tok` (`43.7 s`, stop) | **`171.7 t/s`** (`14.40 ms`, `2.47`) | `83.7%` | n/a |
+| **Shadow Pool** (`--resident-experts --exchange-rotate on --resident-shadow-mb 1024`) | **12 GB** | `14.1 s` | **`30.56 GiB` (`-5.0 GiB`)** | `10,294` | `8,192 tok` (`48.8 s`, cap) | **`167.8 t/s`** (`15.45 ms`, `2.59`, **`97.7%`**) | `82.4%` | **`72,348 / 96` (`99.87%`!)** |
+| **Shadow Pool + `--ple-io direct`** | **12 GB** | **`9.0 s`** | **`19.92 GiB` (`-15.7 GiB`!)** | `9,697` | `8,192 tok` (`48.8 s`, cap) | **`167.7 t/s`** (`16.40 ms`, `2.75`, **`97.7%`**) | `81.2%` | **`72,059 / 123` (`99.83%`!)** |
 
-*Note: Raw TG `t/s` scales with MTP `tok/step` acceptance trajectory; `ms/step` isolates raw per-verify-step engine latency (`12 GB shadow + --ple-io direct` matches default `18.03` vs `18.08 ms/step` while cutting `15.7 GiB` RAM).*
+*On 12 GB over 8,192 continuous tokens (48.8 s decode), the 1 GiB rolling shadow pool eliminates `99.83-99.87%` of blocking sync-D2H swaps (`72k` zero-D2H vs `~100` sync-D2H), delivering `97.7%` of full-RAM TG while cutting `15.7 GiB` RAM with `--ple-io direct`. On 16 GB, `Shadow Pool + --ple-io direct` cuts `19.7 GiB` RAM (`35.6 -> 15.9 GiB`) at `95.9%` of full-RAM TG (`246.9` vs `257.4 t/s`).*
 
 **B. Cold single-shot (`r0` only, `--max-context 311296`, natural EOS stop -- note `ref_32k` stops at `114-157 tok` and `ref_76k` at `100 tok`, while `ref_300k` generates full `256 tok`):**
 
