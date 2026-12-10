@@ -1174,7 +1174,8 @@ int main(int argc, char** argv) {
             cfg.bopts.kv_prealloc = true;
         } else if (a == "--kvq-rcap" || a == "--kvq-lead2" || a == "--kvq-score-m" ||
                    a == "--kvq-phase-sep" || a == "--kvq-exact" || a == "--kvq-prof" ||
-                   a == "--dspark-kv-cap" || a == "--emulate-vram-mib") {
+                   a == "--dspark-kv-cap" || a == "--emulate-vram-mib" ||
+                   a == "--tier-shadow-mb" || a == "--tier-bg-d2h") {
             auto set_ink_env = [](const char* k, const std::string& v) {
 #ifdef _WIN32
                 _putenv_s(k, v.c_str());
@@ -1213,6 +1214,13 @@ int main(int argc, char** argv) {
                 const int n = std::atoi(v.c_str());
                 if (n < 0) { fprintf(stderr, "--emulate-vram-mib must be >= 0\n"); return 2; }
                 set_ink_env("STRATA_INK_EMULATE_VRAM_MIB", std::to_string(n));
+            } else if (a == "--tier-shadow-mb") {
+                const int n = std::atoi(v.c_str());
+                set_ink_env("STRATA_INK_TIER_SHADOW_MB", std::to_string(n));
+            } else if (a == "--tier-bg-d2h") {
+                const int n = std::atoi(v.c_str());
+                if (n < 0) { fprintf(stderr, "--tier-bg-d2h must be >= 0\n"); return 2; }
+                set_ink_env("STRATA_INK_TIER_BG_D2H", std::to_string(n));
             }
         } else if (a == "--draft") {
             cfg.draft_mode = next();
@@ -1310,6 +1318,8 @@ int main(int argc, char** argv) {
                    "  --kvq-prof on|off  (with --kv kvq) per-op KVQ CUDA profiler (default off; STRATA_INK_KVQ_PROF)\n"
                    "  --dspark-kv-cap N  sliding-ring token cap for DSpark global KV layer (0=uncapped; STRATA_INK_DSPARK_KV_CAP)\n"
                    "  --emulate-vram-mib N cap visible VRAM to N MiB for smaller-card testing (STRATA_INK_EMULATE_VRAM_MIB)\n"
+                   "  --tier-shadow-mb N   adaptive expert tier shadow RAM buffer in MiB (default 1024; 0=zero-shadow complement, -1=full RAM dup; STRATA_INK_TIER_SHADOW_MB)\n"
+                   "  --tier-bg-d2h N      max quiet-PCIe async D2H pre-shadows batched per tier round (default 6, 0=off; STRATA_INK_TIER_BG_D2H)\n"
                    "  --turbo | --turbo-max   opt-in speed presets (answers differ slightly; CUDA, HIP, Intel Arc B-series; see docs/INKLING_TURBO.md)\n"
                    "  --fast-kernels   this GPU's opt-in fast kernel set, the faster mode (answers differ slightly; STRATA_INK_FAST_KERNELS=1). HIP Radeon AI PRO R9700: Q8 trunk, GQA4 attention, K-coalesced MoE, Q4 unembed screen, DFlash 2 fast path, candidate rows. The default keeps the 0.2.23 answers with 512-token prompt steps above 4 slots or when VRAM is short. Any other GPU: one line, nothing changes\n"
                    "  --kld-eval REF.bin --native PATH\n"

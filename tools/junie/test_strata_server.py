@@ -513,6 +513,8 @@ class TestInklingConfigSynthesis(unittest.TestCase):
                     "--kvq-prof", "on",
                     "--dspark-kv-cap", "8192",
                     "--emulate-vram-mib", "16303",
+                    "--tier-shadow-mb", "1024",
+                    "--tier-bg-d2h", "6",
                 ]
             )
             args = cfg["args"]
@@ -528,6 +530,8 @@ class TestInklingConfigSynthesis(unittest.TestCase):
                 ("--kvq-prof", "on"),
                 ("--dspark-kv-cap", "8192"),
                 ("--emulate-vram-mib", "16303"),
+                ("--tier-shadow-mb", "1024"),
+                ("--tier-bg-d2h", "6"),
             ):
                 self.assertIn(flag, args)
                 self.assertEqual(args[args.index(flag) + 1], val)

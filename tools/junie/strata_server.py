@@ -614,6 +614,8 @@ _INKLING_ONLY_FLAGS: tuple[tuple[str, str], ...] = (
     ("kvq_prof", "--kvq-prof"),
     ("dspark_kv_cap", "--dspark-kv-cap"),
     ("emulate_vram_mib", "--emulate-vram-mib"),
+    ("tier_shadow_mb", "--tier-shadow-mb"),
+    ("tier_bg_d2h", "--tier-bg-d2h"),
 )
 
 
@@ -653,6 +655,8 @@ def build_inkling_config(
         ("kvq_prof", "--kvq-prof"),
         ("dspark_kv_cap", "--dspark-kv-cap"),
         ("emulate_vram_mib", "--emulate-vram-mib"),
+        ("tier_shadow_mb", "--tier-shadow-mb"),
+        ("tier_bg_d2h", "--tier-bg-d2h"),
     ):
         val = getattr(args, attr, None)
         if val is not None:
@@ -1295,6 +1299,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--kvq-prof", choices=("on", "off"), default=None, help="(Inkling, with --kv-cache kvq) Per-op KVQ CUDA profiler (default off).")
     ap.add_argument("--dspark-kv-cap", type=int, default=None, metavar="INT", help="(Inkling) Sliding-ring token cap for DSpark global KV layer (0=uncapped).")
     ap.add_argument("--emulate-vram-mib", type=int, default=None, metavar="INT", help="(Inkling) Cap visible VRAM to N MiB for smaller-card testing.")
+    ap.add_argument("--tier-shadow-mb", type=int, default=None, metavar="INT", help="(Inkling) Adaptive expert tier shadow RAM buffer in MiB (default 1024; 0=zero-shadow complement, -1=full RAM dup).")
+    ap.add_argument("--tier-bg-d2h", type=int, default=None, metavar="INT", help="(Inkling) Max quiet-PCIe async D2H pre-shadows batched per tier round (default 6, 0=off).")
     ap.add_argument("--kv-resident", type=int, default=None, metavar="INT", help="(Qwen4) KV streaming resident cells/layer in VRAM (0=full VRAM, e.g. 16384).")
     ap.add_argument("--kv-early-pf", choices=("on", "off"), default=None, help="(Qwen4, with --kv-resident) Early speculative KV prefetch (default on when streaming).")
     ap.add_argument("--kv-early-lead", type=int, default=None, metavar="INT", help="(Qwen4, with --kv-resident) Layers ahead of QSA layer for speculative prefetch (default 1, range 1..3).")
