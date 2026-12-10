@@ -1153,14 +1153,6 @@ struct InkCudaModel {
             // Adaptive hot-expert tier (see InkHybridEngine::tier_plan): disabled under opt5060.pack so pinned L6..17 core layers stay 100% VRAM!
             bool tier_mode = false;
             if (!opt5060.pack && n_host_experts > 0 && n_ssd_experts == 0 && vram_used > 0 && !ssd_experts && InkHybridEngine::tier_enabled_env()) {
-                size_t add = 0;
-                for (int di = 0; di < n_total; ++di) if (in_vram[di]) add += (size_t)((dir[di].body_bytes + 63ull) & ~63ull);
-                const uint64_t avail_ram = ink_ram_available_bytes();
-                if (ink_elastic_allow_host_tier_dup(avail_ram, host_used, add, primary_gpu)) tier_mode = true;
-                else std::fprintf(stderr, "[InkTier] off: the host copy of the card's experts (%.2f GiB more) does not fit the available RAM (%.2f GiB, %.2f GiB already planned)\n",
-                                  (double)add / 1073741824.0, (double)avail_ram / 1073741824.0, (double)host_used / 1073741824.0);
-            }
-            if (tier_mode) {
                 const int E = man.c.n_experts;
                 std::vector<size_t> kb(n_total, 0);
                 std::vector<int> ord_keys;
@@ -1173,6 +1165,11 @@ struct InkCudaModel {
                 std::vector<double> kw(n_total, 1.0);
                 for (int key = 0; key < n_total; ++key) { const int il = key / E; if (il >= man.c.core_start && il < man.c.core_end) kw[(size_t)key] = 3.0; }
                 hybrid.tier_plan(kb, ord_keys, vram_used, kw);
+                const size_t add = (hybrid.tier_ram_pool_bytes > host_used) ? (hybrid.tier_ram_pool_bytes - host_used) : 0;
+                const uint64_t avail_ram = ink_ram_available_bytes();
+                if (ink_elastic_allow_host_tier_dup(avail_ram, host_used, add, primary_gpu)) tier_mode = true;
+                else std::fprintf(stderr, "[InkTier] off: the host shadow/complement copy (%.2f GiB more) does not fit the available RAM (%.2f GiB, %.2f GiB already planned)\n",
+                                  (double)add / 1073741824.0, (double)avail_ram / 1073741824.0, (double)host_used / 1073741824.0);
             }
             // #6617: Allocate ping-pong prefill staging buffers BEFORE d_sec4 and the pinned host arena so
             // pinned-RAM VRAM page tables can never starve pf_buf to 0 MB and silently skip host experts!
@@ -1195,10 +1192,10 @@ struct InkCudaModel {
                         if (in_vram[di]) {
                             in_vram[di] = 0;
                             in_ram[di] = 1;
-                            host_used += (size_t)((dir[di].body_bytes + 63ull) & ~63ull);
                         }
                         if (hybrid.tier_slot_ptr((di / E) * E + dir[di].expert_id)) ++n_start;
                     }
+                    host_used = hybrid.tier_ram_pool_bytes;
                     vram_used = 0;
                     n_vram_experts = n_start;
                     n_host_experts = (size_t)n_total - n_start;
@@ -1302,31 +1299,45 @@ struct InkCudaModel {
                 } else if (in_ram[di]) {
                     tmp_body.resize(e.body_bytes);
                     if (!rd.read_at(hdr.sections[4].file_offset + e.body_offset, tmp_body.data(), e.body_bytes, err)) return false;
-                    uint8_t* hdst = h_arena_base + h_cur;
-                    std::memcpy(hdst, tmp_body.data(), e.body_bytes);
-                    if (hybrid.h_hot_pinned) {
-                        const int slot = hybrid.hot_slot_for_key[key];
-                        if (slot >= 0) {
-                            std::memcpy(hybrid.h_hot_pinned + hybrid.hot_slots[slot].offset, hdst, e.body_bytes);
-                        }
-                    }
-                    hybrid.host_meta[key].body       = hdst;
                     hybrid.host_meta[key].body_bytes = e.body_bytes;
                     hybrid.host_meta[key].dn_off     = e.dn_offset;
                     hybrid.host_meta[key].gu_code    = e.gu_code_id;
                     hybrid.host_meta[key].dn_code    = e.dn_code_id;
                     hybrid.host_meta[key].cold_ssd   = false;
-                    hybrid.orig_host_off[key]        = h_cur;
-                    dev.body_off = h_cur;
-                    dev.tier = 2;  // CPU Doorbell (M=1) + Ping-Pong DMA Streaming (M>=2)!
                     layer_has_host[il] = true;
-                    h_cur += (size_t)((e.body_bytes + 63ull) & ~63ull);
-                    if (tier_mode) {   // starts in a slot of the hot tier: bytes into the slot, table entry on the card (the host copy stays)
+                    if (tier_mode) {
+                        size_t roff = 0;
+                        if (hybrid.tier_ram_off(key, &roff)) {
+                            uint8_t* hdst = h_arena_base + roff;
+                            std::memcpy(hdst, tmp_body.data(), e.body_bytes);
+                            hybrid.host_meta[key].body = hdst;
+                            hybrid.orig_host_off[key]  = roff;
+                        } else {
+                            hybrid.host_meta[key].body = nullptr;
+                            hybrid.orig_host_off[key]  = 0;
+                        }
                         if (uint8_t* sp = hybrid.tier_slot_ptr(key)) {
                             INK_CK(cudaMemcpy(sp, tmp_body.data(), e.body_bytes, cudaMemcpyHostToDevice));
                             dev.body_off = (uint64_t)((intptr_t)sp - (intptr_t)d_sec4);
                             dev.tier = 0;
+                        } else {
+                            dev.body_off = roff;
+                            dev.tier = 2;
                         }
+                    } else {
+                        uint8_t* hdst = h_arena_base + h_cur;
+                        std::memcpy(hdst, tmp_body.data(), e.body_bytes);
+                        if (hybrid.h_hot_pinned) {
+                            const int slot = hybrid.hot_slot_for_key[key];
+                            if (slot >= 0) {
+                                std::memcpy(hybrid.h_hot_pinned + hybrid.hot_slots[slot].offset, hdst, e.body_bytes);
+                            }
+                        }
+                        hybrid.host_meta[key].body = hdst;
+                        hybrid.orig_host_off[key]  = h_cur;
+                        dev.body_off = h_cur;
+                        dev.tier = 2;  // CPU Doorbell (M=1) + Ping-Pong DMA Streaming (M>=2)!
+                        h_cur += (size_t)((e.body_bytes + 63ull) & ~63ull);
                     }
                 } else {
                     // Cold SSD expert: ZERO host RAM allocated at startup! Streamed via pinned InkColdStore DMA ring!
@@ -2221,18 +2232,10 @@ struct InkCudaModel {
         }
 
         // Adaptive hot-expert tier (one GPU, experts partly in RAM): the card's expert bytes become a pool of slots that follows the router;
-        // every expert then has a host copy. Needs the RAM for the card's share on top of the host share (checked against what is available).
+        // RAM holds only the complement + bounded shadow pool (STRATA_INK_TIER_SHADOW_MB, default 1024 MiB) instead of duplicating all VRAM experts.
         bool tier_mode = false;
         std::vector<int> tier_key_of_di;
         if (!ls_active && !ep2_active && n_host_experts > 0 && u0 > 0 && !ssd_experts && InkHybridEngine::tier_enabled_env()) {
-            size_t add = 0;
-            for (int di = 0; di < n_total; ++di) if (target_tier[di] == 0) add += (eff_bytes[di] + 63ull) & ~63ull;
-            const uint64_t avail_ram = ink_ram_available_bytes();
-            if (avail_ram == 0 || avail_ram > (uint64_t)(uh + add) + (5ull << 30)) tier_mode = true;
-            else std::fprintf(stderr, "[InkTier] off: the host copy of the card's experts (%.2f GiB more) does not fit the available RAM (%.2f GiB, %.2f GiB already planned)\n",
-                              (double)add / 1073741824.0, (double)avail_ram / 1073741824.0, (double)uh / 1073741824.0);
-        }
-        if (tier_mode) {
             const int E = man.c.n_experts;
             tier_key_of_di.assign(n_total, 0);
             std::vector<size_t> kb(n_total, 0);
@@ -2248,8 +2251,16 @@ struct InkCudaModel {
             std::vector<double> kw(n_total, 1.0);
             for (int key = 0; key < n_total; ++key) { const int il = key / E; if (il >= man.c.core_start && il < man.c.core_end) kw[(size_t)key] = 3.0; }
             hybrid.tier_plan(kb, ord_keys, u0, kw);
-            max_body_all = 0;
-            for (int di = 0; di < n_total; ++di) max_body_all = std::max<size_t>(max_body_all, eff_bytes[di]);
+            const size_t add = (hybrid.tier_ram_pool_bytes > uh) ? (hybrid.tier_ram_pool_bytes - uh) : 0;
+            const uint64_t avail_ram = ink_ram_available_bytes();
+            if (avail_ram == 0 || avail_ram > (uint64_t)(uh + add) + (5ull << 30)) {
+                tier_mode = true;
+                max_body_all = 0;
+                for (int di = 0; di < n_total; ++di) max_body_all = std::max<size_t>(max_body_all, eff_bytes[di]);
+            } else {
+                std::fprintf(stderr, "[InkTier] off: the host shadow/complement copy (%.2f GiB more) does not fit the available RAM (%.2f GiB, %.2f GiB already planned)\n",
+                             (double)add / 1073741824.0, (double)avail_ram / 1073741824.0, (double)uh / 1073741824.0);
+            }
         }
 
         // #6617: Allocate ping-pong prefill staging buffers BEFORE d_sec4 and host pinned arena!
@@ -2271,15 +2282,12 @@ struct InkCudaModel {
             }
             if (hybrid.tier_alloc()) {
                 elastic_tier = hybrid.tier_vmm != nullptr;
-                // every expert is now a host expert; the ones that start in a slot are copied into it below
                 int n_start = 0;
-                size_t uh2 = 0;
                 for (int di = 0; di < n_total; ++di) {
                     if (target_tier[di] == 0) { target_tier[di] = 2; }
-                    uh2 += (eff_bytes[di] + 63ull) & ~63ull;
                     if (hybrid.tier_slot_ptr(tier_key_of_di[di])) ++n_start;
                 }
-                uh = uh2;
+                uh = hybrid.tier_ram_pool_bytes;
                 u0 = 0;
                 n_vram_experts = (size_t)n_start;
                 n_host_experts = (size_t)(n_total - n_start);
@@ -2498,25 +2506,39 @@ struct InkCudaModel {
                     layer_has_peer[il] = true;
                     mark_info(moe_info_peer[il], layer_gu_code[r], layer_dn_code[r]);
                 } else {
-                    uint8_t* hdst = h_arena_base + dst_off[di];
-                    std::memcpy(hdst, body.data(), body.size());
-                    hybrid.host_meta[key].body       = hdst;
                     hybrid.host_meta[key].body_bytes = (uint32_t)body.size();
                     hybrid.host_meta[key].dn_off     = layer_dn_off[r];
                     hybrid.host_meta[key].gu_code    = layer_gu_code[r];
                     hybrid.host_meta[key].dn_code    = layer_dn_code[r];
-                    hybrid.orig_host_off[key]        = dst_off[di];
-                    d0.body_off = dst_off[di]; d0.tier = 2;
-                    d1.body_off = 0;           d1.tier = 3;
+                    hybrid.host_meta[key].cold_ssd   = false;
+                    d1.body_off = 0; d1.tier = 3;
                     layer_has_host[il] = true;
                     mark_info(moe_info[il], layer_gu_code[r], layer_dn_code[r]);
                     if (tier_mode) {
-                        // starts in a slot of the hot tier: bytes into the slot, table entry on the card (the host copy stays: it is what a swap demotes to)
+                        size_t roff = 0;
+                        if (hybrid.tier_ram_off(key, &roff)) {
+                            uint8_t* hdst = h_arena_base + roff;
+                            std::memcpy(hdst, body.data(), body.size());
+                            hybrid.host_meta[key].body = hdst;
+                            hybrid.orig_host_off[key]  = roff;
+                        } else {
+                            hybrid.host_meta[key].body = nullptr;
+                            hybrid.orig_host_off[key]  = 0;
+                        }
                         if (uint8_t* sp = hybrid.tier_slot_ptr(key)) {
                             INK_CK(cudaMemcpy(sp, body.data(), body.size(), cudaMemcpyHostToDevice));
                             d0.body_off = (uint64_t)((intptr_t)sp - (intptr_t)d_sec4);
                             d0.tier = 0;
+                        } else {
+                            d0.body_off = roff;
+                            d0.tier = 2;
                         }
+                    } else {
+                        uint8_t* hdst = h_arena_base + dst_off[di];
+                        std::memcpy(hdst, body.data(), body.size());
+                        hybrid.host_meta[key].body = hdst;
+                        hybrid.orig_host_off[key]  = dst_off[di];
+                        d0.body_off = dst_off[di]; d0.tier = 2;
                     }
                 }
                 h_exp0[key] = d0;

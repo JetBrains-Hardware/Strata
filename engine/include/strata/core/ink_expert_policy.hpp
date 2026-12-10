@@ -94,6 +94,7 @@ public:
     bool resident(int key) const { return key >= 0 && key < n_keys_ && state_[(size_t)key] != kOut; }
     int slot_of(int key) const { return (key >= 0 && key < n_keys_) ? slot_of_[(size_t)key] : -1; }
     int n_slots() const { return (int)owner_.size(); }
+    const std::vector<int>& owners() const { return owner_; }
     int n_resident() const {
         int n = n_pinned_;
         for (int k : owner_) n += (k >= 0) ? 1 : 0;
@@ -111,6 +112,14 @@ public:
 
     // One round: plan the swaps and decay the usage. The picture of what is resident is updated at once.
     std::vector<Swap> round() {
+        static const std::vector<uint8_t> kEmptyMask;
+        static const std::vector<float> kEmptyBonus;
+        return round_filtered(kEmptyMask, kEmptyBonus);
+    }
+
+    // Filtered round: only alive slots with slot_evictable[s] != 0 (when non-empty) can be evicted,
+    // and keep_bonus[k] (when non-empty) is added to resident experts' usage when comparing against incoming candidates.
+    std::vector<Swap> round_filtered(const std::vector<uint8_t>& slot_evictable, const std::vector<float>& keep_bonus) {
         std::vector<Swap> out;
         const int cap = ink_policy_swaps_cap(n_resident(), n_keys_, cfg_.swaps_cap);
         if (cap > 0 && !owner_.empty()) {
@@ -120,15 +129,22 @@ public:
             std::stable_sort(cand.begin(), cand.end(), [&](int a, int b) { return use_[(size_t)a] > use_[(size_t)b]; });
             // coldest movable slots first (empty slots count as usage -1: they take anything)
             std::vector<int> slots;
-            for (int s = 0; s < (int)owner_.size(); ++s) if (alive_[(size_t)s]) slots.push_back(s);
-            auto slot_use = [&](int s) { const int k = owner_[(size_t)s]; return k < 0 ? -1.0f : use_[(size_t)k]; };
+            for (int s = 0; s < (int)owner_.size(); ++s) {
+                if (!alive_[(size_t)s]) continue;
+                if (!slot_evictable.empty() && s < (int)slot_evictable.size() && !slot_evictable[(size_t)s]) continue;
+                slots.push_back(s);
+            }
+            auto eff_use = [&](int k) {
+                return use_[(size_t)k] + ((size_t)k < keep_bonus.size() ? keep_bonus[(size_t)k] : 0.0f);
+            };
+            auto slot_use = [&](int s) { const int k = owner_[(size_t)s]; return k < 0 ? -1.0f : eff_use(k); };
             std::stable_sort(slots.begin(), slots.end(), [&](int a, int b) { return slot_use(a) < slot_use(b); });
             size_t si = 0;
             for (int c : cand) {
                 if ((int)out.size() >= cap || si >= slots.size()) break;
                 const int s = slots[si];
                 const int v = owner_[(size_t)s];
-                if (v >= 0 && !(use_[(size_t)c] > use_[(size_t)v] + cfg_.min_gain)) break;   // sorted: nothing further can win either
+                if (v >= 0 && !(use_[(size_t)c] > eff_use(v) + cfg_.min_gain)) break;   // sorted: nothing further can win either
                 out.push_back({c, v, s});
                 if (v >= 0) { state_[(size_t)v] = kOut; slot_of_[(size_t)v] = -1; }
                 state_[(size_t)c] = kSlot;

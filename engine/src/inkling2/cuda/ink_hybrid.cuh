@@ -1540,7 +1540,10 @@ struct InkHybridEngine {
         size_t mx = 0;
         std::vector<uint32_t> kb(host_meta.size(), 0u);
         for (size_t k = 0; k < host_meta.size(); ++k) {
-            if (host_meta[k].body) { kb[k] = host_meta[k].body_bytes; mx = std::max<size_t>(mx, host_meta[k].body_bytes); }
+            if (host_meta[k].body || (tier_on && host_meta[k].body_bytes > 0)) {
+                kb[k] = host_meta[k].body_bytes;
+                mx = std::max<size_t>(mx, host_meta[k].body_bytes);
+            }
         }
         if (mx == 0) return;
         stage_slot_bytes = (mx + 255ull) & ~255ull;
@@ -2558,41 +2561,76 @@ struct InkHybridEngine {
         size_t slot_bytes = 0;
         size_t pool_off = 0;
         int n_slots = 0;
-        std::vector<int> keys;       // local index -> global key
+        // Shadow-Complement RAM layout (h_arena + ram_pool_off holds n_ram_slots = H_c + S_c slots of slot_bytes):
+        size_t ram_pool_off = 0;
+        int n_ram_slots = 0;
+        int n_shadow_slots = 0;
+        std::vector<int> keys;         // local index -> global key
+        std::vector<int> key_rslot;    // local index -> RAM slot (0..n_ram_slots-1), -1 if VRAM_ONLY
+        std::vector<int> rslot_owner;  // RAM slot -> local index, -1 if free
+        std::vector<uint8_t> rslot_busy; // RAM slot -> 1 while async D2H into it is in flight
+        std::vector<float> keep_bonus; // local index -> keep bonus (e.g. +1.0 for 3x-looped core experts)
         strata::core::InkExpertPolicy pol;
     };
     bool tier_on = false;
+    bool tier_shadow_mode = false;     // true when RAM holds complement + bounded shadow pool instead of full dup
     std::vector<TierClass> tclass;
-    std::vector<int16_t> key_class;  // global key -> class (-1 none)
-    std::vector<int> key_local;      // global key -> local index inside its class
+    std::vector<int16_t> key_class;    // global key -> class (-1 none)
+    std::vector<int> key_local;        // global key -> local index inside its class
     size_t tier_pool_bytes = 0;
+    size_t tier_ram_pool_bytes = 0;
+    size_t tier_shadow_bytes_actual = 0;
+    size_t tier_full_dup_bytes = 0;
+    int tier_shadow_slots_total = 0;
     int tier_rows_since = 0;
-    int tier_round_rows = 4;         // a round every this many decoded tokens (rows)
-    int tier_swaps_per_round = 16;   // total over the classes
-    float* h_cnt_snap = nullptr;     // pinned copy of the card's cumulative usage counters
+    int tier_round_rows = 4;           // a round every this many decoded tokens (rows)
+    int tier_swaps_per_round = 16;     // total over the classes
+    int tier_bg_d2h_per_round = 6;     // max quiet-PCIe async D2H pre-shadows batched per tier round (0 = off)
+    float tier_core_bonus = 1.0f;      // keep-bonus for 3x-looped core experts
+    float* h_cnt_snap = nullptr;       // pinned copy of the card's cumulative usage counters
     cudaEvent_t ev_snap = nullptr;
     bool snap_pending = false;
     int snap_age = 0;
     std::vector<float> last_snap;
-    std::vector<float> h_use_batch;  // routed counts of the batched path since the last round
-    InkExpertDev* h_flip = nullptr;  // pinned staging of table entries (read by the copies when they run)
+    std::vector<float> h_use_batch;    // routed counts of the batched path since the last round
+    InkExpertDev* h_flip = nullptr;    // pinned staging of table entries (read by the copies when they run)
     int flip_idx = 0;
     static constexpr int kFlipCap = 4096;
     uint64_t tier_swaps_total = 0, tier_rounds = 0;
+    uint64_t tier_bg_d2h_total = 0, tier_sync_d2h_total = 0;
     bool tier_log = false;
-
+    // Quiet-PCIe background D2H stream & state (shadow-complement mode)
+    cudaStream_t shadow_st = nullptr;
+    cudaEvent_t ev_shadow = nullptr;
+    cudaEvent_t ev_step_done = nullptr;
+    bool shadow_inflight = false;
+    struct PendingShadow { int c; int local_k; int rslot; };
+    std::vector<PendingShadow> shadow_pending;
+    uint8_t* h_sync_bounce = nullptr;  // 1-slot pinned bounce for shadow_mb == 0 fallback
+    size_t h_sync_bounce_bytes = 0;
 
     static bool tier_enabled_env() noexcept {
         const char* e = std::getenv("STRATA_INK_TIER");
         return !(e && e[0] == '0');
     }
 
+    // Shadow buffer budget in MiB: default 1024 MiB; -1 = legacy full RAM duplication; 0 = zero-shadow complement.
+    static long tier_shadow_mb_env() noexcept {
+        const char* e = std::getenv("STRATA_INK_TIER_SHADOW_MB");
+        if (!e || !*e) return 1024L;
+        return std::strtol(e, nullptr, 10);
+    }
+
     // Plan the pool. key_bytes[key] = body bytes of the expert (0 = not eligible), order_keys = load order (most wanted first),
-    // budget = bytes of the pool. Returns how many experts start in the card; sets tier_pool_bytes. Allocates nothing on the card.
+    // budget = bytes of the pool. Returns how many experts start in the card; sets tier_pool_bytes and tier_ram_pool_bytes. Allocates nothing on the card.
     int tier_plan(const std::vector<size_t>& key_bytes, const std::vector<int>& order_keys, size_t budget, const std::vector<double>& key_w) {
         tclass.clear();
         key_class.assign(key_bytes.size(), -1);
         key_local.assign(key_bytes.size(), -1);
+        if (const char* e = std::getenv("STRATA_INK_TIER_ROWS")) tier_round_rows = std::max(1, std::atoi(e));
+        if (const char* e = std::getenv("STRATA_INK_TIER_SWAPS")) tier_swaps_per_round = std::max(1, std::atoi(e));
+        if (const char* e = std::getenv("STRATA_INK_TIER_BG_D2H")) tier_bg_d2h_per_round = std::max(0, std::atoi(e));
+        if (const char* e = std::getenv("STRATA_INK_TIER_CORE_BONUS")) tier_core_bonus = std::max(0.0f, (float)std::atof(e));
         std::vector<size_t> sizes;
         for (size_t k = 0; k < key_bytes.size(); ++k) {
             if (key_bytes[k] == 0) continue;
@@ -2646,12 +2684,79 @@ struct InkHybridEngine {
         }
         size_t total_slots = 0;
         for (auto& o : owners) total_slots += o.size();
+
+        // Distribute bounded shadow RAM buffer (STRATA_INK_TIER_SHADOW_MB, default 1024 MiB) across swapping classes.
+        // Each class c holds H_c = K_c - V_c mandatory complement slots + S_c shadow slots (clamped to <= K_c).
+        const long shadow_mb = tier_shadow_mb_env();
+        std::vector<int> shad_c(tclass.size(), 0);
+        if (shadow_mb < 0) {
+            for (size_t c = 0; c < tclass.size(); ++c) shad_c[c] = (int)owners[c].size();
+        } else if (shadow_mb > 0) {
+            const size_t shadow_budget = (size_t)shadow_mb << 20;
+            std::vector<double> sw_w(tclass.size(), 0.0);
+            double sw_tot = 0.0;
+            for (size_t c = 0; c < tclass.size(); ++c) {
+                const int V_c = (int)owners[c].size();
+                const int H_c = (int)tclass[c].keys.size() - V_c;
+                if (V_c > 0 && H_c > 0) {
+                    sw_w[c] = (double)std::min(V_c, H_c) * (double)tclass[c].slot_bytes;
+                    sw_tot += sw_w[c];
+                }
+            }
+            size_t s_used = 0;
+            if (sw_tot > 0.0) {
+                for (size_t c = 0; c < tclass.size(); ++c) {
+                    if (sw_w[c] <= 0.0) continue;
+                    const int V_c = (int)owners[c].size();
+                    const double target = (double)shadow_budget * (sw_w[c] / sw_tot);
+                    shad_c[c] = std::min(V_c, (int)(target / (double)tclass[c].slot_bytes));
+                    s_used += (size_t)shad_c[c] * tclass[c].slot_bytes;
+                }
+                // Guarantee at least 1 shadow slot per swapping class if budget allows, then fill by largest gap.
+                for (size_t c = 0; c < tclass.size(); ++c) {
+                    if (sw_w[c] > 0.0 && shad_c[c] == 0 && s_used + tclass[c].slot_bytes <= shadow_budget) {
+                        shad_c[c] = 1;
+                        s_used += tclass[c].slot_bytes;
+                    }
+                }
+                for (bool grew = true; grew;) {
+                    grew = false;
+                    size_t best = tclass.size();
+                    double best_gap = 0.0;
+                    for (size_t c = 0; c < tclass.size(); ++c) {
+                        const int V_c = (int)owners[c].size();
+                        if (sw_w[c] <= 0.0 || shad_c[c] >= V_c || s_used + tclass[c].slot_bytes > shadow_budget) continue;
+                        const double target = (double)shadow_budget * (sw_w[c] / sw_tot);
+                        const double gap = target - (double)shad_c[c] * (double)tclass[c].slot_bytes;
+                        if (best == tclass.size() || gap > best_gap) { best = c; best_gap = gap; }
+                    }
+                    if (best < tclass.size()) { ++shad_c[best]; s_used += tclass[best].slot_bytes; grew = true; }
+                }
+            }
+        }
+
         size_t off = 0;
+        size_t ram_off = 0;
+        tier_full_dup_bytes = 0;
+        tier_shadow_bytes_actual = 0;
+        tier_shadow_slots_total = 0;
         for (size_t c = 0; c < tclass.size(); ++c) {
             auto& tc = tclass[c];
-            tc.n_slots = (int)owners[c].size();
+            const int K_c = (int)tc.keys.size();
+            const int V_c = (int)owners[c].size();
+            const int H_c = K_c - V_c;
+            tc.n_slots = V_c;
             tc.pool_off = off;
             off += (size_t)tc.n_slots * tc.slot_bytes;
+            tier_full_dup_bytes += (size_t)K_c * tc.slot_bytes;
+
+            tc.n_shadow_slots = std::min(V_c, shad_c[c]);
+            tc.n_ram_slots = H_c + tc.n_shadow_slots;
+            tc.ram_pool_off = ram_off;
+            ram_off += (size_t)tc.n_ram_slots * tc.slot_bytes;
+            tier_shadow_bytes_actual += (size_t)tc.n_shadow_slots * tc.slot_bytes;
+            tier_shadow_slots_total += tc.n_shadow_slots;
+
             strata::core::InkExpertPolicyCfg cfg;
             cfg.decay = 0.95f;
             cfg.min_gain = 1.0f;
@@ -2659,16 +2764,53 @@ struct InkHybridEngine {
             cfg.swaps_cap = std::max(1, (int)((double)tier_swaps_per_round * (double)tc.n_slots / (double)std::max<size_t>(1, total_slots) + 0.5));
             std::vector<int> own = owners[c];
             own.resize((size_t)tc.n_slots);
-            tc.pol.init((int)tc.keys.size(), {}, own, cfg);
+            tc.pol.init(K_c, {}, own, cfg);
+
+            // Assign initial RAM slots: all H_c cold experts first, then the coldest S_c VRAM experts (tail of owners[c]).
+            tc.key_rslot.assign((size_t)K_c, -1);
+            tc.rslot_owner.assign((size_t)tc.n_ram_slots, -1);
+            tc.rslot_busy.assign((size_t)tc.n_ram_slots, 0);
+            int rs = 0;
+            for (int l = 0; l < K_c; ++l) {
+                if (tc.pol.slot_of(l) < 0 && rs < tc.n_ram_slots) {
+                    tc.key_rslot[(size_t)l] = rs;
+                    tc.rslot_owner[(size_t)rs] = l;
+                    ++rs;
+                }
+            }
+            const int sh_start = std::max(0, V_c - tc.n_shadow_slots);
+            for (int i = sh_start; i < V_c && rs < tc.n_ram_slots; ++i) {
+                const int l = owners[c][(size_t)i];
+                tc.key_rslot[(size_t)l] = rs;
+                tc.rslot_owner[(size_t)rs] = l;
+                ++rs;
+            }
+            tc.keep_bonus.assign((size_t)K_c, 0.0f);
+            for (int l = 0; l < K_c; ++l) {
+                const int g = tc.keys[(size_t)l];
+                if ((size_t)g < key_w.size() && key_w[(size_t)g] > 1.5) tc.keep_bonus[(size_t)l] = tier_core_bonus;
+            }
         }
         tier_pool_bytes = off;
+        tier_ram_pool_bytes = ram_off;
+        tier_shadow_mode = (shadow_mb >= 0) && (tier_ram_pool_bytes < tier_full_dup_bytes);
         return n_start;
+    }
+
+    // Byte offset in h_arena_base if expert `key` has an initial RAM slot (cold or pre-shadowed), else false (VRAM_ONLY).
+    bool tier_ram_off(int key, size_t* out_off) const noexcept {
+        if (key < 0 || (size_t)key >= key_class.size() || key_class[(size_t)key] < 0) return false;
+        const auto& tc = tclass[(size_t)key_class[(size_t)key]];
+        const int l = key_local[(size_t)key];
+        const int rs = (l >= 0 && (size_t)l < tc.key_rslot.size()) ? tc.key_rslot[(size_t)l] : -1;
+        if (rs < 0) return false;
+        if (out_off) *out_off = tc.ram_pool_off + (size_t)rs * tc.slot_bytes;
+        return true;
     }
 
     // Allocate the pool and the bookkeeping; call after start_workers() (needs d_use_cnt) and after the prefill staging buffers.
     // Elastic expert pool: when tier_vmm is set before tier_alloc(), the slot pool lives in that pool's virtual memory instead of one cudaMalloc, and the
-    // global K/V can take chunks from its tail (tier_shrink) and give them back (tier_regrow). Every expert of the tier has a host copy, so a slot that
-    // goes away only has its table entry turned back to the host copy: nothing is copied off the card.
+    // global K/V can take chunks from its tail (tier_shrink) and give them back (tier_regrow).
     strata::ink::InkElasticSec4Pool* tier_vmm = nullptr;
     bool tier_alloc() {
         if (tclass.empty() || tier_pool_bytes == 0 || !active || !d_use_cnt) return false;
@@ -2694,17 +2836,33 @@ struct InkHybridEngine {
         INK_CK(cudaHostAlloc(&h_flip, (size_t)kFlipCap * sizeof(InkExpertDev), cudaHostAllocDefault));
         last_snap.assign((size_t)n_layers * n_experts, 0.0f);
         h_use_batch.assign((size_t)n_layers * n_experts, 0.0f);
+        if (tier_shadow_mode) {
+            INK_CK(cudaStreamCreateWithFlags(&shadow_st, cudaStreamNonBlocking));
+            INK_CK(cudaEventCreateWithFlags(&ev_shadow, cudaEventDisableTiming));
+            INK_CK(cudaEventCreateWithFlags(&ev_step_done, cudaEventDisableTiming));
+            if (tier_shadow_slots_total == 0) {
+                size_t mx = 0;
+                for (const auto& tc : tclass) mx = std::max(mx, tc.slot_bytes);
+                if (mx > 0) {
+                    INK_CK(cudaHostAlloc(&h_sync_bounce, mx, cudaHostAllocDefault));
+                    h_sync_bounce_bytes = mx;
+                }
+            }
+        }
         // the decode graph keeps no candidate list in this mode
         if (d_want_keys) { cudaFree(d_want_keys); d_want_keys = nullptr; }
         if (d_n_want) { cudaFree(d_n_want); d_n_want = nullptr; }
-        if (const char* e = std::getenv("STRATA_INK_TIER_ROWS")) tier_round_rows = std::max(1, std::atoi(e));
-        if (const char* e = std::getenv("STRATA_INK_TIER_SWAPS")) tier_swaps_per_round = std::max(1, std::atoi(e));
         tier_log = std::getenv("STRATA_INK_TIER_LOG") != nullptr;
         tier_on = true;
         n_promo_slots = 0;
-        std::fprintf(stderr, "[InkTier] adaptive expert tier on: %zu classes, pool %.2f GiB, slots", tclass.size(), (double)tier_pool_bytes / 1073741824.0);
-        for (auto& tc : tclass) std::fprintf(stderr, " %d x %.2f MB (of %zu experts)", tc.n_slots, (double)tc.slot_bytes / 1e6, tc.keys.size());
-        std::fprintf(stderr, "; a round every %d tokens, %d swaps\n", tier_round_rows, tier_swaps_per_round);
+        const double saved_gib = (tier_full_dup_bytes > tier_ram_pool_bytes)
+            ? (double)(tier_full_dup_bytes - tier_ram_pool_bytes) / 1073741824.0 : 0.0;
+        std::fprintf(stderr, "[InkTier] adaptive expert tier on: %zu classes, vram %.2f GiB, ram %.2f GiB (shadow %.0f MiB / %d slots, saved %.2f GiB vs full-dup), slots",
+                     tclass.size(), (double)tier_pool_bytes / 1073741824.0, (double)tier_ram_pool_bytes / 1073741824.0,
+                     (double)tier_shadow_bytes_actual / 1048576.0, tier_shadow_slots_total, saved_gib);
+        for (auto& tc : tclass) std::fprintf(stderr, " %d+%dsh x %.2f MB (of %zu)", tc.n_slots, tc.n_shadow_slots, (double)tc.slot_bytes / 1e6, tc.keys.size());
+        std::fprintf(stderr, "; round/%d tok, %d swaps, bg_d2h=%d/rnd, core_bonus=%.1f\n",
+                     tier_round_rows, tier_swaps_per_round, tier_shadow_mode ? tier_bg_d2h_per_round : 0, tier_core_bonus);
         return true;
     }
 
@@ -2716,28 +2874,180 @@ struct InkHybridEngine {
         return sl < 0 ? nullptr : d_promo_pool + tc.pool_off + (size_t)sl * tc.slot_bytes;
     }
 
+    // Non-blocking reap of finished quiet-PCIe D2H pre-shadow transfers.
+    void tier_reap_shadow(bool force_sync = false) {
+        if (!shadow_inflight || !ev_shadow) return;
+        if (force_sync) {
+            INK_CK(cudaEventSynchronize(ev_shadow));
+        } else {
+            const cudaError_t q = cudaEventQuery(ev_shadow);
+            if (q == cudaErrorNotReady) return;
+            INK_CK(q);
+        }
+        uint8_t* h_arena = sec4_is_pinned ? h_sec4_pinned : h_sec4_pageable;
+        for (const auto& ps : shadow_pending) {
+            auto& tc = tclass[(size_t)ps.c];
+            tc.rslot_busy[(size_t)ps.rslot] = 0;
+            if (tc.pol.slot_of(ps.local_k) >= 0) {
+                const int g = tc.keys[(size_t)ps.local_k];
+                const size_t roff = tc.ram_pool_off + (size_t)ps.rslot * tc.slot_bytes;
+                tc.key_rslot[(size_t)ps.local_k] = ps.rslot;
+                tc.rslot_owner[(size_t)ps.rslot] = ps.local_k;
+                host_meta[(size_t)g].body = h_arena + roff;
+                orig_host_off[(size_t)g] = roff;
+                ++tier_bg_d2h_total;
+            } else {
+                tc.rslot_owner[(size_t)ps.rslot] = -1;
+            }
+        }
+        shadow_pending.clear();
+        shadow_inflight = false;
+    }
+
+    // Acquire a RAM slot in class `c` (prefer free non-busy slot, else reclaim from hottest non-busy VRAM_SHADOWED expert).
+    // Returns rslot index, or -1 if none available (or if min_reclaim_use >= 0 and hottest shadowed is colder than min_reclaim_use).
+    int tier_acquire_rslot(int c, float min_reclaim_use = -1.0f) {
+        auto& tc = tclass[(size_t)c];
+        for (int r = 0; r < tc.n_ram_slots; ++r) {
+            if (tc.rslot_owner[(size_t)r] < 0 && !tc.rslot_busy[(size_t)r]) return r;
+        }
+        int best_h = -1;
+        float best_u = -1.0f;
+        for (int r = 0; r < tc.n_ram_slots; ++r) {
+            if (tc.rslot_busy[(size_t)r]) continue;
+            const int l = tc.rslot_owner[(size_t)r];
+            if (l < 0 || tc.pol.slot_of(l) < 0) continue;   // RAM_ONLY expert: never reclaim!
+            const float u = tc.pol.usage(l) + tc.keep_bonus[(size_t)l];
+            if (best_h < 0 || u > best_u) { best_h = l; best_u = u; }
+        }
+        if (best_h < 0) return -1;
+        if (min_reclaim_use >= 0.0f && best_u <= min_reclaim_use) return -1;
+        const int rslot = tc.key_rslot[(size_t)best_h];
+        const int hg = tc.keys[(size_t)best_h];
+        tc.key_rslot[(size_t)best_h] = -1;
+        tc.rslot_owner[(size_t)rslot] = -1;
+        host_meta[(size_t)hg].body = nullptr;
+        orig_host_off[(size_t)hg] = 0;
+        return rslot;
+    }
+
+    // Quiet-PCIe async D2H pre-shadowing during decode: backs up coldest VRAM_ONLY experts into shadow RAM slots
+    // on dedicated non-blocking shadow_st (GPU-ordered after `st` via ev_step_done; zero CPU stall, full-duplex PCIe!).
+    void tier_kick_shadow(cudaStream_t st) {
+        if (!tier_shadow_mode || !shadow_st || shadow_inflight || tier_bg_d2h_per_round <= 0 || tier_shadow_slots_total <= 0) return;
+        if (!sec4_is_pinned || !h_sec4_pinned) return;   // async D2H requires pinned host arena
+        struct Cand { float eff_u; int c; int local_k; int vslot; };
+        std::vector<Cand> cands;
+        for (int c = 0; c < (int)tclass.size(); ++c) {
+            auto& tc = tclass[(size_t)c];
+            if (tc.n_shadow_slots <= 0 || tc.n_slots <= 0 || tc.n_slots >= (int)tc.keys.size()) continue;
+            const auto& own = tc.pol.owners();
+            std::vector<std::pair<float, int>> res_list;
+            res_list.reserve((size_t)tc.n_slots);
+            float hot_sh_u = -1.0f;
+            bool has_free = false;
+            for (int r = 0; r < tc.n_ram_slots; ++r) {
+                if (tc.rslot_owner[(size_t)r] < 0 && !tc.rslot_busy[(size_t)r]) { has_free = true; break; }
+            }
+            for (int s = 0; s < tc.n_slots; ++s) {
+                if (!tc.pol.slot_alive(s)) continue;
+                const int l = own[(size_t)s];
+                if (l < 0) continue;
+                const float u = tc.pol.usage(l) + tc.keep_bonus[(size_t)l];
+                res_list.push_back({u, l});
+                if (tc.key_rslot[(size_t)l] >= 0 && !tc.rslot_busy[(size_t)tc.key_rslot[(size_t)l]] && u > hot_sh_u) hot_sh_u = u;
+            }
+            const int K = std::min<int>((int)res_list.size(), std::min<int>(tc.n_shadow_slots, std::max<int>(4, tc.n_slots / 8 + 16)));
+            if (K <= 0) continue;
+            std::nth_element(res_list.begin(), res_list.begin() + (K - 1), res_list.end(),
+                             [](const auto& a, const auto& b) { return a.first < b.first; });
+            std::sort(res_list.begin(), res_list.begin() + K,
+                      [](const auto& a, const auto& b) { return a.first < b.first; });
+            for (int i = 0; i < K; ++i) {
+                const int l = res_list[(size_t)i].second;
+                const float u = res_list[(size_t)i].first;
+                if (tc.key_rslot[(size_t)l] >= 0) continue;   // already shadowed
+                if (!has_free && (hot_sh_u < 0.0f || u + 1.0f >= hot_sh_u)) continue;
+                const int vs = tc.pol.slot_of(l);
+                if (vs >= 0) cands.push_back({u, c, l, vs});
+            }
+        }
+        if (cands.empty()) return;
+        std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) { return a.eff_u < b.eff_u; });
+
+        bool waited = false;
+        int launched = 0;
+        for (const auto& cd : cands) {
+            if (launched >= tier_bg_d2h_per_round) break;
+            auto& tc = tclass[(size_t)cd.c];
+            if (tc.key_rslot[(size_t)cd.local_k] >= 0) continue;
+            const int rslot = tier_acquire_rslot(cd.c, cd.eff_u + 1.0f);
+            if (rslot < 0) continue;
+            if (!waited) {
+                INK_CK(cudaEventRecord(ev_step_done, st));
+                INK_CK(cudaStreamWaitEvent(shadow_st, ev_step_done, 0));
+                waited = true;
+            }
+            tc.rslot_busy[(size_t)rslot] = 1;
+            const int g = tc.keys[(size_t)cd.local_k];
+            const size_t roff = tc.ram_pool_off + (size_t)rslot * tc.slot_bytes;
+            uint8_t* dst = h_sec4_pinned + roff;
+            const uint8_t* src = d_promo_pool + tc.pool_off + (size_t)cd.vslot * tc.slot_bytes;
+            INK_CK(cudaMemcpyAsync(dst, src, host_meta[(size_t)g].body_bytes, cudaMemcpyDeviceToHost, shadow_st));
+            shadow_pending.push_back({cd.c, cd.local_k, rslot});
+            ++launched;
+        }
+        if (launched > 0) {
+            INK_CK(cudaEventRecord(ev_shadow, shadow_st));
+            shadow_inflight = true;
+        }
+    }
+
     // The K/V needs `want` chunks: the slots in the top of the pool are switched off (their experts go back to the host copy, their table entries
     // are rewritten), the card is synchronised, and the chunks go to the pool's donor list. Returns the chunks gained (the pool's floor may allow fewer).
     // Called between tokens by the runner.
     // layer_has_host[il] is set for every layer that lost an expert: the decode graph and the dispatch only look for cold experts in such layers.
     int64_t tier_shrink(InkExpertDev* const d_experts[24], cudaStream_t st, int64_t want, bool* layer_has_host) {
         if (!tier_on || !tier_vmm || !tier_vmm->active() || want <= 0) return 0;
+        tier_reap_shadow(/*force_sync=*/true);
         INK_CK(cudaDeviceSynchronize());   // the swaps of the last round and the decode graph are done: nothing reads the slots
         const uint64_t gran = tier_vmm->granularity();
-        const int64_t take = std::min<int64_t>(want, (int64_t)(tier_vmm->reclaimable_bytes() / gran));   // the pool keeps its floor
+        int64_t take = std::min<int64_t>(want, (int64_t)(tier_vmm->reclaimable_bytes() / gran));   // the pool keeps its floor
         if (take <= 0) return 0;
-        const uint64_t new_bytes = (uint64_t)(tier_vmm->mapped_chunks() - take) * gran;
+        const uint64_t cur_bytes = (uint64_t)tier_vmm->mapped_chunks() * gran;
+        const uint64_t target_bytes = (uint64_t)(tier_vmm->mapped_chunks() - take) * gran;
+        uint8_t* h_arena = sec4_is_pinned ? h_sec4_pinned : h_sec4_pageable;
         int demoted = 0;
+        uint64_t min_safe_bytes = target_bytes;
         for (int c = (int)tclass.size() - 1; c >= 0; --c) {
             auto& tc = tclass[(size_t)c];
             bool all_below = false;
+            bool out_of_ram_slots = false;
             for (int s = tc.n_slots - 1; s >= 0; --s) {
                 const uint64_t end = (uint64_t)tc.pool_off + (uint64_t)(s + 1) * tc.slot_bytes;
-                if (end <= new_bytes) { all_below = true; break; }
+                if (end <= target_bytes) { all_below = true; break; }
                 if (!tc.pol.slot_alive(s)) continue;
-                const int owner = tc.pol.kill_slot(s);
-                if (owner < 0) continue;
-                const int out_g = tc.keys[(size_t)owner];
+                const int owner = tc.pol.owners()[(size_t)s];
+                if (owner >= 0 && tier_shadow_mode && tc.key_rslot[(size_t)owner] < 0) {
+                    const int rslot = tier_acquire_rslot(c);
+                    if (rslot < 0) {
+                        min_safe_bytes = std::max(min_safe_bytes, end);
+                        out_of_ram_slots = true;
+                        break;
+                    }
+                    const int out_g = tc.keys[(size_t)owner];
+                    const size_t roff = tc.ram_pool_off + (size_t)rslot * tc.slot_bytes;
+                    const uint8_t* src = d_promo_pool + tc.pool_off + (size_t)s * tc.slot_bytes;
+                    INK_CK(cudaMemcpyAsync(h_arena + roff, src, host_meta[(size_t)out_g].body_bytes, cudaMemcpyDeviceToHost, st));
+                    tc.key_rslot[(size_t)owner] = rslot;
+                    tc.rslot_owner[(size_t)rslot] = owner;
+                    host_meta[(size_t)out_g].body = h_arena + roff;
+                    orig_host_off[(size_t)out_g] = roff;
+                    ++tier_sync_d2h_total;
+                }
+                const int killed = tc.pol.kill_slot(s);
+                if (killed < 0) continue;
+                const int out_g = tc.keys[(size_t)killed];
                 const auto& om = host_meta[(size_t)out_g];
                 InkExpertDev dem{};
                 dem.body_off = orig_host_off[(size_t)out_g];
@@ -2750,9 +3060,13 @@ struct InkHybridEngine {
                 ++demoted;
                 if (layer_has_host) layer_has_host[out_g / n_experts] = true;
             }
-            if (all_below) break;
+            if (all_below || out_of_ram_slots) break;
         }
+        const uint64_t safe_aligned = (min_safe_bytes + gran - 1ull) & ~(gran - 1ull);
+        const int64_t safe_take = (cur_bytes > safe_aligned) ? (int64_t)((cur_bytes - safe_aligned) / gran) : 0;
+        take = std::min(take, safe_take);
         INK_CK(cudaStreamSynchronize(st));
+        if (take <= 0) return 0;
         const int64_t got = tier_vmm->unmap_tail(take, /*release_to_os=*/false);
         tier_demoted_total += (uint64_t)demoted;
         return got;
@@ -2779,6 +3093,7 @@ struct InkHybridEngine {
 
     // One round: usage -> policy -> swaps (all enqueued on `st`, after whatever the decode stream still has to do).
     void tier_round(uint8_t* d_sec4, InkExpertDev* const d_experts[24], cudaStream_t st) {
+        tier_reap_shadow(false);
         const size_t nk = (size_t)n_layers * n_experts;
         for (size_t k = 0; k < nk; ++k) {
             const float d = (h_cnt_snap[k] - last_snap[k]) + h_use_batch[k];
@@ -2786,17 +3101,67 @@ struct InkHybridEngine {
             h_use_batch[k] = 0.0f;
             if (d > 0.0f && key_class[k] >= 0) tclass[(size_t)key_class[k]].pol.add_use(key_local[k], d);
         }
+        uint8_t* h_arena = sec4_is_pinned ? h_sec4_pinned : h_sec4_pageable;
         int swaps = 0;
-        for (auto& tc : tclass) {
+        for (size_t ci = 0; ci < tclass.size(); ++ci) {
+            auto& tc = tclass[ci];
             if (tc.n_slots <= 0) continue;
-            const auto sw = tc.pol.round();
+            std::vector<uint8_t> evict_mask;
+            if (tier_shadow_mode && tc.n_shadow_slots > 0) {
+                evict_mask.assign((size_t)tc.n_slots, 0);
+                const auto& own = tc.pol.owners();
+                for (int s = 0; s < tc.n_slots; ++s) {
+                    const int l = own[(size_t)s];
+                    if (l < 0) { evict_mask[(size_t)s] = 1; continue; }
+                    const int rs = tc.key_rslot[(size_t)l];
+                    if (rs >= 0 && !tc.rslot_busy[(size_t)rs]) evict_mask[(size_t)s] = 1;
+                }
+            }
+            const auto sw = tc.pol.round_filtered(evict_mask, tc.keep_bonus);
             for (const auto& s : sw) {
                 const int in_g = tc.keys[(size_t)s.in_key];
                 const int out_g = s.out_key >= 0 ? tc.keys[(size_t)s.out_key] : -1;
                 const auto& im = host_meta[(size_t)in_g];
-                if (!im.body) continue;   // no host copy: cannot happen in this mode; leave the slot as it is
+                if (!im.body) continue;
                 uint8_t* dst = d_promo_pool + tc.pool_off + (size_t)s.slot * tc.slot_bytes;
                 if (out_g >= 0) {
+                    if (tier_shadow_mode && tc.key_rslot[(size_t)s.out_key] < 0) {
+                        // Zero-shadow fallback (STRATA_INK_TIER_SHADOW_MB=0): D2H out into bounce, H2D in, then copy bounce into in's RAM slot.
+                        if (!h_sync_bounce || host_meta[(size_t)out_g].body_bytes > h_sync_bounce_bytes) continue;
+                        const int rslot_in = tc.key_rslot[(size_t)s.in_key];
+                        if (rslot_in < 0) continue;
+                        const size_t roff = tc.ram_pool_off + (size_t)rslot_in * tc.slot_bytes;
+                        INK_CK(cudaMemcpyAsync(h_sync_bounce, dst, host_meta[(size_t)out_g].body_bytes, cudaMemcpyDeviceToHost, st));
+                        INK_CK(cudaMemcpyAsync(dst, im.body, im.body_bytes, cudaMemcpyHostToDevice, st));
+                        INK_CK(cudaStreamSynchronize(st));
+                        std::memcpy(h_arena + roff, h_sync_bounce, host_meta[(size_t)out_g].body_bytes);
+                        tc.key_rslot[(size_t)s.in_key] = -1;
+                        host_meta[(size_t)in_g].body = nullptr;
+                        orig_host_off[(size_t)in_g] = 0;
+                        tc.key_rslot[(size_t)s.out_key] = rslot_in;
+                        tc.rslot_owner[(size_t)rslot_in] = s.out_key;
+                        host_meta[(size_t)out_g].body = h_arena + roff;
+                        orig_host_off[(size_t)out_g] = roff;
+                        ++tier_sync_d2h_total;
+
+                        InkExpertDev dem{};
+                        const auto& om = host_meta[(size_t)out_g];
+                        dem.body_off = orig_host_off[(size_t)out_g];
+                        dem.dn_off = om.dn_off; dem.gu_code = om.gu_code; dem.dn_code = om.dn_code; dem.tier = 2;
+                        tier_flip(&d_experts[out_g / n_experts][out_g % n_experts], dem, st);
+                        key_to_slot[(size_t)out_g] = -1;
+
+                        InkExpertDev pro{};
+                        pro.body_off = (uint64_t)((intptr_t)dst - (intptr_t)d_sec4);
+                        pro.dn_off = im.dn_off; pro.gu_code = im.gu_code; pro.dn_code = im.dn_code; pro.tier = 0;
+                        tier_flip(&d_experts[in_g / n_experts][in_g % n_experts], pro, st);
+                        key_to_slot[(size_t)in_g] = s.slot;
+                        ++swaps;
+                        continue;
+                    }
+                    // FAST PATH (shadowed victim or full-dup): ZERO D2H!
+                    // out_key already owns its RAM slot (transitions VRAM_SHADOWED -> RAM_ONLY);
+                    // in_key keeps its RAM slot as a shadow slot (transitions RAM_ONLY -> VRAM_SHADOWED)!
                     InkExpertDev dem{};
                     const auto& om = host_meta[(size_t)out_g];
                     dem.body_off = orig_host_off[(size_t)out_g];
@@ -2822,7 +3187,13 @@ struct InkHybridEngine {
         tier_swaps_total += (uint64_t)swaps;
         ++tier_rounds;
         if (tier_log && (tier_rounds % 64) == 1)
-            std::fprintf(stderr, "[InkTier] round %llu: %d swaps (total %llu)\n", (unsigned long long)tier_rounds, swaps, (unsigned long long)tier_swaps_total);
+            std::fprintf(stderr, "[InkTier] round %llu: %d swaps (total h2d=%llu, bg_d2h=%llu, sync_d2h=%llu)\n",
+                         (unsigned long long)tier_rounds, swaps,
+                         (unsigned long long)tier_swaps_total,
+                         (unsigned long long)tier_bg_d2h_total,
+                         (unsigned long long)tier_sync_d2h_total);
+        // Batch quiet-PCIe async D2H pre-shadowing ONCE per round (overlaps with the next tier_round_rows decode tokens!).
+        tier_kick_shadow(st);
     }
 
     // Called after every decode step that went through the MoE (rows = tokens in it). With the tier it counts rows and runs a round about
@@ -2855,11 +3226,19 @@ struct InkHybridEngine {
 
     void free_all() {
         if (tier_on) {
-            std::fprintf(stderr, "[InkTier] %llu rounds, %llu swaps\n", (unsigned long long)tier_rounds, (unsigned long long)tier_swaps_total);
+            tier_reap_shadow(/*force_sync=*/true);
+            std::fprintf(stderr, "[InkTier] %llu rounds, %llu h2d_swaps, %llu bg_d2h, %llu sync_d2h\n",
+                         (unsigned long long)tier_rounds, (unsigned long long)tier_swaps_total,
+                         (unsigned long long)tier_bg_d2h_total, (unsigned long long)tier_sync_d2h_total);
+            if (shadow_st) { cudaStreamSynchronize(shadow_st); cudaStreamDestroy(shadow_st); shadow_st = nullptr; }
+            if (ev_shadow) { cudaEventDestroy(ev_shadow); ev_shadow = nullptr; }
+            if (ev_step_done) { cudaEventDestroy(ev_step_done); ev_step_done = nullptr; }
+            if (h_sync_bounce) { cudaFreeHost(h_sync_bounce); h_sync_bounce = nullptr; h_sync_bounce_bytes = 0; }
             if (h_cnt_snap) { cudaFreeHost(h_cnt_snap); h_cnt_snap = nullptr; }
             if (h_flip) { cudaFreeHost(h_flip); h_flip = nullptr; }
             if (ev_snap) { cudaEventDestroy(ev_snap); ev_snap = nullptr; }
             tier_on = false;
+            tier_shadow_mode = false;
         }
         if (trace_fp) {
             trace_flush(true);
