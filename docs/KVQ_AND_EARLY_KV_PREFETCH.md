@@ -57,7 +57,7 @@ To prepare a self-contained Qwen4-35B-A3B bundle (or `.zip`) from Hugging Face a
 
 Default `--kv-resident 0` keeps full KV in VRAM (early prefetch stays inactive with zero overhead). Passing `--kv-resident N` enables streamed KV with early speculative KV prefetch active by default (`--kv-early-pf on|off` toggles it explicitly).
 
-- **16 GB / 12 GB GPU (low host RAM -- eliminates VRAM/RAM expert duplication + quiet-PCIe 1 GiB shadow pool):**
+- **16 GB / 12 GB GPU (recommended low-RAM recipe -- eliminates VRAM/RAM expert duplication + quiet-PCIe 1 GiB shadow pool + `--ple-io direct` NVMe streaming; `15.9 GiB` RAM on 16 GB, `19.9 GiB` RAM on 12 GB):**
   ```bash
   # Direct strata (q4_lite):
   strata --serve --pack <pack> --native trunk40.gguf --native-dense-gguf trunk40.gguf \
@@ -66,15 +66,17 @@ Default `--kv-resident 0` keeps full KV in VRAM (early prefetch stays inactive w
     --kv-resident 16384 --kv-early-pf on --kv-early-lead 1 --kv-early-max-miss 512 \
     --kv-early-rows 0 --kv-early-hc on \
     --resident-experts --exchange-rotate on --resident-shadow-mb 1024 --shadow-bg-d2h 32 \
-    --mtp <mtp-rt> --spec 4
+    --ple-io direct --mtp <mtp-rt> --spec 4
 
   # Via tools/junie/strata_server.py:
   python tools/junie/strata_server.py --model <qwen4-bundle-dir> \
     --kv-cache int8 --ctx-size 311296 \
     --kv-resident 16384 --kv-early-pf on --kv-early-lead 1 --kv-early-max-miss 512 \
     --kv-early-rows 0 --kv-early-hc on \
-    --resident-experts --exchange-rotate on --resident-shadow-mb 1024 --shadow-bg-d2h 32
-  # On 16-32 GB RAM PCs with NVMe SSD, add --ple-io direct to save another 10.7 GiB RAM (~14.8 GiB total WS on 16 GB VRAM!).
+    --resident-experts --exchange-rotate on --resident-shadow-mb 1024 --shadow-bg-d2h 32 \
+    --ple-io direct
+  # Note: --ple-io direct saves 10.7 GiB RAM and speeds startup by ~4.5 s at <0.7% steady-state decode cost on NVMe.
+  # On slow SATA/HDD storage (or 64+ GB RAM machines), pass --ple-io ram (or omit --ple-io to auto-lock in RAM).
   ```
 
 - **32 GB GPU (up to ~300k context, full-VRAM KV + 10,240/10,240 GPU experts -- duplicate 19.92 GiB host arena auto-skipped on CUDA):**
