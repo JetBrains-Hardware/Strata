@@ -76,5 +76,7 @@ private:
     uint64_t bytes_ = 0;
     uint64_t allocated_ = 0;
     std::vector<uint64_t> layer_bytes_;   ///< uploaded bytes per layer
+    void* slab_ = nullptr;                ///< STRATA_DENSE_SLAB=1: single contiguous VRAM slab for dense + hc_q8 matrices
+    uint64_t slab_cap_ = 0, slab_used_ = 0;
 };
 } // namespace strata::core
