@@ -608,6 +608,8 @@ _QWEN4_ONLY_FLAGS: tuple[tuple[str, str], ...] = (
     ("resident_shadow_mb", "--resident-shadow-mb"),
     ("shadow_bg_d2h", "--shadow-bg-d2h"),
     ("ple_io", "--ple-io"),
+    ("adapt_every", "--adapt-every"),
+    ("adapt_decay", "--adapt-decay"),
 )
 
 _INKLING_ONLY_FLAGS: tuple[tuple[str, str], ...] = (
@@ -955,6 +957,8 @@ def build_qwen4_config(
         ("resident_shadow_mb", "--resident-shadow-mb"),
         ("shadow_bg_d2h", "--shadow-bg-d2h"),
         ("ple_io", "--ple-io"),
+        ("adapt_every", "--adapt-every"),
+        ("adapt_decay", "--adapt-decay"),
     ):
         val = getattr(args, attr, None)
         if val is not None:
@@ -1387,6 +1391,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--resident-shadow-mb", type=int, default=None, metavar="INT", help="(Qwen4, with --resident-experts) Rolling quiet-PCIe shadow RAM pool in MiB (default 1024 with rotation, 0=off).")
     ap.add_argument("--shadow-bg-d2h", type=int, default=None, metavar="INT", help="(Qwen4, with --resident-shadow-mb) Max quiet-PCIe async D2H pre-shadows per adaptive round (default 32, 0=off).")
     ap.add_argument("--ple-io", choices=("direct", "mmap", "ram"), default=None, help="(Qwen4) Per-Layer Embedding table I/O: direct (unbuffered NVMe, saves 10.7 GiB RAM), mmap, or ram (lock 10.7 GiB in RAM).")
+    ap.add_argument("--adapt-every", type=int, default=None, metavar="INT", help="(Qwen4) Adaptive expert tier cadence in decode windows (e.g. 1 with rolling shadow pool).")
+    ap.add_argument("--adapt-decay", type=float, default=None, metavar="FLOAT", help="(Qwen4) Adaptive expert tier EMA decay per round (e.g. 0.85 with --adapt-every 1).")
     ap.add_argument("--parallel", type=int, default=None, metavar="INT", help="Concurrent request slots.")
     ap.add_argument("--reasoning", choices=("on", "off"), default=None, help="Default reasoning/thinking mode.")
     ap.add_argument("--no-vision", action="store_true", help="Disable image/vision support.")

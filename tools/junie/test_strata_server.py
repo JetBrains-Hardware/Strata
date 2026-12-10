@@ -731,6 +731,8 @@ class TestQwen4ConfigSynthesis(unittest.TestCase):
                     "--resident-shadow-mb", "1024",
                     "--shadow-bg-d2h", "32",
                     "--ple-io", "direct",
+                    "--adapt-every", "1",
+                    "--adapt-decay", "0.85",
                 ]
             )
             args = cfg["args"]
@@ -747,6 +749,8 @@ class TestQwen4ConfigSynthesis(unittest.TestCase):
                 ("--resident-shadow-mb", "1024"),
                 ("--shadow-bg-d2h", "32"),
                 ("--ple-io", "direct"),
+                ("--adapt-every", "1"),
+                ("--adapt-decay", "0.85"),
             ):
                 self.assertIn(flag, args)
                 self.assertEqual(args[args.index(flag) + 1], val)
