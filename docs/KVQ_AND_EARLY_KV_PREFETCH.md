@@ -12,21 +12,26 @@ All parameters are unbundled and explicitly controllable via CLI flags (which ov
 
 Default `--kv auto` remains all-VRAM FP8 (stock behavior). Pass `--kv kvq` (or `--kv-cache kvq` in `strata_server.py`) explicitly to enable two-tier KVQ.
 
-- **16 GB GPU (3,072/3,072 = 100% GPU experts up to 300k, `14.6-15.3 GiB` peak):**
+- **16 GB GPU (3,072/3,072 = 100% GPU experts up to 300k, `14.6-15.3 GiB` VRAM, `2.8 GiB` load / `4.8-4.9 GiB` steady RAM @80k):**
   ```bash
-  # Direct strata-inkling:
+  # Direct strata-inkling (no draft: ~114.5 t/s steady over 4k tok):
   strata-inkling --serve --native Inkling-2-Mini-UD-Q3_K_XL.gguf \
     --kv kvq --chunk 2048 --kvq-rcap 4096 --kvq-lead2 on --kvq-score-m 2 --kvq-phase-sep on \
-    --dspark-kv-cap 8192 --max-context 131072
+    --dspark-kv-cap 8192 --draft off --max-context 131072
+
+  # Direct strata-inkling + Ninnix96 DSpark (~152.6 t/s steady over 4k tok, 15.25 GiB VRAM):
+  STRATA_INK_DRAFTER=dspark strata-inkling --serve --native Inkling-2-Mini-UD-Q3_K_XL.gguf \
+    --kv kvq --chunk 2048 --kvq-rcap 4096 --kvq-lead2 on --kvq-score-m 2 --kvq-phase-sep on \
+    --dspark-kv-cap 8192 --dspark Ninnix96_333M.gguf --draft on --max-context 131072
 
   # Via tools/junie/strata_server.py:
   python tools/junie/strata_server.py --model Inkling-2-Mini-UD-Q3_K_XL.gguf \
     --kv-cache kvq --chunk 2048 --kvq-rcap 4096 --kvq-lead2 on --kvq-score-m 2 \
     --kvq-phase-sep on --dspark-kv-cap 8192 --ctx-size 131072
-  # Add --draft-model Ninnix96_333M.gguf --drafting on for mainline DSpark (~159-172 t/s).
+  # Add STRATA_INK_DRAFTER=dspark and --draft-model Ninnix96_333M.gguf --drafting on for DSpark (~152.6 t/s @80k).
   ```
 
-- **12 GB GPU (~1,815/3,072 GPU experts, 0 eviction up to 300k, `10.0-10.6 GiB` VRAM, `8.1-14.9 GiB` host RAM):**
+- **12 GB GPU (~1,815/3,072 GPU experts, 0 eviction up to 300k, `10.0-10.6 GiB` VRAM, `8.1 GiB` load / `10.1 GiB` @80k / `14.9 GiB` @300k host RAM, `71.3 t/s` steady over 4k tok):**
   ```bash
   # Direct strata-inkling:
   strata-inkling --serve --native Inkling-2-Mini-UD-Q3_K_XL.gguf \
@@ -38,7 +43,7 @@ Default `--kv auto` remains all-VRAM FP8 (stock behavior). Pass `--kv kvq` (or `
     --kv-cache kvq --chunk 1024 --kvq-rcap 4096 --kvq-lead2 on --kvq-score-m 2 \
     --kvq-phase-sep on --tier-shadow-mb 1024 --tier-bg-d2h 6 --drafting off --ctx-size 131072
   ```
-  *(Note: `--tier-shadow-mb 1024 --tier-bg-d2h 6` are the defaults for hybrid runs; explicit flags shown for reproducibility. On very tight host RAM, e.g. 16 GB RAM at 300k, `--tier-shadow-mb 512` trims another `~512 MiB` with near-identical hit rate.)*
+  *(Note: `--tier-shadow-mb 1024 --tier-bg-d2h 6` are the defaults for hybrid runs; explicit flags shown for reproducibility. On 12 GB, this cuts `-6.08 GiB` host RAM vs full-dup while running `+4.1%` faster over 4,096-token steady decode (`71.3` vs `68.5 t/s`) with `0` sync D2H stalls. On very tight host RAM at 300k, `--tier-shadow-mb 512` trims another `~512 MiB`.)*
 
 - **32 GB GPU (all-VRAM FP8, zero KVQ overhead):**
   ```bash
