@@ -779,25 +779,46 @@ class TestQwen4ConfigSynthesis(unittest.TestCase):
                     "--model", str(bundle),
                     "--draft-model", str(df2),
                     "--draft-vocab", "en",
+                    "--spec", "8",
                 ]
             )
             self.assertEqual(cfg["drafting"], "dflash2")
             self.assertEqual(cfg["dflash2"]["pack"], str(df2.resolve()))
             self.assertEqual(cfg["dflash2"]["tap"], "block-input")
-            self.assertFalse(cfg["mtp"])
+            # Must not emit mtp=False / qwen4_mtp_mode="off", which cause qwen4_kind.draft_layer_off()
+            # to strip all --draft dflash2 flags back to plain --spec 2.
+            self.assertNotIn("mtp", cfg)
+            self.assertNotIn("qwen4_mtp_mode", cfg)
             args = cfg["args"]
             for flag, val in (
                 ("--draft", "dflash2"),
                 ("--draft-model", str(df2.resolve())),
                 ("--draft-tap", "block-input"),
                 ("--draft-fallback", "none"),
-                ("--spec", "6"),
+                ("--spec", "8"),
                 ("--draft-conf", "0.35"),
             ):
                 self.assertIn(flag, args)
                 self.assertEqual(args[args.index(flag) + 1], val)
             self.assertIn("--mtp-draft-vocab", args)
             self.assertTrue(args[args.index("--mtp-draft-vocab") + 1].endswith("draft_vocab_en.bin"))
+
+            # Verify DFlash2 flags survive serve/qwen4_kind.py (draft_layer_off + extra_args) intact.
+            strata_server.ensure_import_paths(REPO_ROOT / "terminal")
+            from serve import qwen4_kind
+            self.assertFalse(qwen4_kind.draft_layer_off(cfg))
+            resolved = qwen4_kind.extra_args(cfg, cfg["args"], announce=False)
+            for flag, val in (
+                ("--draft", "dflash2"),
+                ("--draft-model", str(df2.resolve())),
+                ("--draft-tap", "block-input"),
+                ("--draft-fallback", "none"),
+                ("--spec", "8"),
+                ("--draft-conf", "0.35"),
+            ):
+                self.assertIn(flag, resolved)
+                self.assertEqual(resolved[resolved.index(flag) + 1], val)
+            self.assertIn("--mtp-draft-vocab", resolved)
 
     def test_qwen4_missing_ple_errors_clearly(self):
         with tempfile.TemporaryDirectory() as td:

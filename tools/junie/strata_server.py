@@ -612,6 +612,7 @@ _QWEN4_ONLY_FLAGS: tuple[tuple[str, str], ...] = (
     ("adapt_decay", "--adapt-decay"),
     ("adapt_nowait", "--adapt-nowait"),
     ("draft_vocab", "--draft-vocab"),
+    ("spec", "--spec"),
 )
 
 _INKLING_ONLY_FLAGS: tuple[tuple[str, str], ...] = (
@@ -1071,10 +1072,14 @@ def build_qwen4_config(
         cfg["qwen4_mtp_mode"] = "off"
     else:
         df2_pack = _find_qwen4_dflash2(bundle_dir, manifest, args.draft_model)
+        spec_override = getattr(args, "spec", None)
+        if spec_override is not None and spec_override < 1:
+            raise ConfigError(f"--spec must be >= 1, got {spec_override}")
         if df2_pack is not None:
+            # Note: do NOT set cfg["mtp"] = False or cfg["qwen4_mtp_mode"] = "off" here —
+            # serve/qwen4_kind.draft_layer_off(cfg) treats either key as "disable all drafting"
+            # and strips all --draft dflash2 flags back to plain --spec 2!
             cfg["drafting"] = "dflash2"
-            cfg["mtp"] = False
-            cfg["qwen4_mtp_mode"] = "off"
             cfg["dflash2"] = {"pack": str(df2_pack), "family": "qwen4", "tap": "block-input"}
             # Replace placeholder --spec 2 with direct DFlash2 flags so both server and direct engine configs match.
             if len(engine_args) >= 2 and engine_args[-2:] == ["--spec", "2"]:
@@ -1084,12 +1089,13 @@ def build_qwen4_config(
                     if engine_args[i] == "--spec" and engine_args[i + 1] == "2":
                         del engine_args[i : i + 2]
                         break
+            spec_k = 6 if spec_override is None else spec_override
             engine_args += [
                 "--draft", "dflash2",
                 "--draft-model", str(df2_pack),
                 "--draft-tap", "block-input",
                 "--draft-fallback", "none",
-                "--spec", "6",
+                "--spec", str(spec_k),
                 "--draft-conf", "0.35",
             ]
             draft_vocab = _find_qwen4_draft_vocab(bundle_dir, layout, getattr(args, "draft_vocab", None))
@@ -1100,7 +1106,7 @@ def build_qwen4_config(
             if mtp_rt is not None:
                 cfg["qwen4_mtp"] = str(mtp_rt)
                 cfg["qwen4_mtp_mode"] = "on" if draft_mode == "on" else "auto"
-                spec_k = manifest.get("mtp_spec") or manifest.get("spec_k") or QWEN4_DEFAULT_SPEC_K
+                spec_k = spec_override if spec_override is not None else (manifest.get("mtp_spec") or manifest.get("spec_k") or QWEN4_DEFAULT_SPEC_K)
                 try:
                     spec_k_int = int(spec_k)
                 except (TypeError, ValueError):
@@ -1417,6 +1423,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--adapt-decay", type=float, default=None, metavar="FLOAT", help="(Qwen4) Adaptive expert tier EMA decay per round (e.g. 0.85 with --adapt-every 1).")
     ap.add_argument("--adapt-nowait", choices=("on", "off"), default=None, help="(Qwen4) Let the next verify window start before adaptive copies land (STRATA_ADAPT_NOWAIT=1|0).")
     ap.add_argument("--draft-vocab", default=None, metavar="NAME|PATH", help="(Qwen4, with DFlash2) Draft vocabulary subset: default, en (40k tokens, -107 MiB VRAM & faster draft), latin, cyrillic, fr, arabic, or file path.")
+    ap.add_argument("--spec", type=int, default=None, metavar="INT", help="(Qwen4) Speculative draft window width (e.g. 6 on 12 GB, 8 on 16/32 GB; default 6 for DFlash2).")
     ap.add_argument("--parallel", type=int, default=None, metavar="INT", help="Concurrent request slots.")
     ap.add_argument("--reasoning", choices=("on", "off"), default=None, help="Default reasoning/thinking mode.")
     ap.add_argument("--no-vision", action="store_true", help="Disable image/vision support.")
