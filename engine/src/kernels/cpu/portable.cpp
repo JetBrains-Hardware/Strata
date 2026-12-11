@@ -22,7 +22,7 @@
 #include <cstdlib>
 #include <cstring>
 
-#if defined(__ARM_NEON)
+#if defined(__ARM_NEON) || defined(_M_ARM64)
 #include <arm_neon.h>
 #endif
 
@@ -184,7 +184,7 @@ void bf16_rows_dot_multi(const uint16_t* w, int rows, int cols, const float* x, 
             const float* xt = x + (size_t) t * cols;
             int c = 0;
             float s = 0.f;
-#if defined(__ARM_NEON)
+#if defined(__ARM_NEON) || defined(_M_ARM64)
             float32x4_t acc0 = vdupq_n_f32(0.f), acc1 = vdupq_n_f32(0.f);
             for (; c + 8 <= cols; c += 8) {
                 const uint16x8_t h = vld1q_u16(wr + c);

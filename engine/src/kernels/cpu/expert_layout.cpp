@@ -9,7 +9,9 @@
 #include <string>
 #if defined(_MSC_VER)
 #include <intrin.h>
+#if defined(_M_X64) || defined(_M_IX86)
 #include <immintrin.h>
+#endif
 #elif defined(__x86_64__) || defined(__i386__)
 #include <cpuid.h>
 #endif
@@ -48,10 +50,13 @@ bool cpu_sse42_ok() { return false; }
 bool cpu_gather_fast() { return false; }
 bool cpu_gather_fast_here() { return false; }
 bool cpu_avxvnni_ok() { return false; }
+bool cpu_vbmi_ok() { return false; }
 bool cpu_vnni_ok() { return false; }
 std::string cpu_name() {
 #if defined(__APPLE__)
     return "unknown";   // as before: the Metal build's cpuid shim read all zeros
+#elif defined(_M_ARM64)
+    return "arm64";
 #else
     std::ifstream f("/proc/cpuinfo");
     std::string line;

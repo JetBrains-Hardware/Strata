@@ -16,6 +16,11 @@
 #define strata_cpu_pause() _mm_pause()
 #define strata_store_fence() _mm_sfence()
 #define strata_load_fence() ((void) 0)
+#elif defined(_M_ARM64)
+#include <intrin.h>
+inline void strata_cpu_pause() { __yield(); }
+inline void strata_store_fence() { __dmb(_ARM64_BARRIER_OSHST); }
+inline void strata_load_fence() { __dmb(_ARM64_BARRIER_ISHLD); }
 #elif defined(__aarch64__)
 inline void strata_cpu_pause() { __asm__ __volatile__("yield" ::: "memory"); }
 #if defined(__APPLE__)
