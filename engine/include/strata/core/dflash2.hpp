@@ -227,8 +227,16 @@ private:
     uint8_t* alloc_slab_ = nullptr; ///< single contiguous VRAM slab holding alloc() buffers + KV ring + tags
     void* cb_host_ = nullptr;       ///< mapped pinned host memory for selector codebooks (STRATA_DF2_CB_HOST, default ON on CUDA)
     uint64_t cb_host_bytes_ = 0;
+    uint64_t cb_pred_off_ = 0;
+    uint64_t cb_succ_off_ = 0;
     const uint8_t* cb_pred_dev_ = nullptr;
     const uint8_t* cb_succ_dev_ = nullptr;
+    uint8_t* cb_pruned_slab_ = nullptr;  ///< pruned VRAM copy of listed + ctx selector codebook rows + col_of map
+    uint64_t cb_pruned_bytes_ = 0;
+    int64_t cb_row_bytes_ = 0;
+    uint8_t* cb_pruned_pred_ = nullptr;
+    uint8_t* cb_pruned_succ_ = nullptr;
+    int32_t* cb_col_of_ = nullptr;
     // Dynamic prompt-context rows appended at the tail of the static draft head (STRATA_DF2_CTX_ROWS, default 1024).
     const void* full_head_w_ = nullptr;
     int64_t head_row_bytes_ = 0;
