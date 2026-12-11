@@ -13,6 +13,11 @@ on:
         required: false
         default: "4"
         type: string
+      nvcc_threads:
+        description: "Per-nvcc --threads count for multi-arch device compilation (2 is safe for 16 GB hosted runners; 0 = all cores)"
+        required: false
+        default: "2"
+        type: string
       build_id:
         description: "Optional build identifier (defaults to git describe --tags --always --dirty)"
         required: false
@@ -150,6 +155,7 @@ jobs:
         env:
           INPUT_ARCHS: ${{ inputs.archs }}
           INPUT_JOBS: ${{ inputs.jobs }}
+          INPUT_NVCC_THREADS: ${{ inputs.nvcc_threads }}
           INPUT_BUILD_ID: ${{ inputs.build_id }}
           INPUT_SKIP_VISION: ${{ inputs.skip_vision }}
           CCACHE_SLOPPINESS: time_macros
@@ -163,11 +169,17 @@ jobs:
           if (-not [int]::TryParse($jobsRaw, [ref]$jobs) -or $jobs -lt 1) {
             throw "Invalid jobs input '$jobsRaw': expected a positive integer."
           }
+          $nvccThreadsRaw = if ([string]::IsNullOrWhiteSpace($env:INPUT_NVCC_THREADS)) { '2' } else { $env:INPUT_NVCC_THREADS.Trim() }
+          $nvccThreads = 0
+          if (-not [int]::TryParse($nvccThreadsRaw, [ref]$nvccThreads) -or $nvccThreads -lt 0) {
+            throw "Invalid nvcc_threads input '$nvccThreadsRaw': expected a non-negative integer."
+          }
 
           $buildArgs = @{
             CudaVersion   = '13.5'
             Archs         = $archs
             Jobs          = $jobs
+            NvccThreads   = $nvccThreads
             OutDir        = 'dist'
             SummaryJson   = 'dist\build-summary.json'
             SkipSmokeTest = $true

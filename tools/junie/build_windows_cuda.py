@@ -606,6 +606,22 @@ def build_target_cmd(cmake: str, build_dir: Path, target: str, jobs: int) -> lis
     return [cmake, "--build", str(build_dir), "--target", target, "-j", str(jobs)]
 
 
+def apply_nvcc_threads_env(env: dict[str, str], nvcc_threads: int | None) -> None:
+    """Configure `NVCC_PREPEND_FLAGS` with `--threads N` when requested.
+
+    Passing `--threads` via `NVCC_PREPEND_FLAGS` rather than `CMAKE_CUDA_FLAGS`
+    parallelizes per-architecture `cicc`/`ptxas` compilation inside `nvcc`
+    without altering CMake's configured flags or invalidating ccache entries.
+    """
+    if nvcc_threads is None:
+        return
+    if nvcc_threads < 0:
+        raise BuildError(f"--nvcc-threads must be >= 0, got {nvcc_threads}")
+    existing = env.get("NVCC_PREPEND_FLAGS", "").strip()
+    flag = f"--threads {nvcc_threads}"
+    env["NVCC_PREPEND_FLAGS"] = f"{existing} {flag}".strip() if existing else flag
+
+
 def required_cuda_dlls(cuda_major: int) -> tuple[str, ...]:
     """Return the 3 required CUDA runtime DLL filenames for `<cuda_major>`."""
     return (
@@ -1627,6 +1643,13 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"Parallel build jobs (default: BUILD_JOBS env var or {DEFAULT_JOBS}).",
     )
     ap.add_argument(
+        "--nvcc-threads",
+        type=int,
+        default=None,
+        metavar="N",
+        help="Pass --threads N to nvcc via NVCC_PREPEND_FLAGS for parallel multi-arch device compilation (0 = all cores).",
+    )
+    ap.add_argument(
         "--build-dir",
         type=Path,
         default=None,
@@ -1686,6 +1709,9 @@ def run_build(
     jobs = args.jobs if args.jobs is not None else _default_jobs(environ)
     if jobs < 1:
         raise BuildError(f"--jobs must be >= 1, got {jobs}")
+    nvcc_threads: int | None = getattr(args, "nvcc_threads", None)
+    if nvcc_threads is not None and nvcc_threads < 0:
+        raise BuildError(f"--nvcc-threads must be >= 0, got {nvcc_threads}")
 
     build_id = resolve_build_id(repo, args.build_id, runner=runner)
     git_sha = read_git_sha(repo, runner=runner)
@@ -1746,6 +1772,8 @@ def run_build(
             if not ccache_exe:
                 raise BuildError("--use-ccache was specified, but ccache was not found on PATH.")
 
+    apply_nvcc_threads_env(env, nvcc_threads)
+
     commands: dict[str, list[str]] = {
         "strata_configure": strata_configure_cmd(cmake_exe, repo, strata_build, cuda, arch_spec, ccache_exe=ccache_exe),
         "strata_build": build_target_cmd(cmake_exe, strata_build, "strata", jobs),
@@ -1767,7 +1795,8 @@ def run_build(
 
     if args.dry_run:
         print(f"[dry-run] build_id={build_id} git_sha={git_sha} engine={engine_version} inkling={inkling_version}")
-        print(f"[dry-run] cuda={cuda.version} ({cuda.root}) archs={arch_spec.cmake_archs} jobs={jobs}")
+        nvcc_thr_str = f" nvcc_threads={nvcc_threads}" if nvcc_threads is not None else ""
+        print(f"[dry-run] cuda={cuda.version} ({cuda.root}) archs={arch_spec.cmake_archs} jobs={jobs}{nvcc_thr_str}")
         print(f"[dry-run] build_dir={build_root}")
         print(f"[dry-run] out_dir={out_dir}")
         if args.skip_python:

@@ -254,6 +254,21 @@ class TestCMakeConfigureCommands(unittest.TestCase):
         ink_cmd = bwc.inkling_configure_cmd("cmake", self.repo, Path(r"C:\b\x"), self.cuda, spec, ccache_exe="ccache")
         self.assertIn("-DSTRATA_INK_CUDA_ARCHS=native", ink_cmd)
 
+    def test_apply_nvcc_threads_env(self):
+        env: dict[str, str] = {}
+        bwc.apply_nvcc_threads_env(env, None)
+        self.assertNotIn("NVCC_PREPEND_FLAGS", env)
+
+        bwc.apply_nvcc_threads_env(env, 0)
+        self.assertEqual(env["NVCC_PREPEND_FLAGS"], "--threads 0")
+
+        env = {"NVCC_PREPEND_FLAGS": "-lineinfo"}
+        bwc.apply_nvcc_threads_env(env, 2)
+        self.assertEqual(env["NVCC_PREPEND_FLAGS"], "-lineinfo --threads 2")
+
+        with self.assertRaises(bwc.BuildError):
+            bwc.apply_nvcc_threads_env(env, -1)
+
 
 class TestToolchainDiscovery(unittest.TestCase):
     def test_find_cuda_prefers_versioned_env_and_lists_installed_on_error(self):

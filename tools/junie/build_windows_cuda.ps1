@@ -13,6 +13,7 @@ param(
     [string]$Archs,
     [string]$CudaVersion,
     [int]$Jobs,
+    [int]$NvccThreads,
     [string]$BuildDir,
     [string]$OutDir,
     [string]$BuildId,
@@ -103,6 +104,10 @@ if (-not [string]::IsNullOrWhiteSpace($CudaVersion)) {
 if ($PSBoundParameters.ContainsKey('Jobs')) {
     $argsList.Add('--jobs')
     $argsList.Add($Jobs.ToString())
+}
+if ($PSBoundParameters.ContainsKey('NvccThreads')) {
+    $argsList.Add('--nvcc-threads')
+    $argsList.Add($NvccThreads.ToString())
 }
 if (-not [string]::IsNullOrWhiteSpace($BuildDir)) {
     $argsList.Add('--build-dir')
