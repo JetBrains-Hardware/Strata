@@ -103,6 +103,52 @@ inline cudaError_t copy_blobs(void* const* dst, const void* const* src, const si
     return cudaSuccess;
 }
 
+/// `n` independent device-to-host copies, dst[i] <- src[i] (bytes[i] each), on `stream`.
+/// The destinations are mapped pinned host buffers and the sources are disjoint device pointers.
+inline cudaError_t copy_blobs_d2h(void* const* dst, const void* const* src, const size_t* bytes, size_t n,
+                                  cudaStream_t stream, int batch_mode) {
+    if (n == 0) return cudaSuccess;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && defined(CUDART_VERSION) && CUDART_VERSION >= 13000
+    constexpr size_t cap = 128;
+    if (batch_mode != 0 && n > 1 && n <= cap) {
+        std::array<void*, cap> dsts{};
+        bool aliased = true;
+        for (size_t i = 0; i < n; ++i) {
+            const void* alias = nullptr;
+            if (detail::host_alias(dst[i], &alias) != cudaSuccess) { aliased = false; break; }
+            dsts[i] = const_cast<void*>(alias);
+        }
+        if (aliased) {
+            cudaMemcpyAttributes attr{};
+            attr.srcAccessOrder = cudaMemcpySrcAccessOrderStream;
+#if CUDART_VERSION >= 13040
+            if (batch_mode == 2) attr.flags = cudaMemcpyFlagPreferOverlapWithCompute;
+#endif
+            size_t first = 0;
+            std::array<const void*, cap> srcs{};
+            std::array<size_t, cap> sizes{};
+            for (size_t i = 0; i < n; ++i) { srcs[i] = src[i]; sizes[i] = bytes[i]; }
+            const cudaError_t e = cudaMemcpyBatchAsync(dsts.data(), srcs.data(), sizes.data(), n, &attr, &first, 1, stream);
+            if (e == cudaSuccess) return cudaSuccess;
+            static bool warned = false;
+            if (!warned) {
+                warned = true;
+                std::fprintf(stderr, "strata: cudaMemcpyBatchAsync(D2H) failed (%s); shadow copies go one at a time\n",
+                             cudaGetErrorString(e));
+            }
+            (void) cudaGetLastError();
+        }
+    }
+#else
+    (void) batch_mode;
+#endif
+    for (size_t i = 0; i < n; ++i) {
+        const cudaError_t e = cudaMemcpyAsync(dst[i], src[i], bytes[i], cudaMemcpyDeviceToHost, stream);
+        if (e != cudaSuccess) return e;
+    }
+    return cudaSuccess;
+}
+
 /// The verifier's form: `n` blobs of `bytes` each into consecutive slots of `dst`.
 inline cudaError_t copy_expert_blobs(uint8_t* dst, const uint8_t* const* src, int n, size_t bytes,
                                      cudaStream_t stream, int batch_mode) {

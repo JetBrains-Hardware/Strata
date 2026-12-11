@@ -431,6 +431,9 @@ public:
         return true;
     }
     double ms_gate = 0;   ///< host time spent holding a layer's plan for the adaptive copies (decode timing prints it)
+    /// Called once on the host thread right after the window's last layer is served (before waiting on cs_),
+    /// so independent host work (e.g. adaptive swap ranking/staging) can overlap the GPU tail.
+    void set_served_hook(std::function<void()> f) { served_hook_ = std::move(f); }
     cudaStream_t stream() const { return cs_; }
     int device() const { return device_; }
     /// Capture every window size and the commit graph now (a capture syncs the stream: never with a window in flight).
@@ -638,6 +641,7 @@ private:
     bool always_publish_ = false;
     bool adapt_gate_wait(int32_t layer, std::string& err);
     AdaptGate* adapt_gate_ = nullptr;     ///< 0.1.43: STRATA_ADAPT_OVERLAP's gate (null: off)
+    std::function<void()> served_hook_;   ///< fired once after the last layer's doorbell is served (before cs_ sync)
     void pl_stage(int T, const int32_t* tokens, int64_t pos0, const int32_t ple_prev[2]);
     cudaEvent_t ev_done_ = nullptr, ev_commit_ = nullptr;
     unsigned long long* prof_pin_ = nullptr;   ///< pinned host copy of the stamps (pipelined windows)
