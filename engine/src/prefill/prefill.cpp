@@ -861,8 +861,26 @@ inline uint64_t ring_bytes() {
 // default, so the auto chunk and the borrowed cache slots (and with them the prompt path's bits) are exactly 0.1.40.3's;
 // STRATA_EMB_REUSE_ACCOUNT=1 lets it use the saved bytes: a larger chunk or more borrowed slots where VRAM is the limit
 // (RTX 3060, IQ3_XXS: chunk 6400 -> 6656, prompt +3.9%), with other rounding in the prompt path.
+inline bool dynamic_chunk_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_PREFILL_DYNAMIC_CHUNK");
+        return v == nullptr || v[0] == '\0' || v[0] != '0';
+    }();
+    return on;
+}
+inline bool ple_carry_enabled() {
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_PREFILL_PLE_CARRY");
+        return v == nullptr || v[0] == '\0' || v[0] != '0';
+    }();
+    return on;
+}
 inline bool emb_reuse_account() {
-    static const bool on = [] { const char* v = std::getenv("STRATA_EMB_REUSE_ACCOUNT"); return v != nullptr && v[0] == '1'; }();
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_EMB_REUSE_ACCOUNT");
+        if (v != nullptr && v[0] != '\0') return v[0] != '0';
+        return dynamic_chunk_enabled();
+    }();
     return on;
 }
 inline bool ring_bytes_on() {
@@ -905,7 +923,9 @@ inline int ring_slots(size_t T) {
     // is not what is competing for VRAM.
     // 0.1.39's ring (1024 fused / 384 pinned, 96 when a large share goes through host copies), and the #583 byte
     // budget the auto scan chose for chunks past the size 0.1.39's rule would have picked (set_ring_budget)
-    const int pinned_ring = g_pinned_share >= 0.9 ? (fused_ring_deep() ? 1024 : 384) : 96;
+    const int default_pinned_ring = (dynamic_chunk_enabled() && strata::core::kCompiledGeometry.n_expert <= 256) ? 128
+                                  : (fused_ring_deep() ? 1024 : 384);
+    const int pinned_ring = g_pinned_share >= 0.9 ? default_pinned_ring : 96;
     const bool budget = ring_bytes_on() && g_ring_budget > 0 && (int64_t) T > g_ring_small_max;
     const int r = v ? std::atoi(v) : g_ring_override > 0 ? g_ring_override : budget ? g_ring_budget : pinned_ring;
     if (v && r == STAGE) return STAGE; // Explicit opt-in to routed-only staging, including large chunks.
@@ -1772,6 +1792,19 @@ struct Prefill::Impl {
     cudaStream_t ple_copy = nullptr;         // STRATA_PLE_COPY_STREAM: the raw rows' upload stream (null: on cs)
     cudaEvent_t ple_raw_free = nullptr;      // cs has dequantized ple_raw_dev: the next chunk's upload may overwrite it
     float* ple_norm = nullptr;
+    // Cross-segment PLE carry (STRATA_PREFILL_PLE_CARRY): overlaps next segment's chunk-0 SSD read with this segment.
+    struct PleCarryPlan {
+        std::vector<int64_t> ids;
+        int32_t prev[2] = {-1, -1};
+        int64_t T = 0;
+        bool valid = false;
+    } ple_next_seg;
+    std::future<bool> ple_carry_fut;
+    std::string ple_carry_err;
+    std::vector<int64_t> ple_carry_ids;
+    int32_t ple_carry_prev[2] = {-1, -1};
+    int64_t ple_carry_T = 0;
+    int ple_carry_buf = 0;
     uint8_t* region = nullptr;               // the attention/MoE scratch region (idle while the PLE block runs)
     uint64_t region_bytes = 0;
     PrefillStats* stats = nullptr;
@@ -1925,8 +1958,37 @@ void Prefill::reset() {
     stats_ = PrefillStats{};
 }
 
+void Prefill::clear_ple_carry() {
+    if (!impl_) return;
+    if (impl_->ple_carry_fut.valid()) (void) impl_->ple_carry_fut.get();
+    impl_->ple_carry_ids.clear();
+    impl_->ple_carry_err.clear();
+    impl_->ple_carry_T = 0;
+    impl_->ple_next_seg.ids.clear();
+    impl_->ple_next_seg.T = 0;
+    impl_->ple_next_seg.valid = false;
+}
+
+void Prefill::set_ple_next_segment(const int64_t* tokens, int64_t n, int32_t prev0, int32_t prev1, int64_t next_chunk) {
+    if (!impl_ || !ple_carry_enabled()) return;
+    Impl& m = *impl_;
+    if (tokens == nullptr || n <= 0 || next_chunk <= 0 || m.T_max <= 0) {
+        m.ple_next_seg.valid = false;
+        m.ple_next_seg.T = 0;
+        m.ple_next_seg.ids.clear();
+        return;
+    }
+    const int64_t want = std::min({n, next_chunk, (int64_t) m.T_max});
+    m.ple_next_seg.ids.assign(tokens, tokens + want);
+    m.ple_next_seg.prev[0] = prev0;
+    m.ple_next_seg.prev[1] = prev1;
+    m.ple_next_seg.T = want;
+    m.ple_next_seg.valid = want > 0;
+}
+
 void Prefill::release() {
     if (!impl_) return;
+    clear_ple_carry();
     impl_->hand_worker.reset();   // idle here (run drains the chain before it returns); joins its thread
     if (impl_->cs) cudaStreamSynchronize(impl_->cs);
     if (impl_->copy) cudaStreamSynchronize(impl_->copy);
@@ -2380,7 +2442,7 @@ bool pf_hc_region() {
         int dev = 0, ma = 0;
         if (cudaGetDevice(&dev) == cudaSuccess &&
             cudaDeviceGetAttribute(&ma, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-            strata::cc_major_of(ma) >= 8 && strata::nv8211_device(dev)) {   // REVIEW-NV: a #8211 part, opt-in (strata/core/nv8211.hpp)
+            strata::cc_major_of(ma) >= 8 && (strata::nv8211_device(dev) || dynamic_chunk_enabled())) {
             return true;
         }
         (void) cudaGetLastError();
@@ -4009,7 +4071,9 @@ uint64_t Prefill::bytes_needed_no_ring(const core::ModelGeometry& g, const core:
 }
 
 int64_t Prefill::ring_default_slots() {
-    const int r = g_pinned_share >= 0.9 ? (fused_ring_deep() ? 1024 : 384) : 96;
+    const int def_pin = (dynamic_chunk_enabled() && strata::core::kCompiledGeometry.n_expert <= 256) ? 128
+                      : (fused_ring_deep() ? 1024 : 384);
+    const int r = g_pinned_share >= 0.9 ? def_pin : 96;
     return (int64_t) std::min(r, ring_cap());
 }
 
@@ -4601,6 +4665,26 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     std::string ple_next_err;
     std::future<bool> ple_next;             // declared after everything it reads: an early return waits for it
     int ple_buf = 0;
+    bool ple_next_from_carry = false;
+    if (ple_on && m.ple_carry_fut.valid()) {
+        const int64_t T0 = std::min(C, n);
+        const bool match = m.ple_carry_T == T0 && m.ple_carry_prev[0] == prev0[0] && m.ple_carry_prev[1] == prev0[1] &&
+                           (int64_t) m.ple_carry_ids.size() == T0 &&
+                           std::memcmp(m.ple_carry_ids.data(), tokens, (size_t) T0 * sizeof(int64_t)) == 0;
+        if (match) {
+            ple_next = std::move(m.ple_carry_fut);
+            ple_buf = m.ple_carry_buf;
+            ple_next_from_carry = true;
+        } else {
+            (void) m.ple_carry_fut.get();
+        }
+        m.ple_carry_ids.clear();
+        m.ple_carry_T = 0;
+    } else if (m.ple_carry_fut.valid()) {
+        (void) m.ple_carry_fut.get();
+        m.ple_carry_ids.clear();
+        m.ple_carry_T = 0;
+    }
 
     if (hand_in_ == nullptr) stopped_at_ = -1;
 #if defined(STRATA_HAVE_DFLASH2)
@@ -4812,9 +4896,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             ple_pending = false;
             const auto tp = Clock::now();
             if (!ple_next.get()) {
-                err = ple_next_err;
+                err = ple_next_from_carry ? m.ple_carry_err : ple_next_err;
                 return false;
             }
+            ple_next_from_carry = false;
             // #1996: the pageable fallback (no RAM to pin) goes up through a pinned slot; the pinned buffers as before
             const size_t raw_bytes = (size_t) T * strata::kernels::PLE_N_HEADS * strata::kernels::PLE_ROW_BYTES;
             // STRATA_PLE_COPY_STREAM: the raw rows go up on their own stream once the previous chunk's dequant has read
@@ -4851,6 +4936,42 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 ple_next = std::async(std::launch::async, [&ple_gather, &ple_next_err, c1 = c0 + C, b = ple_buf ^ 1] {
                     strata::aux_cpus::pin_current_thread();
                     return ple_gather(c1, b, ple_next_err);
+                });
+            } else if (ple_carry_enabled() && m.ple_next_seg.valid && m.ple_next_seg.T > 0 &&
+                       m.ple_next_seg.T <= (int64_t) m.T_max) {
+                if (cudaEventSynchronize(m.ple_copied[ple_buf ^ 1]) != cudaSuccess) {
+                    err = std::string("prefill: the PLE rows' upload failed: ") + cudaGetErrorString(cudaGetLastError());
+                    return false;
+                }
+                const int carry_b = ple_buf ^ 1;
+                m.ple_carry_ids = std::move(m.ple_next_seg.ids);
+                m.ple_carry_prev[0] = m.ple_next_seg.prev[0];
+                m.ple_carry_prev[1] = m.ple_next_seg.prev[1];
+                m.ple_carry_T = m.ple_next_seg.T;
+                m.ple_carry_buf = carry_b;
+                m.ple_carry_err.clear();
+                m.ple_next_seg.valid = false;
+                m.ple_next_seg.T = 0;
+                m.ple_carry_fut = std::async(std::launch::async, [&m, &ss, carry_b] {
+                    strata::aux_cpus::pin_current_thread();
+                    const int64_t Tc = m.ple_carry_T;
+                    int32_t pv[2] = {m.ple_carry_prev[0], m.ple_carry_prev[1]};
+                    for (int64_t t = 0; t < Tc; ++t) {
+                        const int32_t tok = (int32_t) m.ple_carry_ids[(size_t) t];
+                        strata::kernels::ngram_rows(&tok, pv, 1, ss.ple.consts,
+                                                    m.ple_rows[carry_b].data() + t * strata::kernels::PLE_N_HEADS);
+                        pv[0] = pv[1];
+                        pv[1] = tok;
+                    }
+                    if (ple_compact_on() && m.ple_pageable[carry_b].empty() && m.ple_raw_dev != nullptr &&
+                        ss.ple.table->gather_raw_iq4nl(m.ple_rows[carry_b].data(), (size_t) Tc,
+                                                       (uint8_t*) m.ple_emb_host[carry_b])) {
+                        m.ple_compact[carry_b] = true;
+                        return true;
+                    }
+                    m.ple_compact[carry_b] = false;
+                    return ss.ple.table->gather_batch(m.ple_rows[carry_b].data(), (size_t) Tc,
+                                                      m.ple_emb_host[carry_b], m.ple_carry_err);
                 });
             }
             ple_buf ^= 1;

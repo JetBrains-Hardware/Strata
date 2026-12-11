@@ -254,6 +254,12 @@ public:
     bool reserve_taps(const std::vector<int>& layers, int64_t cap_rows, int64_t n_embd, std::string& err, bool block_input = false);
     std::function<bool(const float* taps, int64_t rows, int64_t pos0, std::string& err)> on_taps;
 
+    /// Cross-segment PLE prefetch (STRATA_PREFILL_PLE_CARRY, default ON): hint the next prompt segment's first
+    /// chunk so the last chunk of the current segment overlaps its SSD PLE gather with GPU compute.
+    void set_ple_next_segment(const int64_t* tokens, int64_t n, int32_t prev0, int32_t prev1, int64_t next_chunk);
+    /// Drain any in-flight cross-segment PLE prefetch and clear the hint.
+    void clear_ple_carry();
+
     /// Layer split: called by every stage when it has read a chunk, with the position reached, while its own state
     /// is still at that chunk's end (its stream synchronized; the last stage calls it just before `on_chunk`).  An
     /// earlier stage is a chunk or more ahead of the last one by the time `on_chunk` runs, so this is where a

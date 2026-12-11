@@ -147,6 +147,7 @@
 #include "strata/platform/host_limits.hpp"
 #include "strata/program/split_ring.hpp"
 #include "strata/program/prefill_plan.hpp"
+#include "strata/program/loan_return.hpp"
 #include "strata/program/draft_kv_plan.hpp"
 #include "strata/program/message_boundary.hpp"
 #include "strata/program/reply_branch.hpp"
@@ -7468,6 +7469,13 @@ int main(int argc, char** argv) {
     // CUDA0's pairs in `profile` below).  Empty without --expert-profile-save.
     std::vector<std::pair<int32_t, int32_t>> profile_loaded;
     if (!o.expert_profile_save.empty()) profile_loaded = profile;
+    // Per-(layer, expert) profile rank (0 = hottest) for async loan return ordering.
+    std::vector<int32_t> prof_rank((size_t) (g.n_layers * g.n_expert), INT_MAX);
+    for (size_t r = 0; r < profile.size(); ++r) {
+        const int64_t l = profile[r].first, ex = profile[r].second;
+        if (l >= 0 && l < g.n_layers && ex >= 0 && ex < g.n_expert)
+            prof_rank[(size_t) (l * g.n_expert + ex)] = (int32_t) r;
+    }
     // ---- layer split across GPUs: "auto" places the split points by a cost model of one decode window, measured on
     // the 5080 + 3090 rig (bench/results/2026-09-29-layer-split):
     //   - every layer costs its GPU a time inversely proportional to SMs x clock (0.33 ms on an RTX 5080, 0.50 on a
@@ -12879,6 +12887,41 @@ int main(int argc, char** argv) {
         strata::prefill::Prefill::arm_cpu_share(serve_share_pool,
                                                 serve_share_pool && serve_share_layout && serve_share_has_work);
     }
+    // P10 dynamic large-chunk expert-cache loan (STRATA_PREFILL_DYNAMIC_CHUNK, default ON; =0 disables):
+    // when serving on a single GPU with a fixed --prefill chunk (e.g. --prefill 4096), allow larger dynamic
+    // prompt chunks (up to 12288 tokens) that fit within 85% of the GPU expert cache AND within the pinned
+    // RAM lend budget (default 2350 MiB when --resident-experts is enabled, keeping peak RAM WS flat).
+    // Each request still borrows only what its own prompt needs via relayout().
+    static const bool dynamic_chunk_on = [] {
+        const char* v = std::getenv("STRATA_PREFILL_DYNAMIC_CHUNK");
+        return v == nullptr || v[0] == '\0' || v[0] != '0';
+    }();
+    if (dynamic_chunk_on && o.serve && !o.prefill_auto && !o.no_prefill_borrow && !multi_gpu && stages.empty() &&
+        d_res != nullptr && xcache.slots() > 0 && o.prefill_chunk > 0) {
+        const char* env_dmax = std::getenv("STRATA_PREFILL_DYNAMIC_MAX");
+        const int64_t dyn_max = std::min<int64_t>(
+            o.max_context,
+            (env_dmax != nullptr && std::atoll(env_dmax) >= 256) ? std::atoll(env_dmax) : (int64_t) 12288);
+        const char* env_lcap = std::getenv("STRATA_PREFILL_LEND_MAX_MIB");
+        const uint64_t lend_ram_cap_bytes = o.resident_cpu_experts
+            ? ((uint64_t) ((env_lcap != nullptr && std::atoll(env_lcap) > 0) ? std::atoll(env_lcap) : (int64_t) 2350) << 20)
+            : std::numeric_limits<uint64_t>::max();
+        if (dyn_max > o.prefill_chunk) {
+            const int64_t dyn_c = biggest_chunk(dyn_max, [&](int64_t t) -> bool {
+                const int64_t k = lend_slots(t);
+                if (k <= 0 || k + g_lend_keep > xcache.slots() || k * 100 > 85 * xcache.slots()) return false;
+                return bytes_from_slots(k) <= lend_ram_cap_bytes;
+            });
+            if (dyn_c > o.prefill_chunk) {
+                const int64_t dk = lend_slots(dyn_c);
+                std::fprintf(stderr, "strata serve: dynamic prefill chunk: %lld -> %lld tokens (%lld lendable slots, %.2f GiB; "
+                                     "STRATA_PREFILL_DYNAMIC_CHUNK=0 disables)\n",
+                             (long long) o.prefill_chunk, (long long) dyn_c, (long long) dk,
+                             (double) bytes_from_slots(dk) / 1073741824.0);
+                o.prefill_chunk = dyn_c;
+            }
+        }
+    }
     if (o.resident_cpu_experts) {
         int64_t lend_from = -1;
         if (o.prefill_chunk > 0 && !o.no_prefill_borrow && d_res != nullptr && xcache.slots() > 0) {
@@ -16428,10 +16471,14 @@ int main(int argc, char** argv) {
         // The changed entries go up by a kernel on each card's verifier stream, reading them from mapped memory: a
         // synchronous upload waits for the copy engine, which the tier's swaps of the round before still hold (~4 ms
         // on 33 swaps; measured +0.9 ms a chat round).  Too many changes, or no mapped memory: the whole table.
+        static const bool async_loan_return_on = [] {
+            const char* v = std::getenv("STRATA_ASYNC_LOAN_RETURN");
+            return v == nullptr || v[0] == '\0' || v[0] != '0';
+        }();
         constexpr size_t kResPatchCap = 16384;
         std::vector<int> res_devs{-1};
         for (auto& st : stages) res_devs.push_back(st->dev);
-        int32_t* res_pairs = (serial_windows && (drive.d.fetch_admit > 0 || drive.d.evict_sync))
+        int32_t* res_pairs = (serial_windows && (drive.d.fetch_admit > 0 || drive.d.evict_sync || async_loan_return_on))
                                  ? res_pairs_alloc(kResPatchCap, res_devs) : nullptr;
         auto res_sync = [&](bool check, std::string& e) -> bool {
             if (drive.d.res_dirty) {
@@ -16491,7 +16538,7 @@ int main(int argc, char** argv) {
                 if (pairs != nullptr) cudaFreeHost(pairs);
             }
         } pre_launch_off{ver, stages, drive.d, res_pairs};
-        if (serial_windows && (drive.d.fetch_admit > 0 || drive.d.evict_sync || res_checking)) {
+        if (serial_windows && (drive.d.fetch_admit > 0 || drive.d.evict_sync || res_checking || async_loan_return_on)) {
             ver.set_pre_launch([&](cudaStream_t, std::string& e) { return res_sync(res_checking, e); });
             for (auto& st : stages) st->ver.set_pre_launch([&](cudaStream_t, std::string& e) { return res_sync(false, e); });
             if (drive.d.evict_sync && adapt_evict_sync())
@@ -17223,10 +17270,264 @@ int main(int argc, char** argv) {
                 }
             }
         };
+        // P10 async expert-loan return (ported from basalt MIT; STRATA_ASYNC_LOAN_RETURN=0 disables):
+        // refills lent GPU expert slots in batches of 64 on a non-blocking stream while initial decode windows run.
+        struct AsyncLoanReturn {
+            strata::program::LoanReturnState state;
+            cudaStream_t stream = nullptr;
+            std::vector<cudaEvent_t> events;
+            std::thread worker;
+            std::atomic<size_t> recorded{0};
+            std::atomic<bool> done{false};
+            std::string copy_error;
+            cudaEvent_t tail = nullptr;
+            bool residency_pending = false;
+            size_t windows = 0;
+
+            ~AsyncLoanReturn() {
+                if (worker.joinable()) worker.join();
+                if (stream != nullptr) (void) cudaStreamSynchronize(stream);
+                for (cudaEvent_t ev : events)
+                    if (ev != nullptr) (void) cudaEventDestroy(ev);
+                if (stream != nullptr) (void) cudaStreamDestroy(stream);
+            }
+        } loan_ret;
+
+        struct AsyncLoanEvents {
+            AsyncLoanReturn& job;
+            std::string error;
+            bool copy_failed;
+
+            explicit AsyncLoanEvents(AsyncLoanReturn& j)
+                : job(j), copy_failed(j.done.load(std::memory_order_acquire) && !j.copy_error.empty()) {}
+
+            bool failed() const { return copy_failed || !error.empty(); }
+            void remember(cudaError_t status) {
+                if (status == cudaSuccess) return;
+                if (error.empty()) error = cudaGetErrorString(status);
+                (void) cudaGetLastError();
+            }
+            strata::program::LoanEvent query(size_t batch) {
+                using strata::program::LoanEvent;
+                if (batch >= job.recorded.load(std::memory_order_acquire)) return LoanEvent::Pending;
+                const cudaError_t status = cudaEventQuery(job.events[batch]);
+                if (status == cudaSuccess) {
+                    const size_t count = job.state.entries.size();
+                    if (strata::program::loan_return_batch_end(batch * strata::program::kLoanReturnBatch, count) == count)
+                        join();
+                    return LoanEvent::Landed;
+                }
+                if (status == cudaErrorNotReady) return LoanEvent::Pending;
+                remember(status);
+                return LoanEvent::Failed;
+            }
+            void join() {
+                if (!job.worker.joinable()) return;
+                job.worker.join();
+                copy_failed = !job.copy_error.empty();
+                if (!copy_failed || job.tail != nullptr) {
+                    const size_t rec = job.recorded.load(std::memory_order_relaxed);
+                    cudaEvent_t last = job.tail;
+                    if (last == nullptr && rec != 0) last = job.events[rec - 1];
+                    if (last == nullptr) return;
+                    const cudaError_t status = cudaEventSynchronize(last);
+                    if (status == cudaSuccess) return;
+                    remember(status);
+                }
+                remember(cudaStreamSynchronize(job.stream));
+            }
+        };
+
+        auto begin_async_loan_return = [&](PfPart& p) -> bool {
+            if (!async_loan_return_on || !serial_windows || g_deterministic || o.batch > 1 || o.no_pool ||
+                o.prefill_head_alias || o.vram_elastic || kvg.on || !stages.empty() || multi_gpu ||
+                peer.valid() || remote_caches || d_res == nullptr || p.cache != &xcache || p.lent.empty() ||
+                srcp != &src || !src.complement_ready() || ajob || !pending.empty() ||
+                loan_ret.state.active() || loan_ret.residency_pending)
+                return false;
+
+            std::vector<strata::program::LentEntry> entries, sync_entries;
+            entries.reserve(p.lent.size());
+            for (const auto& [expert, slot] : p.lent) {
+                const int64_t layer = expert / g.n_expert, id = expert % g.n_expert;
+                if (xcache.device_slot(slot) == nullptr || host_res[(size_t) expert] != strata::core::kNotResident)
+                    return false;
+                const uint8_t* blob = src.resident_blob(layer, id);
+                if (blob != nullptr && src.pinned(layer, id))
+                    entries.emplace_back(expert, slot);
+                else
+                    sync_entries.emplace_back(expert, slot);
+            }
+            if (entries.empty()) return false;
+            // Refill any small non-pinned remainder (e.g. experts rotated out of RAM by adaptive exchange) synchronously first.
+            if (!sync_entries.empty()) {
+                const strata::core::OnDevice on(0);
+                std::string se;
+                if (p.first_now >= 0 && !xcache.scrub_loan_boundary(p.first_now, se)) return false;
+                const auto& layout = strata::kernels::cpu::expert_layout();
+                for (const auto& [expert, slot] : sync_entries) {
+                    const uint8_t* b = srcp->blob_stable(expert / g.n_expert, expert % g.n_expert);
+                    const int64_t nb = (int64_t) layout.blob_bytes(expert / g.n_expert);
+                    if (b == nullptr || !xcache.fill_slot_queued(slot, b, se, nb)) return false;
+                    host_res[(size_t) expert] = slot;
+                }
+                if (!xcache.sync_queued(se)) return false;
+#if defined(_WIN32)
+                for (const auto& [expert, slot] : sync_entries)
+                    srcp->release(expert / g.n_expert, expert % g.n_expert);
+#endif
+                res_upload();
+                p.lent = entries;
+            }
+
+            strata::program::order_loan_return(entries, drive.d.usage, prof_rank);
+            std::vector<const uint8_t*> blobs;
+            blobs.reserve(entries.size());
+            for (const auto& [expert, slot] : entries) {
+                const int64_t layer = expert / g.n_expert, id = expert % g.n_expert;
+                const uint8_t* blob = src.resident_blob(layer, id);
+                if (blob == nullptr) return false;
+                blobs.push_back(blob);
+            }
+
+            const strata::core::OnDevice on(0);
+            if (loan_ret.stream == nullptr) {
+                if (cudaStreamCreateWithFlags(&loan_ret.stream, cudaStreamNonBlocking) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    return false;
+                }
+            }
+            if (sync_entries.empty() && p.first_now >= 0) {
+                std::string scrub_err;
+                if (!xcache.scrub_loan_boundary(p.first_now, scrub_err, loan_ret.stream)) {
+                    (void) cudaGetLastError();
+                    return false;
+                }
+            }
+            const size_t batches = (entries.size() + strata::program::kLoanReturnBatch - 1) / strata::program::kLoanReturnBatch;
+            loan_ret.events.reserve(batches);
+            while (loan_ret.events.size() < batches) {
+                cudaEvent_t ev = nullptr;
+                if (cudaEventCreateWithFlags(&ev, cudaEventDisableTiming | cudaEventBlockingSync) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    return false;
+                }
+                loan_ret.events.push_back(ev);
+            }
+            loan_ret.state.begin(std::move(entries), host_res.size());
+            loan_ret.recorded.store(0, std::memory_order_relaxed);
+            loan_ret.done.store(false, std::memory_order_relaxed);
+            loan_ret.copy_error.clear();
+            loan_ret.tail = nullptr;
+            loan_ret.windows = 0;
+            try {
+                loan_ret.worker = std::thread([&, blobs = std::move(blobs)] {
+                    strata::platform::name_this_thread("strata-loan-ret");
+                    strata::aux_cpus::pin_current_thread();
+                    if (const cudaError_t dev_err = cudaSetDevice(0); dev_err != cudaSuccess) {
+                        loan_ret.copy_error = cudaGetErrorString(dev_err);
+                        loan_ret.done.store(true, std::memory_order_release);
+                        return;
+                    }
+                    const auto& layout = strata::kernels::cpu::expert_layout();
+                    size_t batch = 0;
+                    for (size_t first = 0; first < loan_ret.state.entries.size();) {
+                        const size_t last = strata::program::loan_return_batch_end(first, loan_ret.state.entries.size());
+                        for (size_t i = first; i < last; ++i) {
+                            const auto& [expert, slot] = loan_ret.state.entries[i];
+                            if (!xcache.fill_slot(slot, blobs[i], loan_ret.stream, loan_ret.copy_error,
+                                                  (int64_t) layout.blob_bytes(expert / g.n_expert)))
+                                break;
+                        }
+                        if (!loan_ret.copy_error.empty()) break;
+                        const cudaEvent_t ev = loan_ret.events[batch];
+                        if (const cudaError_t rec = cudaEventRecord(ev, loan_ret.stream); rec != cudaSuccess) {
+                            loan_ret.copy_error = cudaGetErrorString(rec);
+                            break;
+                        }
+                        ++batch;
+                        loan_ret.recorded.store(batch, std::memory_order_release);
+                        if (const cudaError_t synced = cudaEventSynchronize(ev); synced != cudaSuccess) {
+                            loan_ret.copy_error = cudaGetErrorString(synced);
+                            loan_ret.done.store(true, std::memory_order_release);
+                            return;
+                        }
+                        first = last;
+                    }
+                    if (!loan_ret.copy_error.empty()) {
+                        (void) cudaGetLastError();
+                        const cudaEvent_t ev = loan_ret.events[batch];
+                        if (cudaEventRecord(ev, loan_ret.stream) == cudaSuccess) loan_ret.tail = ev;
+                        else (void) cudaGetLastError();
+                    }
+                    loan_ret.done.store(true, std::memory_order_release);
+                });
+            } catch (const std::system_error&) {
+                loan_ret.state.clear();
+                return false;
+            }
+            p.lent.clear();
+            p.lent_chunk = 0;
+            return true;
+        };
+
+        auto finish_async_loan_return = [&](bool wait, std::string& e) -> bool {
+            if (!loan_ret.state.active() && !loan_ret.residency_pending) return true;
+            const strata::core::OnDevice on(0);
+            cudaError_t upload_error = cudaSuccess;
+            auto upload = [&](size_t pub0, size_t pub1) -> bool {
+                // Non-blocking poll during decode uses res_patch on ver.stream to avoid copy-engine stalls;
+                // blocking drain (wait=true) or missing res_pairs uses full res_upload().
+                if (!wait && res_pairs != nullptr && pub1 > pub0) {
+                    for (size_t i = pub0; i < pub1; ++i)
+                        drive.d.res_dirty_idx.push_back(loan_ret.state.entries[i].first);
+                    drive.d.res_dirty = true;
+                    loan_ret.residency_pending = false;
+                    return true;
+                }
+                const cudaError_t status = res_upload();
+                loan_ret.residency_pending = status != cudaSuccess;
+                if (loan_ret.residency_pending) {
+                    if (upload_error == cudaSuccess) upload_error = status;
+                    (void) cudaGetLastError();
+                } else {
+                    drive.d.res_dirty = false;
+                    drive.d.res_dirty_idx.clear();
+                }
+                return !loan_ret.residency_pending;
+            };
+            if (!loan_ret.state.active()) {
+                if (upload(0, 0)) return true;
+            } else {
+                AsyncLoanEvents events(loan_ret);
+                const size_t total = loan_ret.state.entries.size();
+                if (const auto restored = loan_ret.state.finish(wait, events, host_res, upload)) {
+                    const std::string& copy_err = loan_ret.copy_error.empty() ? events.error : loan_ret.copy_error;
+                    if (!copy_err.empty() || upload_error != cudaSuccess) {
+                        std::fprintf(stderr, "strata serve: async loan return: %zu/%zu slots landed; copies: %s; residency: %s\n",
+                                     *restored, total, copy_err.empty() ? "ok" : copy_err.c_str(),
+                                     upload_error == cudaSuccess ? "ok" : cudaGetErrorString(upload_error));
+                    } else {
+                        std::fprintf(stderr, "strata serve: async loan return: restored %zu slots, %zu windows before full publication\n",
+                                     *restored, loan_ret.windows);
+                    }
+                    loan_ret.recorded.store(0, std::memory_order_relaxed);
+                    loan_ret.windows = 0;
+                    loan_ret.tail = nullptr;
+                    loan_ret.copy_error.clear();
+                }
+            }
+            if (!loan_ret.residency_pending) return true;
+            e = std::string("expert loan residency: ") + cudaGetErrorString(upload_error);
+            return false;
+        };
+
         // kvg_ensure's `quiesce` (and any caller about to give cache slots away): nothing runs on the device, the blocking
         // tier's swaps have landed AND the asynchronous round in flight is finished - a swap still copying could write a
         // slot the K/V is lent.  A failed refill is surfaced as ERR at the next tick (a_err).
         auto adapt_quiesce = [&] {
+            std::string lr_e;
+            (void) finish_async_loan_return(true, lr_e);
             cudaDeviceSynchronize();
             apply_pending(true);
             if (!adapt_tick(true)) {   // a failed round still has copies in flight: they land before any slot moves
@@ -22396,6 +22697,7 @@ int main(int argc, char** argv) {
             // STRATA_REFILL_SERIAL=1: stage after stage, as 0.1.30/0.1.31.
             static const bool refill_serial = std::getenv("STRATA_REFILL_SERIAL") != nullptr;
             auto refill = [&](std::string& e) -> bool {
+                if (!finish_async_loan_return(true, e)) return false;
                 const auto t_rf = Clock::now();
                 int64_t n_lent = 0, n_parts = 0;
                 for (PfPart& p : pf_parts)
@@ -22423,6 +22725,7 @@ int main(int argc, char** argv) {
             // participant's own cache, and marking only that participant's own layers
             int64_t seg_lend = 0;   // the loan the last lend left (the largest participant's chunk; 0: none)
             auto lend = [&](int64_t tokens, std::string& e, int64_t exact) -> bool {
+                if (!finish_async_loan_return(true, e)) return false;
                 seg_lend = 0;
                 if (pf_parts.empty()) return true;                     // its own buffers: nothing to lend
                 const auto t_ln = Clock::now();
@@ -23428,13 +23731,18 @@ int main(int argc, char** argv) {
                 if (mt < 2) return -1;
                 return std::max(a0, n - mt);
             };
-            for (const int64_t to : cuts) {
+            for (size_t ci = 0; ci < cuts.size(); ++ci) {
+                const int64_t to = cuts[ci];
                 if (to <= at) continue;
                 err.clear();
                 const bool win = windows_ok(at, to);
-                if (win && !refill(err)) {
-                    std::printf("ERR refilling a lent slot failed: %s\n", err.c_str());
-                    return 1;
+                if (win) {
+                    const bool win_async = !cancelled && !pipe && pf_parts.size() == 1 && !pf_parts[0].lent.empty() &&
+                                           begin_async_loan_return(pf_parts[0]);
+                    if (!win_async && !refill(err)) {
+                        std::printf("ERR refilling a lent slot failed: %s\n", err.c_str());
+                        return 1;
+                    }
                 }
                 // a read going on in a planned segment gets the loan it was read with (what is left would size
                 // another, and the loan decides which experts are read in place: bits)
@@ -23443,6 +23751,29 @@ int main(int argc, char** argv) {
                 if (!win && !lend(to - at, err, plan_lend)) {
                     std::printf("ERR lending the prompt path its slots failed: %s\n", err.c_str());
                     return 1;
+                }
+                // Cross-segment PLE carry: when another batched cut follows this one on single-GPU, prefetch its
+                // chunk-0 PLE rows on the SSD thread while this segment's last chunk executes layers 1..39.
+                if (!win && !multi_gpu && stages.empty() && ss.ple.ready()) {
+                    int64_t next_to = -1;
+                    for (size_t cj = ci + 1; cj < cuts.size(); ++cj) {
+                        if (cuts[cj] > to) { next_to = cuts[cj]; break; }
+                    }
+                    if (next_to > to && !windows_ok(to, next_to)) {
+                        const int64_t next_n = next_to - to;
+#if defined(STRATA_PREFILL_FUSED) && !defined(STRATA_PREFILL_MMQ)
+                        const bool eq_one = pf_parts.size() == 1 && stages.empty() && !multi_gpu && !peer.valid() &&
+                                            !o.prefill_head_alias && o.batch <= 1;
+                        const int64_t next_c = std::min(next_n, planned_chunk(next_n, o.prefill_chunk, pf_plan_chunk, eq_one));
+#else
+                        const int64_t next_c = std::min(next_n, planned_chunk(next_n, o.prefill_chunk, pf_plan_chunk));
+#endif
+                        const int32_t pv0 = to >= 2 ? (int32_t) ids[(size_t) (to - 2)] : -1;
+                        const int32_t pv1 = to >= 1 ? (int32_t) ids[(size_t) (to - 1)] : -1;
+                        sp.set_ple_next_segment(ids.data() + to, next_n, pv0, pv1, next_c);
+                    } else {
+                        sp.set_ple_next_segment(nullptr, 0, -1, -1, 0);
+                    }
                 }
                 if (win) merge_at = merge_from(at, to);   // (after the refill: the loans are back)
                 const int64_t read_to = merge_at >= 0 ? merge_at : to;   // (merge_at > at: the part's windows before it)
@@ -23502,7 +23833,10 @@ int main(int argc, char** argv) {
                     std::fprintf(stderr, "strata serve: message boundary checkpoint: %lld tokens, %lld tail\n",
                                  (long long) message_at, (long long) (turn_at - message_at));
             }
-            if (!refill(err)) {
+            sp.clear_ple_carry();
+            const bool async_loan_started = !cancelled && max_new > 0 && !pipe && pf_parts.size() == 1 &&
+                                            begin_async_loan_return(pf_parts[0]);
+            if (!async_loan_started && !refill(err)) {
                 std::printf("ERR refilling a lent slot failed: %s\n", err.c_str());
                 return 1;
             }
@@ -24734,8 +25068,12 @@ int main(int argc, char** argv) {
                 // #463: the previous adapt round's copies land first - with a non-blocking query, whether a swapped-in
                 // expert ran on the GPU or the CPU (they round differently) depended on the copy's timing
                 // (STRATA_ADAPT_NOWAIT=1: 0.1.37's non-blocking query, the A/B)
+                if (!finish_async_loan_return(false, err)) {
+                    std::printf("ERR %s\n", err.c_str());
+                    return 1;
+                }
                 const Clock::time_point taw0 = Clock::now();
-                const bool asw_skip = first_window || merged;   // the session's tier choice counts steady decode windows only
+                const bool asw_skip = first_window || merged || loan_ret.state.active();   // the session's tier choice counts steady decode windows only
                 double asw_wait_ms = 0;
                 if (adapt_nowait()) apply_pending(false);
                 else if (aov && (!pending.empty() || (peer.valid() && peer.has_pending())) && !aflipped) {
@@ -24766,7 +25104,7 @@ int main(int argc, char** argv) {
                     const char* e = std::getenv("STRATA_RAM_ADAPT");
                     return e != nullptr ? std::max(0, std::atoi(e)) : 0;
                 }();
-                if (ram_adapt_n > 0 && ram_adapt2.on && !first_window && !drive.d.usage.empty() && pending.empty() &&
+                if (ram_adapt_n > 0 && ram_adapt2.on && !first_window && !loan_ret.state.active() && !drive.d.usage.empty() && pending.empty() &&
                     (!ajob || astate == AState::Idle) && src.complement_ready() && !multi_gpu && !peer.valid() &&
                     !remote_opt && o.batch == 0) {
                     // 149-prefetch STRATA_RAM_ADAPT2=1: install the promotions whose reads have landed (window boundary:
@@ -24839,7 +25177,7 @@ int main(int argc, char** argv) {
                         if (src.ram_stage(x.layer, x.in, x.out)) ++staged_n;
                     }
                 } else
-                if (ram_adapt_n > 0 && !first_window && !drive.d.usage.empty() && pending.empty() &&
+                if (ram_adapt_n > 0 && !first_window && !loan_ret.state.active() && !drive.d.usage.empty() && pending.empty() &&
                     (!ajob || astate == AState::Idle) && src.complement_ready() && !multi_gpu && !peer.valid() &&
                     !remote_opt && o.batch == 0) {
                     // up to kRamAdaptPerLayer pairs a layer: the layer's most routed experts outside the copy against its least
@@ -24877,7 +25215,7 @@ int main(int argc, char** argv) {
                         if (file_left > 0) { --file_left; src.replace_resident(x.layer, x.in, x.out); }
                     }
                 }
-                if (!adapt_tick(false)) {   // --adapt-async: the round in flight moves on a step when it can
+                if (!loan_ret.state.active() && !adapt_tick(false)) {   // --adapt-async: the round in flight moves on a step when it can
                     std::printf("ERR an adaptive refill failed\n");
                     return 1;
                 }
@@ -25005,7 +25343,7 @@ int main(int argc, char** argv) {
                 std::thread adapt_thr;   // the adaptive tier beside the commit and the draft (as in generate)
                 bool adapt_ok = true;
                 // (--adapt-async 1: the asynchronous tier above instead, ticked before the window)
-                if (!drive.d.usage.empty() && !ajob && pending.empty() && ((rounds + 1) % o.adapt_iv(rounds)) == 0) {
+                if (!drive.d.usage.empty() && !ajob && !loan_ret.state.active() && pending.empty() && ((rounds + 1) % o.adapt_iv(rounds)) == 0) {
                     auto usnap = snapshot_usage();
                     adapt_thr = std::thread([&, u = std::move(usnap)] { strata::platform::name_this_thread("strata-adapt"); strata::aux_cpus::pin_current_thread(); adapt_ok = adapt(u); });
                 }
@@ -25069,6 +25407,7 @@ int main(int argc, char** argv) {
                 }
                 std::fflush(stdout);
                 ++rounds;
+                if (loan_ret.state.active()) ++loan_ret.windows;
                 if (drive.d.fs) drive.d.fs->completed.fetch_add(1, std::memory_order_release);
                 const Clock::time_point tw2 = Clock::now();
                 // coupled drafts with penalties: the next window's row-0 history (`consumed` holds this window's
