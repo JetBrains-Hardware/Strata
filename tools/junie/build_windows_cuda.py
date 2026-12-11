@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build and package Windows x64 CUDA runtime artifacts for junie-local.
+"""Build and package Windows CUDA runtime artifacts (x64 and ARM64) for junie-local.
 
 Supports both Inkling-2-Mini GGUF (`strata-inkling.exe`) and Qwen4-35B-A3B GGUF
 (`strata.exe` built with `-DSTRATA_GEOMETRY=q4_lite` + optional `strata-vision.exe`),
@@ -8,8 +8,8 @@ packaged alongside the standalone `server/` wrapper (`strata_server.py`, `serve/
 CPython 3.12 runtime with hash-locked server wheels in `python/`.
 
 Outputs in `--out` (default `<repo>/dist`):
-  - `strata-<build>-bin-win-cuda-<cuda>-x64.zip` (+ `.sha256`)
-  - `cudart-strata-bin-win-cuda-<cuda>-x64.zip` (+ `.sha256`, unless `--skip-cudart`)
+  - `strata-<build>-bin-win-cuda-<cuda>-<arch>.zip` (+ `.sha256`)
+  - `cudart-strata-bin-win-cuda-<cuda>-<arch>.zip` (+ `.sha256`, unless `--skip-cudart`)
 """
 from __future__ import annotations
 
@@ -52,15 +52,46 @@ import binary_deps  # noqa: E402
 import package_terminal  # noqa: E402
 
 DEFAULT_CUDA_VERSION = "13.5"
+DEFAULT_TARGET_ARCH = "x64"
+SUPPORTED_TARGET_ARCHS: tuple[str, ...] = ("x64", "arm64")
 DEFAULT_ARCHS = "75;80;86;89;120"
+DEFAULT_ARCHS_BY_TARGET: dict[str, str] = {
+    "x64": DEFAULT_ARCHS,
+    "arm64": "75;80;86;89;120;121",
+}
 DEFAULT_JOBS = 6
 QWEN4_GEOMETRY = "q4_lite"
 SHA256_CHUNK_BYTES = 1 << 20
 
-# Standalone CPython pin reused directly from `tools/packaging/package_terminal.py`.
+WIN_ARM64_TOOLCHAIN_REL: str = "engine/cmake/arm64-windows-msvc-cuda.cmake"
+PE_MACHINE_BY_ARCH: dict[str, int] = {
+    "x64": 0x8664,
+    "arm64": 0xAA64,
+}
+
+# Standalone CPython pins (x64 reused directly from `tools/packaging/package_terminal.py`;
+# arm64 from the same python-build-standalone 20261009 release SHA256SUMS).
 BUNDLED_PYTHON_VERSION: str = package_terminal.PYTHON_VERSION
-BUNDLED_PYTHON_PIN: dict[str, str] = dict(package_terminal.PYTHON_PINS["windows-x86_64"])
+_WIN_ARM64_PYTHON_FILE: str = (
+    f"cpython-{BUNDLED_PYTHON_VERSION}+{package_terminal.PBS_RELEASE}"
+    "-aarch64-pc-windows-msvc-install_only.tar.gz"
+)
+BUNDLED_PYTHON_PINS: dict[str, dict[str, str]] = {
+    "x64": dict(package_terminal.PYTHON_PINS["windows-x86_64"]),
+    "arm64": {
+        "file": _WIN_ARM64_PYTHON_FILE,
+        "sha256": "4da354e7366d4437fceea714eab1bbdca1eb17bba4491a3d20b9c6af94b44f68",
+        "python": "python/python.exe",
+        "archive": "zip",
+        "url": package_terminal.PBS_BASE + _WIN_ARM64_PYTHON_FILE.replace("+", "%2B"),
+    },
+}
+BUNDLED_PYTHON_PIN: dict[str, str] = dict(BUNDLED_PYTHON_PINS["x64"])
 PYTHON_LOCK_REL: str = "tools/packaging/locks/runtime-windows-x86_64-cp312.txt"
+PYTHON_LOCK_REL_BY_ARCH: dict[str, str] = {
+    "x64": PYTHON_LOCK_REL,
+    "arm64": "tools/junie/locks/runtime-windows-arm64-cp312.txt",
+}
 SERVER_PYTHON_PACKAGES: tuple[str, ...] = (
     "jinja2",
     "markupsafe",
@@ -143,6 +174,30 @@ class ArtifactInfo:
     sha256: str
     bytes: int
     members: tuple[str, ...]
+
+
+def parse_target_arch(text: str | None) -> str:
+    """Validate and normalize `--arch` (`x64` or `arm64`)."""
+    cleaned = str(text or DEFAULT_TARGET_ARCH).strip().lower()
+    aliases = {"amd64": "x64", "x86_64": "x64", "aarch64": "arm64"}
+    cleaned = aliases.get(cleaned, cleaned)
+    if cleaned not in SUPPORTED_TARGET_ARCHS:
+        raise BuildError(
+            f"Unsupported --arch {text!r}: expected one of {', '.join(SUPPORTED_TARGET_ARCHS)}"
+        )
+    return cleaned
+
+
+def _host_windows_arch(environ: Mapping[str, str] | None = None) -> str:
+    env = _normalize_win_env(environ)
+    raw = (env.get("PROCESSOR_ARCHITEW6432") or env.get("PROCESSOR_ARCHITECTURE") or "").strip().lower()
+    if raw in ("arm64", "aarch64"):
+        return "arm64"
+    return "x64"
+
+
+def _is_cross_compiling_windows(target_arch: str, environ: Mapping[str, str] | None = None) -> bool:
+    return parse_target_arch(target_arch) != _host_windows_arch(environ)
 
 
 def parse_cuda_version(text: str) -> tuple[str, int]:
@@ -405,15 +460,26 @@ def find_cuda(
     raise BuildError(" ".join(details))
 
 
-def find_vcvars64(
+def find_vcvars(
+    target_arch: str = DEFAULT_TARGET_ARCH,
     *,
     environ: Mapping[str, str] | None = None,
     runner: Callable[..., Any] = subprocess.run,
-) -> Path | None:
-    """Locate VS 2022 `vcvars64.bat` via `vswhere.exe`, with standard edition fallbacks."""
+) -> tuple[Path, str] | None:
+    """Locate VS 2022 `vcvars64.bat` (x64) or `vcvarsall.bat` + `amd64_arm64` (arm64)."""
+    arch = parse_target_arch(target_arch)
     env = _normalize_win_env(environ)
     pf86 = Path(env.get("PROGRAMFILES(X86)", r"C:\Program Files (x86)"))
     pf = Path(env.get("PROGRAMFILES", r"C:\Program Files"))
+
+    if arch == "x64":
+        component = "Microsoft.VisualStudio.Component.VC.Tools.x86.x64"
+        script_name = "vcvars64.bat"
+        script_arg = ""
+    else:
+        component = "Microsoft.VisualStudio.Component.VC.Tools.ARM64"
+        script_name = "vcvarsall.bat"
+        script_arg = "amd64_arm64"
 
     vswhere_candidates = (
         pf86 / "Microsoft Visual Studio" / "Installer" / "vswhere.exe",
@@ -428,7 +494,7 @@ def find_vcvars64(
                     str(vswhere),
                     "-products", "*",
                     "-latest",
-                    "-requires", "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+                    "-requires", component,
                     "-property", "installationPath",
                 ],
                 capture_output=True,
@@ -438,40 +504,79 @@ def find_vcvars64(
             )
             install_dir = (res.stdout or "").strip().splitlines()
             if res.returncode == 0 and install_dir:
-                bat = Path(install_dir[0].strip()) / "VC" / "Auxiliary" / "Build" / "vcvars64.bat"
+                bat = Path(install_dir[0].strip()) / "VC" / "Auxiliary" / "Build" / script_name
                 if bat.is_file():
-                    return bat
+                    return bat, script_arg
         except (OSError, subprocess.SubprocessError):
             pass
 
     for root in (pf, pf86):
         for edition in VS_EDITIONS:
-            bat = root / "Microsoft Visual Studio" / "2022" / edition / "VC" / "Auxiliary" / "Build" / "vcvars64.bat"
+            bat = root / "Microsoft Visual Studio" / "2022" / edition / "VC" / "Auxiliary" / "Build" / script_name
             if bat.is_file():
-                return bat
+                return bat, script_arg
     return None
+
+
+def find_vcvars64(
+    *,
+    environ: Mapping[str, str] | None = None,
+    runner: Callable[..., Any] = subprocess.run,
+) -> Path | None:
+    """Locate VS 2022 `vcvars64.bat` via `vswhere.exe`, with standard edition fallbacks."""
+    found = find_vcvars("x64", environ=environ, runner=runner)
+    return found[0] if found is not None else None
+
+
+def _cl_matches_target_arch(cl_path: str | None, env: Mapping[str, str], target_arch: str) -> bool:
+    if not cl_path:
+        return False
+    arch = parse_target_arch(target_arch)
+    if arch == "x64":
+        return True
+    tgt = env.get("VSCMD_ARG_TGT_ARCH", "").strip().lower()
+    if tgt == "arm64":
+        return True
+    norm_cl = cl_path.replace("\\", "/").lower()
+    return "/arm64/cl.exe" in norm_cl or norm_cl.endswith("/arm64/cl")
 
 
 def discover_msvc_env(
     *,
+    target_arch: str = DEFAULT_TARGET_ARCH,
     environ: Mapping[str, str] | None = None,
     runner: Callable[..., Any] = subprocess.run,
     which_fn: Callable[..., str | None] = shutil.which,
 ) -> dict[str, str]:
-    """Return a Windows build environment with x64 MSVC (`cl.exe`) on PATH."""
+    """Return a Windows build environment with MSVC (`cl.exe`) configured for `target_arch`."""
+    arch = parse_target_arch(target_arch)
     env = _normalize_win_env(environ)
-    if which_fn("cl", path=env.get("PATH")):
+    cl_on_path = which_fn("cl", path=env.get("PATH"))
+    if _cl_matches_target_arch(cl_on_path, env, arch):
         return env
 
-    bat = find_vcvars64(environ=env, runner=runner)
+    if arch == "x64":
+        bat = find_vcvars64(environ=env, runner=runner)
+        bat_arg = ""
+    else:
+        found = find_vcvars(arch, environ=env, runner=runner)
+        bat, bat_arg = found if found is not None else (None, "")
+
     if bat is None:
+        if arch == "arm64":
+            raise BuildError(
+                "ARM64 MSVC cross-compiler not found and Visual Studio 2022 vcvarsall.bat could not be located "
+                "via vswhere.exe or default VS 2022 paths. Install Visual Studio 2022 with the "
+                "'MSVC v143 - VS 2022 C++ ARM64/ARM64EC build tools' component."
+            )
         raise BuildError(
             "cl.exe not found and Visual Studio 2022 vcvars64.bat could not be located via vswhere.exe "
             "or default VS 2022 paths. Install Visual Studio 2022 with the C++ x64 build tools workload "
             "or run from an x64 Native Tools Command Prompt."
         )
 
-    cmd = f'cmd /d /s /c ""{bat}" >nul && set"'
+    call_part = f'"{bat}" {bat_arg}' if bat_arg else f'"{bat}"'
+    cmd = f'cmd /d /s /c "{call_part} >nul && set"'
     try:
         res = runner(cmd, capture_output=True, text=True, errors="replace", timeout=60)
     except (OSError, subprocess.SubprocessError) as exc:
@@ -503,6 +608,21 @@ def ccache_cmake_args(ccache_exe: str | None) -> list[str]:
     ]
 
 
+def _windows_cuda_flags(target_arch: str) -> str:
+    arch = parse_target_arch(target_arch)
+    if arch == "arm64":
+        return "-target-dir=arm64 -Xcompiler=/Zc:preprocessor"
+    return "-Xcompiler=/Zc:preprocessor"
+
+
+def _windows_toolchain_args(repo: Path, target_arch: str) -> list[str]:
+    arch = parse_target_arch(target_arch)
+    if arch == "arm64":
+        toolchain = (repo / WIN_ARM64_TOOLCHAIN_REL).as_posix()
+        return [f"-DCMAKE_TOOLCHAIN_FILE={toolchain}"]
+    return []
+
+
 def strata_configure_cmd(
     cmake: str,
     repo: Path,
@@ -510,6 +630,7 @@ def strata_configure_cmd(
     cuda: CudaToolkit,
     arch_spec: ArchSpec,
     *,
+    target_arch: str = DEFAULT_TARGET_ARCH,
     ccache_exe: str | None = None,
 ) -> list[str]:
     """Build the CMake configure command for `strata.exe` (Qwen4-35B-A3B `q4_lite` geometry)."""
@@ -523,6 +644,7 @@ def strata_configure_cmd(
         "-G", "Ninja",
         "-S", str(repo / "engine"),
         "-B", str(build_dir),
+        *_windows_toolchain_args(repo, target_arch),
         "-DCMAKE_BUILD_TYPE=Release",
         "-DSTRATA_ENABLE_CUDA=ON",
         "-DSTRATA_BUILD_TESTS=OFF",
@@ -532,7 +654,7 @@ def strata_configure_cmd(
         f"-DSTRATA_GEOMETRY={QWEN4_GEOMETRY}",
         "-DSTRATA_BUILD_INKLING=OFF",
         "-DSTRATA_BUILD_INKLING2=OFF",
-        "-DCMAKE_CUDA_FLAGS=-Xcompiler=/Zc:preprocessor",
+        f"-DCMAKE_CUDA_FLAGS={_windows_cuda_flags(target_arch)}",
         f"-DCMAKE_CUDA_ARCHITECTURES={arch_spec.cmake_archs}",
         f"-DCMAKE_CUDA_COMPILER={nvcc}",
         f"-DCUDAToolkit_ROOT={cu}",
@@ -548,6 +670,7 @@ def inkling_configure_cmd(
     cuda: CudaToolkit,
     arch_spec: ArchSpec,
     *,
+    target_arch: str = DEFAULT_TARGET_ARCH,
     ccache_exe: str | None = None,
 ) -> list[str]:
     """Build the CMake configure command for `strata-inkling.exe` (standalone `engine/src/inkling2/`)."""
@@ -558,10 +681,11 @@ def inkling_configure_cmd(
         "-G", "Ninja",
         "-S", str(repo / "engine" / "src" / "inkling2"),
         "-B", str(build_dir),
+        *_windows_toolchain_args(repo, target_arch),
         "-DCMAKE_BUILD_TYPE=Release",
         "-DSTRATA_ENABLE_CUDA=ON",
         "-DSTRATA_BUILD_TESTS=OFF",
-        "-DCMAKE_CUDA_FLAGS=-Xcompiler=/Zc:preprocessor",
+        f"-DCMAKE_CUDA_FLAGS={_windows_cuda_flags(target_arch)}",
         f"-DSTRATA_INK_CUDA_ARCHS={arch_spec.inkling_archs}",
         f"-DCMAKE_CUDA_ARCHITECTURES={arch_spec.cmake_archs}",
         f"-DCMAKE_CUDA_COMPILER={nvcc}",
@@ -577,6 +701,7 @@ def vision_configure_cmd(
     cuda: CudaToolkit,
     arch_spec: ArchSpec,
     *,
+    target_arch: str = DEFAULT_TARGET_ARCH,
     ccache_exe: str | None = None,
 ) -> list[str]:
     """Build the CMake configure command for `strata-vision.exe` (`terminal/tools/vision/`)."""
@@ -587,13 +712,14 @@ def vision_configure_cmd(
         "-G", "Ninja",
         "-S", str(repo / "terminal" / "tools" / "vision"),
         "-B", str(build_dir),
+        *_windows_toolchain_args(repo, target_arch),
         "-DCMAKE_BUILD_TYPE=Release",
         "-DSTRATA_VISION_CUDA=ON",
         "-DSTRATA_PORTABLE=ON",
         "-DCMAKE_C_COMPILER=cl",
         "-DCMAKE_CXX_COMPILER=cl",
         "-DCMAKE_CUDA_RUNTIME_LIBRARY=Shared",
-        "-DCMAKE_CUDA_FLAGS=-Xcompiler=/Zc:preprocessor",
+        f"-DCMAKE_CUDA_FLAGS={_windows_cuda_flags(target_arch)}",
         f"-DCMAKE_CUDA_ARCHITECTURES={arch_spec.vision_archs}",
         f"-DCMAKE_CUDA_COMPILER={nvcc}",
         f"-DCUDAToolkit_ROOT={cu}",
@@ -631,8 +757,9 @@ def required_cuda_dlls(cuda_major: int) -> tuple[str, ...]:
     )
 
 
-def is_pe_x64(path: Path) -> bool:
-    """Return True when `path` is a PE32+ x64 binary (COFF Machine 0x8664, Optional Header Magic 0x20B)."""
+def is_pe_arch(path: Path, target_arch: str = DEFAULT_TARGET_ARCH) -> bool:
+    """Return True when `path` is a PE32+ binary matching `target_arch` (x64=0x8664, arm64=0xAA64; Optional Magic 0x20B)."""
+    expected_machine = PE_MACHINE_BY_ARCH[parse_target_arch(target_arch)]
     try:
         with path.open("rb") as fh:
             dos = fh.read(0x40)
@@ -646,9 +773,14 @@ def is_pe_x64(path: Path) -> bool:
             machine = struct.unpack_from("<H", hdr, 4)[0]
             opt_size = struct.unpack_from("<H", hdr, 20)[0]
             opt_magic = struct.unpack_from("<H", hdr, 24)[0]
-            return machine == 0x8664 and opt_size >= 2 and opt_magic == 0x20B
+            return machine == expected_machine and opt_size >= 2 and opt_magic == 0x20B
     except (OSError, struct.error, ValueError):
         return False
+
+
+def is_pe_x64(path: Path) -> bool:
+    """Return True when `path` is a PE32+ x64 binary (COFF Machine 0x8664, Optional Header Magic 0x20B)."""
+    return is_pe_arch(path, "x64")
 
 
 def is_cuda_dll(name: str) -> bool:
@@ -681,13 +813,24 @@ def _find_file_case_insensitive(directory: Path, filename: str) -> Path | None:
     return None
 
 
-def collect_cuda_dlls(cuda_root: Path, cuda_major: int, cudart_stage: Path) -> list[str]:
-    """Copy the 3 PE x64 CUDA runtime DLLs from `<cuda>/bin/x64` or `<cuda>/bin` into `cudart_stage`."""
+def collect_cuda_dlls(
+    cuda_root: Path,
+    cuda_major: int,
+    cudart_stage: Path,
+    *,
+    target_arch: str = DEFAULT_TARGET_ARCH,
+) -> list[str]:
+    """Copy the 3 PE32+ CUDA runtime DLLs for `target_arch` into `cudart_stage`."""
+    arch = parse_target_arch(target_arch)
+    expected_machine = PE_MACHINE_BY_ARCH[arch]
     cudart_stage.mkdir(parents=True, exist_ok=True)
-    search_dirs = [cuda_root / "bin" / "x64", cuda_root / "bin"]
+    if arch == "arm64":
+        search_dirs = [cuda_root / "bin" / "arm64", cuda_root / "bin"]
+    else:
+        search_dirs = [cuda_root / "bin" / "x64", cuda_root / "bin"]
     collected: list[str] = []
     missing: list[str] = []
-    non_x64: list[str] = []
+    wrong_arch: list[str] = []
 
     for dll in required_cuda_dlls(cuda_major):
         hit: Path | None = None
@@ -696,25 +839,26 @@ def collect_cuda_dlls(cuda_root: Path, cuda_major: int, cudart_stage: Path) -> l
             cand = _find_file_case_insensitive(d, dll)
             if cand is None:
                 continue
-            if is_pe_x64(cand):
+            if is_pe_arch(cand, arch):
                 hit = cand
                 break
             bad_arch_hit = cand
         if hit is None:
             if bad_arch_hit is not None:
-                non_x64.append(str(bad_arch_hit))
+                wrong_arch.append(str(bad_arch_hit))
             else:
                 missing.append(dll)
             continue
         dst = cudart_stage / hit.name
         shutil.copy2(hit, dst)
-        if not is_pe_x64(dst):
-            raise BuildError(f"Staged CUDA runtime DLL is not PE x64: {dst}")
+        if not is_pe_arch(dst, arch):
+            raise BuildError(f"Staged CUDA runtime DLL is not PE {arch}: {dst}")
         collected.append(hit.name)
 
-    if non_x64:
+    if wrong_arch:
         raise BuildError(
-            "Found non-x64 CUDA runtime DLL(s) (expected PE32+ x64 0x8664/0x20B): " + ", ".join(non_x64)
+            f"Found non-{arch} CUDA runtime DLL(s) (expected PE32+ {arch} 0x{expected_machine:04X}/0x20B): "
+            + ", ".join(wrong_arch)
         )
     if missing:
         searched = ", ".join(str(d) for d in search_dirs)
@@ -734,15 +878,16 @@ def _is_under(path: Path, parent: Path | None) -> bool:
         return False
 
 
-def _add_redist_x64_dirs(redist_root: Path, out: list[Path]) -> None:
-    x64 = redist_root / "x64"
-    if not x64.is_dir():
+def _add_redist_arch_dirs(redist_root: Path, target_arch: str, out: list[Path]) -> None:
+    arch = parse_target_arch(target_arch)
+    arch_dir = redist_root / arch
+    if not arch_dir.is_dir():
         return
     # Prefer CRT and OpenMP redistributable folders, excluding debug/onecore/spectre/uwp trees.
     preferred: list[Path] = []
     other: list[Path] = []
     try:
-        children = sorted(p for p in x64.iterdir() if p.is_dir())
+        children = sorted(p for p in arch_dir.iterdir() if p.is_dir())
     except OSError:
         return
     for child in children:
@@ -757,14 +902,20 @@ def _add_redist_x64_dirs(redist_root: Path, out: list[Path]) -> None:
     out.extend(other)
 
 
-def vc_redist_search_dirs(env: Mapping[str, str], cuda_root: Path | None = None) -> list[Path]:
-    """Return ordered directories to search for x64 MSVC/OpenMP redistributable DLLs (excluding CUDA dirs)."""
+def vc_redist_search_dirs(
+    env: Mapping[str, str],
+    cuda_root: Path | None = None,
+    *,
+    target_arch: str = DEFAULT_TARGET_ARCH,
+) -> list[Path]:
+    """Return ordered directories to search for MSVC/OpenMP redistributable DLLs for `target_arch` (excluding CUDA dirs)."""
+    arch = parse_target_arch(target_arch)
     norm_env = _normalize_win_env(env)
     candidates: list[Path] = []
 
     vc_redist = norm_env.get("VCTOOLSREDISTDIR", "").strip()
     if vc_redist:
-        _add_redist_x64_dirs(Path(vc_redist), candidates)
+        _add_redist_arch_dirs(Path(vc_redist), arch, candidates)
 
     vc_install = norm_env.get("VCINSTALLDIR", "").strip()
     if vc_install:
@@ -772,7 +923,7 @@ def vc_redist_search_dirs(env: Mapping[str, str], cuda_root: Path | None = None)
         if msvc_redist_parent.is_dir():
             versions = sorted((p for p in msvc_redist_parent.iterdir() if p.is_dir()), reverse=True)
             for ver_dir in versions:
-                _add_redist_x64_dirs(ver_dir, candidates)
+                _add_redist_arch_dirs(ver_dir, arch, candidates)
 
     for raw in norm_env.get("PATH", "").split(os.pathsep):
         raw = raw.strip()
@@ -782,11 +933,13 @@ def vc_redist_search_dirs(env: Mapping[str, str], cuda_root: Path | None = None)
         if p.is_dir() and not _is_under(p, cuda_root):
             candidates.append(p)
 
-    sys_root = norm_env.get("SYSTEMROOT", "").strip()
-    if sys_root:
-        sys32 = Path(sys_root) / "System32"
-        if sys32.is_dir():
-            candidates.append(sys32)
+    # Only fall back to host System32 when building natively for the host architecture.
+    if not _is_cross_compiling_windows(arch, norm_env):
+        sys_root = norm_env.get("SYSTEMROOT", "").strip()
+        if sys_root:
+            sys32 = Path(sys_root) / "System32"
+            if sys32.is_dir():
+                candidates.append(sys32)
 
     deduped: list[Path] = []
     seen: set[str] = set()
@@ -806,13 +959,16 @@ def bundle_vc_redist_dlls(
     strata_stage: Path,
     cudart_stage: Path,
     search_dirs: Sequence[Path],
+    *,
+    target_arch: str = DEFAULT_TARGET_ARCH,
 ) -> list[str]:
-    """Detect release PE x64 non-CUDA MSVC/OpenMP DLLs imported by `strata_stage` or `cudart_stage`
-    and copy them into `strata_stage`.
+    """Detect release PE non-CUDA MSVC/OpenMP DLLs matching `target_arch` imported by `strata_stage`
+    or `cudart_stage` and copy them into `strata_stage`.
 
-    CUDA DLLs are never copied into `strata_stage`. Debug `*d.dll` and non-x64 DLLs are rejected/skipped.
+    CUDA DLLs are never copied into `strata_stage`. Debug `*d.dll` and wrong-arch DLLs are rejected/skipped.
     Unknown non-VC DLLs are left uncovered so `audit_combined_dlls()` fails the build cleanly.
     """
+    arch = parse_target_arch(target_arch)
     cudart_names = {p.name.lower() for p in cudart_stage.iterdir() if p.is_file()} if cudart_stage.is_dir() else set()
     bundled: list[str] = []
 
@@ -836,7 +992,7 @@ def bundle_vc_redist_dlls(
             hit: Path | None = None
             for d in search_dirs:
                 cand = _find_file_case_insensitive(d, dll)
-                if cand is not None and is_pe_x64(cand):
+                if cand is not None and is_pe_arch(cand, arch):
                     hit = cand
                     break
             if hit is None:
@@ -1071,10 +1227,18 @@ def install_server_wheels(
     filtered_lock_path: Path,
     pip_cache: Path,
     *,
+    target_arch: str = DEFAULT_TARGET_ARCH,
+    host_python: str | Path | None = None,
     runner: Callable[..., Any] = subprocess.run,
     base_env: Mapping[str, str] | None = None,
 ) -> None:
-    """Install hash-locked server wheels into `bundled_py` using isolated environment and local pip cache."""
+    """Install hash-locked server wheels into `bundled_py` using isolated environment and local pip cache.
+
+    When cross-compiling for Windows ARM64 on an x64 host, invokes the host Python's pip with
+    `--platform win_arm64 --python-version <X.Y> --implementation cp --abi cp<XY> --target <site-packages>`
+    since the bundled ARM64 `python.exe` cannot execute on an x64 host.
+    """
+    arch = parse_target_arch(target_arch)
     pip_cache.mkdir(parents=True, exist_ok=True)
     src_env = os.environ if base_env is None else base_env
     scrub_vars = {
@@ -1096,16 +1260,38 @@ def install_server_wheels(
     env["PIP_NO_INPUT"] = "1"
     env["PIP_CONFIG_FILE"] = os.devnull
 
-    cmd = [
-        str(bundled_py),
-        "-m", "pip", "install",
-        "--require-hashes",
-        "--no-deps",
-        "--only-binary=:all:",
-        "--no-warn-script-location",
-        "--cache-dir", str(pip_cache),
-        "-r", str(filtered_lock_path),
-    ]
+    if arch == "arm64" and _is_cross_compiling_windows(arch, src_env):
+        py_xy = BUNDLED_PYTHON_VERSION.rsplit(".", 1)[0]
+        abi = f"cp{py_xy.replace('.', '')}"
+        site_packages = bundled_py.parent / "Lib" / "site-packages"
+        site_packages.mkdir(parents=True, exist_ok=True)
+        installer_py = str(host_python) if host_python is not None else sys.executable
+        cmd = [
+            installer_py,
+            "-m", "pip", "install",
+            "--platform", "win_arm64",
+            "--python-version", py_xy,
+            "--implementation", "cp",
+            "--abi", abi,
+            "--require-hashes",
+            "--no-deps",
+            "--only-binary=:all:",
+            "--no-warn-script-location",
+            "--cache-dir", str(pip_cache),
+            "--target", str(site_packages),
+            "-r", str(filtered_lock_path),
+        ]
+    else:
+        cmd = [
+            str(bundled_py),
+            "-m", "pip", "install",
+            "--require-hashes",
+            "--no-deps",
+            "--only-binary=:all:",
+            "--no-warn-script-location",
+            "--cache-dir", str(pip_cache),
+            "-r", str(filtered_lock_path),
+        ]
     print("+ " + subprocess.list2cmdline(cmd), flush=True)
     try:
         res = runner(cmd, env=env)
@@ -1125,24 +1311,42 @@ def write_python_sitecustomize(python_dir: Path) -> Path:
     return path
 
 
-def verify_pe_x64_tree(root: Path, *, label: str = "python") -> None:
-    """Verify every `.exe`, `.dll`, and `.pyd` under `root` is PE32+ x64 (0x8664 / 0x20B)."""
-    non_x64: list[str] = []
+def verify_pe_arch_tree(
+    root: Path,
+    *,
+    target_arch: str = DEFAULT_TARGET_ARCH,
+    label: str = "python",
+) -> None:
+    """Verify every `.exe`, `.dll`, and `.pyd` under `root` is PE32+ matching `target_arch`."""
+    arch = parse_target_arch(target_arch)
+    expected_machine = PE_MACHINE_BY_ARCH[arch]
+    wrong_arch: list[str] = []
     for entry in sorted(root.rglob("*")):
         if not entry.is_file() or entry.is_symlink():
             continue
         if entry.suffix.lower() not in PE_BINARY_SUFFIXES:
             continue
-        if not is_pe_x64(entry):
-            non_x64.append(f"{label}/{entry.relative_to(root).as_posix()}")
-    if non_x64:
+        if not is_pe_arch(entry, arch):
+            wrong_arch.append(f"{label}/{entry.relative_to(root).as_posix()}")
+    if wrong_arch:
         raise BuildError(
-            "Found non-x64 PE binary (expected PE32+ x64 0x8664/0x20B): " + ", ".join(non_x64)
+            f"Found non-{arch} PE binary (expected PE32+ {arch} 0x{expected_machine:04X}/0x20B): "
+            + ", ".join(wrong_arch)
         )
 
 
-def prune_bundled_python(python_dir: Path) -> list[str]:
-    """Strip non-runtime and non-x64-stub files from `python_dir` and verify all remaining PEs are x64."""
+def verify_pe_x64_tree(root: Path, *, label: str = "python") -> None:
+    """Verify every `.exe`, `.dll`, and `.pyd` under `root` is PE32+ x64 (0x8664 / 0x20B)."""
+    verify_pe_arch_tree(root, target_arch="x64", label=label)
+
+
+def prune_bundled_python(
+    python_dir: Path,
+    *,
+    target_arch: str = DEFAULT_TARGET_ARCH,
+) -> list[str]:
+    """Strip non-runtime and wrong-arch stub files from `python_dir` and verify all remaining PEs match `target_arch`."""
+    arch = parse_target_arch(target_arch)
     if not python_dir.is_dir():
         raise BuildError(f"Bundled python directory does not exist: {python_dir}")
 
@@ -1156,6 +1360,10 @@ def prune_bundled_python(python_dir: Path) -> list[str]:
             shutil.rmtree(path)
         else:
             path.unlink()
+
+    # Upstream CPython ARM64 distributions include an x64-only vcruntime140_1.dll.
+    if arch == "arm64":
+        _remove(python_dir / "vcruntime140_1.dll")
 
     # Non-runtime directories & stub-bearing stdlib modules
     for rel in (
@@ -1197,7 +1405,7 @@ def prune_bundled_python(python_dir: Path) -> list[str]:
         if file_path.is_file() and file_path.suffix.lower() == ".pdb":
             _remove(file_path)
 
-    verify_pe_x64_tree(python_dir, label="python")
+    verify_pe_arch_tree(python_dir, target_arch=arch, label="python")
     return sorted(pruned)
 
 
@@ -1207,6 +1415,7 @@ def stage_bundled_python(
     python_cache_dir: Path,
     lock_tmp_dir: Path,
     *,
+    target_arch: str = DEFAULT_TARGET_ARCH,
     pin: Mapping[str, str] | None = None,
     packages: Sequence[str] = SERVER_PYTHON_PACKAGES,
     runner: Callable[..., Any] = subprocess.run,
@@ -1214,11 +1423,17 @@ def stage_bundled_python(
     base_env: Mapping[str, str] | None = None,
 ) -> tuple[Path, list[str], list[str]]:
     """Fetch, extract, install hash-locked server wheels, write sitecustomize, and prune `<strata_stage>/python/`."""
-    lock_path = repo / PYTHON_LOCK_REL
+    arch = parse_target_arch(target_arch)
+    lock_path = repo / (PYTHON_LOCK_REL if arch == "x64" else PYTHON_LOCK_REL_BY_ARCH[arch])
     filtered_lock_text = filter_requirements_lock(lock_path, packages)
     pkg_specs = parse_lock_package_specs(filtered_lock_text)
 
-    archive = fetch_standalone_python(python_cache_dir, pin=pin, urlopen_fn=urlopen_fn)
+    effective_pin = (
+        (BUNDLED_PYTHON_PIN if arch == "x64" else BUNDLED_PYTHON_PINS[arch])
+        if pin is None
+        else pin
+    )
+    archive = fetch_standalone_python(python_cache_dir, pin=effective_pin, urlopen_fn=urlopen_fn)
     bundled_py = extract_standalone_python(archive, strata_stage)
 
     filtered_lock_file = lock_tmp_dir / "server-requirements-lock.txt"
@@ -1228,22 +1443,30 @@ def stage_bundled_python(
         bundled_py,
         filtered_lock_file,
         python_cache_dir / "pip",
+        target_arch=arch,
         runner=runner,
         base_env=base_env,
     )
     write_python_sitecustomize(strata_stage / "python")
-    pruned = prune_bundled_python(strata_stage / "python")
+    pruned = prune_bundled_python(strata_stage / "python", target_arch=arch)
     print(
-        f"[python] staged CPython {BUNDLED_PYTHON_VERSION} with {len(pkg_specs)} wheel(s) "
+        f"[python] staged CPython {BUNDLED_PYTHON_VERSION} ({arch}) with {len(pkg_specs)} wheel(s) "
         f"(pruned {len(pruned)} non-runtime path(s))",
         flush=True,
     )
     return bundled_py, pkg_specs, pruned
 
 
-def audit_combined_dlls(strata_stage: Path, cudart_stage: Path) -> None:
+def audit_combined_dlls(
+    strata_stage: Path,
+    cudart_stage: Path,
+    *,
+    target_arch: str = DEFAULT_TARGET_ARCH,
+) -> None:
     """Verify Strata staging carries zero CUDA DLLs, every staged PE binary (`.exe`/`.dll`/`.pyd`,
-    including `python/`) is PE32+ x64, and combined imports have zero uncovered DLLs."""
+    including `python/`) matches `target_arch`, and combined imports have zero uncovered DLLs."""
+    arch = parse_target_arch(target_arch)
+    expected_machine = PE_MACHINE_BY_ARCH[arch]
     leaked_cuda = sorted(
         p.relative_to(strata_stage).as_posix()
         for p in strata_stage.rglob("*")
@@ -1254,7 +1477,7 @@ def audit_combined_dlls(strata_stage: Path, cudart_stage: Path) -> None:
             "CUDA runtime DLL(s) must not be bundled into the Strata runtime archive: " + ", ".join(leaked_cuda)
         )
 
-    non_x64: list[str] = []
+    wrong_arch: list[str] = []
     for label, src_dir in (("strata", strata_stage), ("cudart", cudart_stage)):
         if not src_dir.is_dir():
             continue
@@ -1263,12 +1486,13 @@ def audit_combined_dlls(strata_stage: Path, cudart_stage: Path) -> None:
                 continue
             if entry.suffix.lower() not in PE_BINARY_SUFFIXES:
                 continue
-            if not is_pe_x64(entry):
-                non_x64.append(f"{label}/{entry.relative_to(src_dir).as_posix()}")
+            if not is_pe_arch(entry, arch):
+                wrong_arch.append(f"{label}/{entry.relative_to(src_dir).as_posix()}")
 
-    if non_x64:
+    if wrong_arch:
         raise BuildError(
-            "DLL audit failed: staged binary/DLL/PYD is not PE32+ x64 (0x8664/0x20B): " + ", ".join(non_x64)
+            f"DLL audit failed: staged binary/DLL/PYD is not PE32+ {arch} (0x{expected_machine:04X}/0x20B): "
+            + ", ".join(wrong_arch)
         )
 
     uncovered_pairs: list[tuple[str, str]] = []
@@ -1415,10 +1639,12 @@ def write_build_info(
     binaries: Sequence[str],
     bundled_dlls: Sequence[str],
     cudart_dlls: Sequence[str],
+    target_arch: str = DEFAULT_TARGET_ARCH,
     bundled_python: str | None = None,
     bundled_python_packages: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Write `build-info.json` compatible with `tools/junie/strata_server.py`."""
+    arch = parse_target_arch(target_arch)
     payload: dict[str, Any] = {
         "schema_version": 1,
         "version": build_id,
@@ -1426,7 +1652,8 @@ def write_build_info(
         "engine_version": engine_version,
         "inkling_version": inkling_version,
         "backend": "cuda",
-        "platform": "win-x64",
+        "platform": f"win-{arch}",
+        "arch": arch,
         "cuda_version": cuda_version,
         "cuda_archs": arch_spec.cmake_archs,
         "archs": "native" if arch_spec.is_native else list(arch_spec.numbers),
@@ -1632,12 +1859,21 @@ def _default_jobs(environ: Mapping[str, str] | None = None) -> int:
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         prog="build_windows_cuda.py",
-        description="Build and package Windows x64 CUDA runtime artifacts for junie-local (Inkling-2-Mini + Qwen4-35B-A3B).",
+        description="Build and package Windows CUDA runtime artifacts (x64 and ARM64) for junie-local (Inkling-2-Mini + Qwen4-35B-A3B).",
+    )
+    ap.add_argument(
+        "--arch",
+        default=DEFAULT_TARGET_ARCH,
+        choices=SUPPORTED_TARGET_ARCHS,
+        help=f"Target Windows CPU architecture: x64 or arm64 (default: {DEFAULT_TARGET_ARCH}).",
     )
     ap.add_argument(
         "--archs",
-        default=DEFAULT_ARCHS,
-        help=f"CUDA architectures: SM list or 'native' (default: {DEFAULT_ARCHS!r}).",
+        default=None,
+        help=(
+            f"CUDA architectures: SM list or 'native' "
+            f"(default: {DEFAULT_ARCHS_BY_TARGET['x64']!r} for x64, {DEFAULT_ARCHS_BY_TARGET['arm64']!r} for arm64)."
+        ),
     )
     ap.add_argument(
         "--cuda",
@@ -1712,9 +1948,11 @@ def run_build(
     which_fn: Callable[..., str | None] = shutil.which,
     urlopen_fn: Callable[..., Any] | None = None,
 ) -> dict[str, Any]:
-    """Execute (or dry-run) the Windows x64 CUDA build and packaging workflow."""
+    """Execute (or dry-run) the Windows CUDA build and packaging workflow (x64 or arm64)."""
+    target_arch = parse_target_arch(getattr(args, "arch", DEFAULT_TARGET_ARCH))
     cuda_version, cuda_major = parse_cuda_version(args.cuda)
-    arch_spec = parse_archs(args.archs)
+    archs_raw = args.archs if args.archs is not None else DEFAULT_ARCHS_BY_TARGET[target_arch]
+    arch_spec = parse_archs(archs_raw)
     if arch_spec.is_native:
         arch_spec = resolve_native_archs(runner=runner, which_fn=which_fn, env=environ)
     jobs = args.jobs if args.jobs is not None else _default_jobs(environ)
@@ -1729,7 +1967,12 @@ def run_build(
     engine_version = read_cmake_version(repo / "engine" / "CMakeLists.txt")
     inkling_version = read_cmake_version(repo / "engine" / "src" / "inkling2" / "CMakeLists.txt")
 
-    build_root = (args.build_dir or (repo / "build" / f"junie-win-cuda-{cuda_version}")).resolve()
+    default_build_name = (
+        f"junie-win-cuda-{cuda_version}"
+        if target_arch == "x64"
+        else f"junie-win-cuda-{cuda_version}-{target_arch}"
+    )
+    build_root = (args.build_dir or (repo / "build" / default_build_name)).resolve()
     out_dir = (args.out or (repo / "dist")).resolve()
     python_cache_dir = (args.python_cache_dir or (build_root / "python-cache")).resolve()
 
@@ -1737,8 +1980,8 @@ def run_build(
     inkling_build = build_root / "inkling"
     vision_build = build_root / "vision"
 
-    strata_zip = out_dir / f"strata-{build_id}-bin-win-cuda-{cuda_version}-x64.zip"
-    cudart_zip = out_dir / f"cudart-strata-bin-win-cuda-{cuda_version}-x64.zip"
+    strata_zip = out_dir / f"strata-{build_id}-bin-win-cuda-{cuda_version}-{target_arch}.zip"
+    cudart_zip = out_dir / f"cudart-strata-bin-win-cuda-{cuda_version}-{target_arch}.zip"
 
     # Discover toolchains (best-effort placeholders allowed in --dry-run when not installed).
     dry_notes: list[str] = []
@@ -1755,7 +1998,7 @@ def run_build(
                 nvcc=placeholder_root / "bin" / "nvcc.exe",
             )
         try:
-            env = discover_msvc_env(environ=environ, runner=runner, which_fn=which_fn)
+            env = discover_msvc_env(target_arch=target_arch, environ=environ, runner=runner, which_fn=which_fn)
         except BuildError as exc:
             dry_notes.append(str(exc))
             env = _normalize_win_env(environ)
@@ -1765,11 +2008,12 @@ def run_build(
             ccache_exe = which_fn("ccache", path=env.get("PATH")) or "ccache"
     else:
         if os.name != "nt":
-            raise BuildError("build_windows_cuda.py builds Windows x64 CUDA binaries and must run on Windows (use --dry-run elsewhere).")
+            raise BuildError(f"build_windows_cuda.py builds Windows {target_arch} CUDA binaries and must run on Windows (use --dry-run elsewhere).")
         cuda = find_cuda(cuda_version, environ=environ, runner=runner)
-        env = discover_msvc_env(environ=environ, runner=runner, which_fn=which_fn)
+        env = discover_msvc_env(target_arch=target_arch, environ=environ, runner=runner, which_fn=which_fn)
         env["CUDA_PATH"] = str(cuda.root)
-        cuda_bins = [str(d) for d in (cuda.root / "bin" / "x64", cuda.root / "bin") if d.is_dir()]
+        cuda_bin_sub = cuda.root / "bin" / target_arch
+        cuda_bins = [str(d) for d in (cuda_bin_sub, cuda.root / "bin") if d.is_dir()]
         env["PATH"] = os.pathsep.join(cuda_bins + ([env["PATH"]] if env.get("PATH") else []))
 
         cmake_exe = which_fn("cmake", path=env.get("PATH"))
@@ -1786,26 +2030,34 @@ def run_build(
     apply_nvcc_threads_env(env, nvcc_threads)
 
     commands: dict[str, list[str]] = {
-        "strata_configure": strata_configure_cmd(cmake_exe, repo, strata_build, cuda, arch_spec, ccache_exe=ccache_exe),
+        "strata_configure": strata_configure_cmd(
+            cmake_exe, repo, strata_build, cuda, arch_spec, target_arch=target_arch, ccache_exe=ccache_exe
+        ),
         "strata_build": build_target_cmd(cmake_exe, strata_build, "strata", jobs),
-        "inkling_configure": inkling_configure_cmd(cmake_exe, repo, inkling_build, cuda, arch_spec, ccache_exe=ccache_exe),
+        "inkling_configure": inkling_configure_cmd(
+            cmake_exe, repo, inkling_build, cuda, arch_spec, target_arch=target_arch, ccache_exe=ccache_exe
+        ),
         "inkling_build": build_target_cmd(cmake_exe, inkling_build, "strata-inkling", jobs),
     }
     if not args.skip_vision:
-        commands["vision_configure"] = vision_configure_cmd(cmake_exe, repo, vision_build, cuda, arch_spec, ccache_exe=ccache_exe)
+        commands["vision_configure"] = vision_configure_cmd(
+            cmake_exe, repo, vision_build, cuda, arch_spec, target_arch=target_arch, ccache_exe=ccache_exe
+        )
         commands["vision_build"] = build_target_cmd(cmake_exe, vision_build, "strata-vision", jobs)
 
     planned_binaries = ["strata.exe", "strata-inkling.exe"] + ([] if args.skip_vision else ["strata-vision.exe"])
     planned_cudart_dlls = list(required_cuda_dlls(cuda_major))
     planned_python: str | None = None if args.skip_python else BUNDLED_PYTHON_VERSION
+    python_pin = BUNDLED_PYTHON_PIN if target_arch == "x64" else BUNDLED_PYTHON_PINS[target_arch]
+    python_lock_rel = PYTHON_LOCK_REL if target_arch == "x64" else PYTHON_LOCK_REL_BY_ARCH[target_arch]
     planned_python_packages: list[str] = (
         []
         if args.skip_python
-        else parse_lock_package_specs(filter_requirements_lock(repo / PYTHON_LOCK_REL, SERVER_PYTHON_PACKAGES))
+        else parse_lock_package_specs(filter_requirements_lock(repo / python_lock_rel, SERVER_PYTHON_PACKAGES))
     )
 
     if args.dry_run:
-        print(f"[dry-run] build_id={build_id} git_sha={git_sha} engine={engine_version} inkling={inkling_version}")
+        print(f"[dry-run] platform=win-{target_arch} build_id={build_id} git_sha={git_sha} engine={engine_version} inkling={inkling_version}")
         nvcc_thr_str = f" nvcc_threads={nvcc_threads}" if nvcc_threads is not None else ""
         print(f"[dry-run] cuda={cuda.version} ({cuda.root}) archs={arch_spec.cmake_archs} jobs={jobs}{nvcc_thr_str}")
         print(f"[dry-run] build_dir={build_root}")
@@ -1815,7 +2067,7 @@ def run_build(
         else:
             print(
                 f"[dry-run] python={BUNDLED_PYTHON_VERSION} "
-                f"({BUNDLED_PYTHON_PIN['file']}, sha256={BUNDLED_PYTHON_PIN['sha256']})"
+                f"({python_pin['file']}, sha256={python_pin['sha256']})"
             )
             print(f"[dry-run] python_cache_dir={python_cache_dir}")
             print(f"[dry-run] python_packages={', '.join(planned_python_packages)}")
@@ -1829,6 +2081,8 @@ def run_build(
         summary: dict[str, Any] = {
             "schema_version": 1,
             "dry_run": True,
+            "platform": f"win-{target_arch}",
+            "arch": target_arch,
             "build_id": build_id,
             "git_sha": git_sha,
             "engine_version": engine_version,
@@ -1906,9 +2160,9 @@ def run_build(
             shutil.copy2(vision_exe, strata_stage / "strata-vision.exe")
             staged_binaries.append("strata-vision.exe")
 
-        cudart_dlls = collect_cuda_dlls(cuda.root, cuda.major, cudart_stage)
-        redist_dirs = vc_redist_search_dirs(env, cuda_root=cuda.root)
-        bundled_dlls = bundle_vc_redist_dlls(strata_stage, cudart_stage, redist_dirs)
+        cudart_dlls = collect_cuda_dlls(cuda.root, cuda.major, cudart_stage, target_arch=target_arch)
+        redist_dirs = vc_redist_search_dirs(env, cuda_root=cuda.root, target_arch=target_arch)
+        bundled_dlls = bundle_vc_redist_dlls(strata_stage, cudart_stage, redist_dirs, target_arch=target_arch)
 
         bundled_py_exe: Path | None = None
         bundled_python_ver: str | None = None
@@ -1919,6 +2173,7 @@ def run_build(
                 strata_stage,
                 python_cache_dir,
                 stage_root,
+                target_arch=target_arch,
                 runner=runner,
                 urlopen_fn=urlopen_fn,
                 base_env=env,
@@ -1926,7 +2181,7 @@ def run_build(
             bundled_python_ver = BUNDLED_PYTHON_VERSION
 
         stage_server_tree(repo, strata_stage / "server")
-        audit_combined_dlls(strata_stage, cudart_stage)
+        audit_combined_dlls(strata_stage, cudart_stage, target_arch=target_arch)
 
         build_info = write_build_info(
             strata_stage,
@@ -1939,12 +2194,14 @@ def run_build(
             binaries=staged_binaries,
             bundled_dlls=bundled_dlls,
             cudart_dlls=cudart_dlls,
+            target_arch=target_arch,
             bundled_python=bundled_python_ver,
             bundled_python_packages=bundled_python_pkgs,
         )
 
         smoke_output: str | None = None
-        if not args.skip_smoke_test:
+        is_cross = _is_cross_compiling_windows(target_arch, env)
+        if not args.skip_smoke_test and not is_cross:
             smoke_output = run_smoke_test(
                 strata_stage,
                 cudart_stage,
@@ -1955,6 +2212,8 @@ def run_build(
                 base_env=env,
             )
             print(f"[smoke-test] {smoke_output}", flush=True)
+        elif not args.skip_smoke_test and is_cross:
+            print(f"[smoke-test] skipped (cross-compiling win-{target_arch} on {_host_windows_arch(env)} host)", flush=True)
 
         strata_artifact = write_zip_atomic(strata_stage, strata_zip)
         print(f"packaged: {strata_artifact.path} ({strata_artifact.bytes} bytes, sha256={strata_artifact.sha256})", flush=True)
@@ -1967,6 +2226,8 @@ def run_build(
     summary = {
         "schema_version": 1,
         "dry_run": False,
+        "platform": f"win-{target_arch}",
+        "arch": target_arch,
         "build_id": build_id,
         "git_sha": git_sha,
         "engine_version": engine_version,
@@ -1980,7 +2241,7 @@ def run_build(
         "skip_vision": bool(args.skip_vision),
         "skip_cudart": bool(args.skip_cudart),
         "skip_python": bool(args.skip_python),
-        "skip_smoke_test": bool(args.skip_smoke_test),
+        "skip_smoke_test": bool(args.skip_smoke_test or is_cross),
         "build_dir": str(build_root),
         "out_dir": str(out_dir),
         "python_cache_dir": None if args.skip_python else str(python_cache_dir),

@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Build and package Windows x64 CUDA runtime artifacts for junie-local.
+    Build and package Windows CUDA runtime artifacts (x64 or ARM64) for junie-local.
 
 .DESCRIPTION
     Locates Python 3 and invokes tools/junie/build_windows_cuda.py to build
@@ -10,6 +10,7 @@
 #>
 [CmdletBinding()]
 param(
+    [string]$Arch,
     [string]$Archs,
     [string]$CudaVersion,
     [int]$Jobs,
@@ -93,6 +94,10 @@ foreach ($prefixArg in $py.Prefix) {
 }
 $argsList.Add($scriptPath)
 
+if (-not [string]::IsNullOrWhiteSpace($Arch)) {
+    $argsList.Add('--arch')
+    $argsList.Add($Arch)
+}
 if (-not [string]::IsNullOrWhiteSpace($Archs)) {
     $argsList.Add('--archs')
     $argsList.Add($Archs)

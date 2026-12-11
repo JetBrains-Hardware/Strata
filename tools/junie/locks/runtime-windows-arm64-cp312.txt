@@ -1,0 +1,16 @@
+# Hash-pinned server runtime packages for Windows ARM64 (CPython 3.12, cp312, win_arm64).
+# Installed at BUILD time via cross-target pip install:
+#   pip install --platform win_arm64 --python-version 3.12 --implementation cp --abi cp312 \
+#       --require-hashes --no-deps --only-binary=:all: --target <python>/Lib/site-packages -r <this file>
+jinja2==3.1.6 \
+    --hash=sha256:85ece4451f492d0c13c5dd7c13a64681a86afae63a5f347908daf103ce6d2f67
+markupsafe==3.0.3 \
+    --hash=sha256:35add3b638a5d900e807944a078b51922212fb3dedb01633a8defc4b01a3c85f
+pillow==13.0.0 \
+    --hash=sha256:c3bc8ee0271387e0b1e3ad0ff893645990a656e79bf9c42f4f734a3642b11d51
+psutil==7.2.2 \
+    --hash=sha256:8c233660f575a5a89e6d4cb65d9f938126312bca76d8fe087b947b3a1aaac9ee
+regex==2026.9.10 \
+    --hash=sha256:c25a754bb81a2edcfc3b65eda50f017d736f818112ed43e8aafd595cb00678ae
+zstandard==0.25.0 \
+    --hash=sha256:181eb40e0b6a29b3cd2849f825e0fa34397f649170673d385f3598ae17cca2e9

@@ -34,8 +34,8 @@ import binary_deps  # noqa: E402
 import build_windows_cuda as bwc  # noqa: E402
 
 
-def _write_minimal_pe(path: Path, imports: list[str], *, pe32: bool = False) -> Path:
-    """Write a minimal valid PE32+ (x64) or PE32 (x86) file with an import directory readable by `binary_deps.pe_imports()`."""
+def _write_minimal_pe(path: Path, imports: list[str], *, pe32: bool = False, machine: int | None = None) -> Path:
+    """Write a minimal valid PE32+ (x64/ARM64) or PE32 (x86) file with an import directory readable by `binary_deps.pe_imports()`."""
     pe_off = 0x80
     opt_size = 224 if pe32 else 240  # PE32 / PE32+ standard optional header with 16 data directories
     sec_off = pe_off + 24 + opt_size
@@ -67,7 +67,8 @@ def _write_minimal_pe(path: Path, imports: list[str], *, pe32: bool = False) -> 
 
     # PE signature + COFF header
     buf[pe_off:pe_off + 4] = b"PE\x00\x00"
-    struct.pack_into("<H", buf, pe_off + 4, 0x014C if pe32 else 0x8664)  # i386 vs AMD64
+    coff_machine = machine if machine is not None else (0x014C if pe32 else 0x8664)
+    struct.pack_into("<H", buf, pe_off + 4, coff_machine)  # i386 / AMD64 / ARM64
     struct.pack_into("<H", buf, pe_off + 6, 1)  # NumberOfSections
     struct.pack_into("<H", buf, pe_off + 20, opt_size)
 
@@ -1367,6 +1368,269 @@ class TestDryRunPythonAndPowerShell(unittest.TestCase):
             self.assertEqual(res2.returncode, 0, f"stdout={res2.stdout}\nstderr={res2.stderr}")
             self.assertIn("ok stdout", res2.stdout)
             self.assertIn("warning: synthetic stderr line", res2.stdout + res2.stderr)
+
+
+class TestWindowsArm64Support(unittest.TestCase):
+    def test_parse_target_arch(self):
+        self.assertEqual(bwc.parse_target_arch("x64"), "x64")
+        self.assertEqual(bwc.parse_target_arch("AMD64"), "x64")
+        self.assertEqual(bwc.parse_target_arch("x86_64"), "x64")
+        self.assertEqual(bwc.parse_target_arch("arm64"), "arm64")
+        self.assertEqual(bwc.parse_target_arch("AARCH64"), "arm64")
+        with self.assertRaises(bwc.BuildError):
+            bwc.parse_target_arch("x86")
+
+    def test_arm64_configure_commands_include_toolchain_and_target_dir(self):
+        cuda = bwc.CudaToolkit("13.5", 13, Path(r"C:\CUDA\v13.5-arm64"), Path(r"C:\CUDA\v13.5-arm64\bin\nvcc.exe"))
+        spec = bwc.parse_archs(bwc.DEFAULT_ARCHS_BY_TARGET["arm64"])
+        self.assertEqual(spec.numbers, (75, 80, 86, 89, 120, 121))
+        self.assertEqual(spec.cmake_archs, "75-real;80-real;86-real;89-real;120-real;121-real;121-virtual")
+
+        expected_tc = f"-DCMAKE_TOOLCHAIN_FILE={(REPO_ROOT / bwc.WIN_ARM64_TOOLCHAIN_REL).as_posix()}"
+        for fn in (bwc.strata_configure_cmd, bwc.inkling_configure_cmd, bwc.vision_configure_cmd):
+            cmd = fn("cmake", REPO_ROOT, Path(r"C:\build\arm64"), cuda, spec, target_arch="arm64")
+            self.assertIn(expected_tc, cmd)
+            self.assertIn("-DCMAKE_CUDA_FLAGS=-target-dir=arm64 -Xcompiler=/Zc:preprocessor", cmd)
+
+    def test_arm64_lock_file_and_toolchain_file_exist(self):
+        self.assertTrue((REPO_ROOT / bwc.WIN_ARM64_TOOLCHAIN_REL).is_file())
+        lock_path = REPO_ROOT / bwc.PYTHON_LOCK_REL_BY_ARCH["arm64"]
+        self.assertTrue(lock_path.is_file())
+        filtered = bwc.filter_requirements_lock(lock_path, bwc.SERVER_PYTHON_PACKAGES)
+        specs = bwc.parse_lock_package_specs(filtered)
+        self.assertEqual([s.split("==")[0] for s in specs], list(bwc.SERVER_PYTHON_PACKAGES))
+
+    def test_discover_msvc_env_arm64_calls_vcvarsall_amd64_arm64(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            vswhere = root / "Program Files (x86)" / "Microsoft Visual Studio" / "Installer" / "vswhere.exe"
+            vswhere.parent.mkdir(parents=True)
+            vswhere.write_text("", encoding="utf-8")
+            vs_dir = root / "VS2022"
+            vcvarsall = vs_dir / "VC" / "Auxiliary" / "Build" / "vcvarsall.bat"
+            vcvarsall.parent.mkdir(parents=True)
+            vcvarsall.write_text("@echo off\n", encoding="utf-8")
+
+            seen_cmds: list[object] = []
+
+            def fake_runner(cmd, **_kwargs):
+                seen_cmds.append(cmd)
+                if isinstance(cmd, list) and str(vswhere) in cmd[0]:
+                    self.assertIn("Microsoft.VisualStudio.Component.VC.Tools.ARM64", cmd)
+                    return SimpleNamespace(returncode=0, stdout=str(vs_dir) + "\n", stderr="")
+                if isinstance(cmd, str) and "vcvarsall.bat" in cmd:
+                    self.assertIn("amd64_arm64", cmd)
+                    return SimpleNamespace(
+                        returncode=0,
+                        stdout=(
+                            f"PATH={vs_dir}\\VC\\Tools\\MSVC\\14.44\\bin\\Hostx64\\arm64\n"
+                            "VSCMD_ARG_TGT_ARCH=arm64\n"
+                            f"VCToolsInstallDir={vs_dir}\\VC\\Tools\\MSVC\\14.44\\\n"
+                        ),
+                        stderr="",
+                    )
+                return SimpleNamespace(returncode=1, stdout="", stderr="unexpected")
+
+            def fake_which(name, path=None):
+                if name == "cl" and path and "Hostx64\\arm64" in path:
+                    return r"C:\VS2022\VC\Tools\MSVC\14.44\bin\Hostx64\arm64\cl.exe"
+                return None
+
+            env = {
+                "PROGRAMFILES(X86)": str(root / "Program Files (x86)"),
+                "PROGRAMFILES": str(root / "Program Files"),
+                "PATH": r"C:\VS2022\VC\Tools\MSVC\14.44\bin\Hostx64\x64",
+            }
+            loaded = bwc.discover_msvc_env(target_arch="arm64", environ=env, runner=fake_runner, which_fn=fake_which)
+            self.assertEqual(loaded.get("VSCMD_ARG_TGT_ARCH"), "arm64")
+            self.assertEqual(len(seen_cmds), 2)
+
+    def test_arm64_pe_validation_and_vcruntime_pruning(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            py_dir = root / "python"
+            _write_minimal_pe(py_dir / "python.exe", ["KERNEL32.dll", "python312.dll"], machine=0xAA64)
+            _write_minimal_pe(py_dir / "python312.dll", ["KERNEL32.dll", "vcruntime140.dll"], machine=0xAA64)
+            _write_minimal_pe(py_dir / "vcruntime140.dll", ["KERNEL32.dll"], machine=0xAA64)
+            # Upstream CPython arm64 archive includes x64-only vcruntime140_1.dll
+            _write_minimal_pe(py_dir / "vcruntime140_1.dll", ["KERNEL32.dll"], machine=0x8664)
+            _write_minimal_pe(py_dir / "Lib" / "site-packages" / "pip" / "_vendor" / "distlib" / "t64.exe", ["KERNEL32.dll"], machine=0x8664)
+
+            pruned = bwc.prune_bundled_python(py_dir, target_arch="arm64")
+            self.assertIn("vcruntime140_1.dll", pruned)
+            self.assertFalse((py_dir / "vcruntime140_1.dll").exists())
+            self.assertTrue(bwc.is_pe_arch(py_dir / "python.exe", "arm64"))
+            self.assertFalse(bwc.is_pe_arch(py_dir / "python.exe", "x64"))
+
+            # Collecting CUDA DLLs for arm64 reads bin/arm64 and rejects x64 DLLs
+            cuda_root = root / "cuda135"
+            for dll in bwc.required_cuda_dlls(13):
+                _write_minimal_pe(cuda_root / "bin" / "x64" / dll, ["KERNEL32.dll"], machine=0x8664)
+                _write_minimal_pe(cuda_root / "bin" / "arm64" / dll, ["KERNEL32.dll"], machine=0xAA64)
+            cudart_stage = root / "cudart"
+            collected = bwc.collect_cuda_dlls(cuda_root, 13, cudart_stage, target_arch="arm64")
+            self.assertEqual(collected, list(bwc.required_cuda_dlls(13)))
+            for dll in collected:
+                self.assertTrue(bwc.is_pe_arch(cudart_stage / dll, "arm64"))
+
+    def test_full_mocked_arm64_cross_packaging(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cuda_root = root / "cuda135-arm64"
+            (cuda_root / "bin").mkdir(parents=True)
+            (cuda_root / "bin" / "nvcc.exe").write_text("", encoding="utf-8")
+            for dll in bwc.required_cuda_dlls(13):
+                _write_minimal_pe(cuda_root / "bin" / "arm64" / dll, ["KERNEL32.dll"], machine=0xAA64)
+
+            redist_root = root / "vcredist"
+            _write_minimal_pe(redist_root / "arm64" / "Microsoft.VC143.OpenMP" / "vcomp140.dll", ["KERNEL32.dll"], machine=0xAA64)
+            _write_minimal_pe(redist_root / "arm64" / "Microsoft.VC143.CRT" / "msvcp140.dll", ["KERNEL32.dll", "vcruntime140.dll"], machine=0xAA64)
+            _write_minimal_pe(redist_root / "arm64" / "Microsoft.VC143.CRT" / "vcruntime140.dll", ["KERNEL32.dll"], machine=0xAA64)
+
+            # Build fake standalone ARM64 CPython tarball (including the x64 vcruntime140_1.dll bug)
+            py_src = root / "py_arm64_src" / "python"
+            _write_minimal_pe(py_src / "python.exe", ["KERNEL32.dll", "python312.dll"], machine=0xAA64)
+            _write_minimal_pe(py_src / "python312.dll", ["KERNEL32.dll", "vcruntime140.dll"], machine=0xAA64)
+            _write_minimal_pe(py_src / "vcruntime140.dll", ["KERNEL32.dll"], machine=0xAA64)
+            _write_minimal_pe(py_src / "vcruntime140_1.dll", ["KERNEL32.dll"], machine=0x8664)
+            (py_src / "Lib" / "site-packages").mkdir(parents=True)
+            py_tar = root / "fake-arm64-python.tar.gz"
+            with tarfile.open(py_tar, "w:gz") as tf:
+                tf.add(py_src, arcname="python")
+            fake_py_bytes = py_tar.read_bytes()
+            fake_py_sha = hashlib.sha256(fake_py_bytes).hexdigest()
+
+            build_dir = root / "build-arm64"
+            out_dir = root / "dist"
+            summary_path = root / "summary-arm64.json"
+            pip_calls: list[list[str]] = []
+
+            class _Resp(io.BytesIO):
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *a):
+                    self.close()
+
+            def fake_urlopen(_req, timeout=None, context=None):
+                return _Resp(fake_py_bytes)
+
+            def fake_runner(cmd, **kwargs):
+                if isinstance(cmd, list) and cmd and str(cmd[0]).endswith("nvcc.exe"):
+                    return SimpleNamespace(returncode=0, stdout="Cuda compilation tools, release 13.5, V13.5.37\n", stderr="")
+                if isinstance(cmd, list) and cmd[:2] == ["git", "-C"]:
+                    if "describe" in cmd:
+                        return SimpleNamespace(returncode=0, stdout="junie-arm64-test\n", stderr="")
+                    if "rev-parse" in cmd:
+                        return SimpleNamespace(returncode=0, stdout="deadbeef1234\n", stderr="")
+                    return SimpleNamespace(returncode=0, stdout="", stderr="")
+                if isinstance(cmd, list) and "-m" in cmd and "pip" in cmd:
+                    pip_calls.append(list(cmd))
+                    target_dir = Path(cmd[cmd.index("--target") + 1])
+                    _write_minimal_pe(target_dir / "regex" / "_regex.cp312-win_arm64.pyd", ["KERNEL32.dll", "python312.dll"], machine=0xAA64)
+                    return SimpleNamespace(returncode=0, stdout="ok", stderr="")
+                if isinstance(cmd, list) and "--build" in cmd:
+                    bdir = Path(cmd[cmd.index("--build") + 1])
+                    target = cmd[cmd.index("--target") + 1]
+                    if target == "strata":
+                        _write_minimal_pe(bdir / "strata.exe", ["KERNEL32.dll", "cudart64_13.dll", "cublas64_13.dll", "cublasLt64_13.dll"], machine=0xAA64)
+                    elif target == "strata-inkling":
+                        _write_minimal_pe(bdir / "strata-inkling.exe", ["KERNEL32.dll", "cudart64_13.dll", "cublas64_13.dll", "vcomp140.dll", "msvcp140.dll"], machine=0xAA64)
+                    elif target == "strata-vision":
+                        _write_minimal_pe(bdir / "bin" / "strata-vision.exe", ["KERNEL32.dll", "cudart64_13.dll", "cublas64_13.dll"], machine=0xAA64)
+                    return SimpleNamespace(returncode=0, stdout="", stderr="")
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+            def fake_which(name, path=None):
+                mapping = {
+                    "cl": r"C:\VS\VC\Tools\MSVC\14.44\bin\Hostx64\arm64\cl.exe",
+                    "cmake": r"C:\CMake\cmake.exe",
+                    "ninja": r"C:\Ninja\ninja.exe",
+                }
+                return mapping.get(name)
+
+            env = {
+                "PROCESSOR_ARCHITECTURE": "AMD64",
+                "VSCMD_ARG_TGT_ARCH": "arm64",
+                "CUDA_PATH_V13_5": str(cuda_root),
+                "VCTOOLSREDISTDIR": str(redist_root),
+                "PATH": str(cuda_root / "bin" / "arm64") + os.pathsep + str(cuda_root / "bin"),
+            }
+            patched_pins = {
+                **bwc.BUNDLED_PYTHON_PINS,
+                "arm64": {**bwc.BUNDLED_PYTHON_PINS["arm64"], "sha256": fake_py_sha},
+            }
+            with (
+                mock.patch.object(os, "name", "nt"),
+                mock.patch.object(bwc, "BUNDLED_PYTHON_PINS", patched_pins),
+                redirect_stdout(io.StringIO()),
+            ):
+                rc = bwc.main(
+                    [
+                        "--arch", "arm64",
+                        "--cuda", "13.5",
+                        "--build-id", "test-arm64",
+                        "--build-dir", str(build_dir),
+                        "--out", str(out_dir),
+                        "--summary-json", str(summary_path),
+                    ],
+                    repo=REPO_ROOT,
+                    environ=env,
+                    runner=fake_runner,
+                    which_fn=fake_which,
+                    urlopen_fn=fake_urlopen,
+                )
+            self.assertEqual(rc, 0)
+            summary = json.loads(summary_path.read_text(encoding="utf-8"))
+            self.assertEqual(summary["platform"], "win-arm64")
+            self.assertEqual(summary["arch"], "arm64")
+            self.assertTrue(summary["skip_smoke_test"])
+            self.assertIsNone(summary["smoke_test_output"])
+            self.assertEqual(len(pip_calls), 1)
+            self.assertIn("--platform", pip_calls[0])
+            self.assertIn("win_arm64", pip_calls[0])
+            self.assertIn("--target", pip_calls[0])
+
+            strata_zip = Path(summary["artifacts"]["strata"]["path"])
+            cudart_zip = Path(summary["artifacts"]["cudart"]["path"])
+            self.assertEqual(strata_zip.name, "strata-test-arm64-bin-win-cuda-13.5-arm64.zip")
+            self.assertEqual(cudart_zip.name, "cudart-strata-bin-win-cuda-13.5-arm64.zip")
+            with zipfile.ZipFile(strata_zip) as zf:
+                names = set(zf.namelist())
+                self.assertIn("strata.exe", names)
+                self.assertIn("strata-inkling.exe", names)
+                self.assertIn("strata-vision.exe", names)
+                self.assertIn("python/python.exe", names)
+                self.assertNotIn("python/vcruntime140_1.dll", names)
+                info = json.loads(zf.read("build-info.json").decode("utf-8"))
+                self.assertEqual(info["platform"], "win-arm64")
+                self.assertEqual(info["arch"], "arm64")
+
+    @unittest.skipUnless(sys.platform == "win32" and shutil.which("powershell.exe"), "Windows PowerShell required")
+    def test_powershell_arm64_dry_run(self):
+        with tempfile.TemporaryDirectory() as td:
+            summary_path = Path(td) / "ps-arm64.json"
+            res = subprocess.run(
+                [
+                    "powershell.exe",
+                    "-NoProfile",
+                    "-ExecutionPolicy", "Bypass",
+                    "-File", str(HERE / "build_windows_cuda.ps1"),
+                    "-DryRun",
+                    "-Arch", "arm64",
+                    "-BuildId", "psarm64",
+                    "-SummaryJson", str(summary_path),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(res.returncode, 0, f"stdout={res.stdout}\nstderr={res.stderr}")
+            summary = json.loads(summary_path.read_text(encoding="utf-8"))
+            self.assertEqual(summary["platform"], "win-arm64")
+            self.assertEqual(summary["arch"], "arm64")
+            self.assertEqual(summary["cuda_archs"], "75-real;80-real;86-real;89-real;120-real;121-real;121-virtual")
+            self.assertTrue(summary["planned_artifacts"]["strata_zip"].endswith("strata-psarm64-bin-win-cuda-13.5-arm64.zip"))
 
 
 if __name__ == "__main__":
