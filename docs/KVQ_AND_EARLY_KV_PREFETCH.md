@@ -62,7 +62,7 @@ To prepare a self-contained Qwen4-35B-A3B bundle (or `.zip`) from Hugging Face a
 
 Default `--kv-resident 0` keeps full KV in VRAM (early prefetch stays inactive with zero overhead). Passing `--kv-resident N` enables streamed KV with early speculative KV prefetch active by default (`--kv-early-pf on|off` toggles it explicitly).
 
-- **16 GB / 12 GB GPU (recommended low-RAM recipe -- rolling 1 GiB shadow pool + `--ple-io direct` + `--adapt-every 1 --adapt-decay 0.85 --adapt-nowait on` + Tier-1 VRAM recovery + P0-P3 CUDA decode kernels + `incoai/Qwen4-35B-A3B-DFlash2` `q4_0-selq4` + `--draft-vocab en`; `UD-Q3_K_XL`: `7,362` GPU experts / `14.45 GiB` VRAM / `9.17 GiB` RAM / `7.31-7.44 ms/win` (`508.5 t/s` @ 0-ULP) on 16 GB with `--spec 8`, `4,637` GPU experts / `10.45 GiB` VRAM / `13.18 GiB` RAM / `8.73 ms/win` (`349.7 t/s`) on 12 GB with `--spec 6`):**
+- **16 GB / 12 GB GPU (recommended low-RAM recipe -- rolling 1 GiB shadow pool + `--ple-io direct` + `--adapt-every 1 --adapt-decay 0.85 --adapt-nowait on` + Tier-1 VRAM recovery + P0-P3 + P4a + P8 + P10 CUDA/prefill/adapt stack + `incoai/Qwen4-35B-A3B-DFlash2` `q4_0-selq4` + `--draft-vocab en`; `UD-Q3_K_XL`: `7,362` GPU experts / `14.44 GiB` VRAM / `9.41 GiB` RAM / `6.88-7.17 ms/win` (`544.7 t/s` T5, `13.3-13.9k t/s` T1 PP) on 16 GB with `--spec 8`, `4,637` GPU experts / `10.44 GiB` VRAM / `13.41 GiB` RAM / `8.48-9.01 ms/win` (`366.2-371.5 t/s` T5, `13.4-13.5k t/s` T1 PP) on 12 GB with `--spec 6`):**
   ```bash
   # One-time pack of incoai/Qwen4-35B-A3B-DFlash2 (Apache-2.0, long-context fine-tuned DFlash2, 222.7 MB):
   python terminal/tools/dflash2_pack.py incoai-dflash2/model.safetensors incoai-dflash2/config.json \
@@ -95,16 +95,24 @@ Default `--kv-resident 0` keeps full KV in VRAM (early prefetch stays inactive w
   #   * host-mapped full selector codebooks with 41.5k pruned listed rows cached in VRAM (12.4 MiB VRAM;
   #     STRATA_DF2_CB_PRUNED_VRAM=0 disables VRAM cache, STRATA_DF2_CB_HOST=0 keeps full 68.2 MiB in VRAM),
   #   * --draft-vocab en (40k English+code) + 1,024 dynamic prompt-context rows (STRATA_DF2_CTX_ROWS=1024).
-  # - Built-in default-on CUDA decode/verify speed stack (sm_90+/sm_120, ~-0.82 ms/win on 16 GB):
+  # - Built-in default-on CUDA decode/verify/prefill/adapt speed stack (sm_90+/sm_120):
   #   * P0: pruned 41.5k DFlash2 selector codebook VRAM cache (-0.11 ms/win, 0-ULP),
   #   * P1: q4_lite 16-lane sub-warp MoE (#7993), STRATA_IQ3_SH9 (-0.23 ms/win), STRATA_GDN_PIPE_T8,
   #     STRATA_KV_STREAM_FAST, STRATA_DF2_SM120_GEMM (-0.04 ms/win), Free-Half QSA prefill (#9160),
   #     0-ULP router parity (#9187), state-only GDN commit (#9204) -- all strictly 0-ULP,
   #   * P2: verify-graph PDL (STRATA_VERIFY_PDL=1 default, auto-fallback on capture error, 0-ULP),
   #   * P3: persistent GDN mid_chain + fused dec_gdn_rec + INT8 TC dense_tc (STRATA_GDN_MID_CHAIN=1,
-  #     STRATA_DENSE_TC=1, STRATA_GDN_FUSED_REC=1; -0.20 to -0.42 ms/win, 0 spills, KL 0.00035 at T=8).
-  #     For strict 0-ULP bit-exactness vs stock GDN/MMVQ, set:
-  #     STRATA_GDN_MID_CHAIN=0 STRATA_DENSE_TC=0 STRATA_GDN_FUSED_REC=0
+  #     STRATA_DENSE_TC=1, STRATA_GDN_FUSED_REC=1; -0.20 to -0.42 ms/win, 0 spills, KL 0.00035 at T=8),
+  #   * P4a: 3-branch parallel QSA + qsa_qproj_half + fused qsa_dec_q_post/kv_post + gated merge+q8_1 +
+  #     STRATA_GRAPH_PRIO=1 (STRATA_QSA_PAR3=1 default on sm_90+, 0-ULP bit-exact, -0.28 to -0.44 ms/win),
+  #   * P8: early persistent AdaptWorker + batched H2D + post-draft batched D2H shadows + async res_patch
+  #     (STRATA_ADAPT_EARLY=1 default, 0-ULP bit-exact, cuts adapt wait/join to 0.00/0.00 ms/win),
+  #   * P10: fused IQ3_S/Q4_K TC MoE prefill (STRATA_PF_FUSED_IQ3S_Q4K=1, strictly better exact-FP16 KL),
+  #     dynamic large-chunk borrow up to 10.5-11.8k tok (STRATA_PREFILL_DYNAMIC_CHUNK=1), cross-segment
+  #     PLE carry (STRATA_PREFILL_PLE_CARRY=1), and async loan return (STRATA_ASYNC_LOAN_RETURN=1, 0 windows
+  #     before full publication) -- +28-40% prefill throughput on 12/16/32 GB.
+  #     For strict 0-ULP bit-exactness vs stock GDN/MMVQ/dp4a prefill, set:
+  #     STRATA_GDN_MID_CHAIN=0 STRATA_DENSE_TC=0 STRATA_GDN_FUSED_REC=0 STRATA_PF_FUSED_IQ3S_Q4K=0
   # - Keep q4_0-selq4 (222.7 MB) on 12/16 GB: Q8_0+BF16 (539 MB) costs ~205 GPU experts and is slower on 12/16 GB.
   # - --adapt-every 1 --adapt-decay 0.85 --adapt-nowait on eliminates blocking sync-D2H and adapt_wait stalls.
   ```
@@ -158,6 +166,13 @@ CLI flags override their matching environment variables. `strata_server.py` vali
 | `STRATA_GDN_MID_CHAIN` | `1` (`sm_90+`) | KL `0.00035` | Persistent 1-launch cooperative GDN middle (`qkv+z + conv + ab + rec + norm + q8_1 + out_proj`, `0` spills, `+4 MiB` scratch, `-0.20 to -0.42 ms/win`) |
 | `STRATA_DENSE_TC` | `1` (`sm_90+`) | KL `0.00035` | Persistent `cp.async` + PDL INT8 Tensor Core `dense_tc` / `dense_tc_pair` (`Q8_0` + K-quants + IQ3_S/IQ4_XS) |
 | `STRATA_GDN_FUSED_REC` | `1` (`sm_90+`) | KL `0.00035` | 1-launch cluster fused `dec_gdn_rec` (used on layers where early KV prefetch side stream is open) |
+| `STRATA_QSA_PAR3` | `1` (`sm_90+`) | 0-ULP | 3-branch priority-stream QSA + `qsa_qproj_half` + fused QSA pre/post + gated merge+`q8_1` (`-0.28 to -0.44 ms/win`, `-20.7%` QSA) |
+| `STRATA_GRAPH_PRIO` | `1` (with `QSA_PAR3`) | 0-ULP | Priority CUDA-graph side streams during verify (`=0` disables) |
+| `STRATA_ADAPT_EARLY` | `1` | 0-ULP | Persistent `AdaptWorker` woken after layer 39 doorbell (`set_served_hook`), batched H2D, post-draft D2H shadows, deferred `res_patch` (`adapt wait/join -> 0.00/0.00 ms/win`) |
+| `STRATA_PF_FUSED_IQ3S_Q4K` | `1` (CUDA) | Better vs FP16 | Fused INT8 TC MoE prefill for `(IQ3_S, Q4_K)` layers (24/40 on `UD-Q3_K_XL`, `2.34x` MoE prefill speedup, `100/100` top-1 & KL `0.00203 < 0.00220` vs exact FP16) |
+| `STRATA_PREFILL_DYNAMIC_CHUNK` | `1` (`--serve`) | 0-ULP | Dynamic large prompt chunks up to `10.5-11.8k` tok within `<=85%` cache and `<=2,350 MiB` lend RAM cap (`-52% to -65%` `experts_streamed`) |
+| `STRATA_PREFILL_PLE_CARRY` | `1` (`--serve`) | 0-ULP | Overlaps next prompt segment's chunk-0 SSD PLE read with current segment's final chunk GPU compute |
+| `STRATA_ASYNC_LOAN_RETURN` | `1` (`--serve`) | 0-ULP | Background 64-slot batched DMA restoration of lent GPU expert slots ordered hottest-first (`0` windows before full publication) |
 | `STRATA_SELECT_LONG` | `0` (opt-in) | 0-ULP | Multi-CTA QSA top-k + `block_scores_dx` (`#8516+#8527`, compiled on all CUDA builds; useful past `150k` ctx or on smaller GPUs) |
 | `STRATA_IQ512_DOWN` | `0` (opt-in) | 0-ULP | AVX-512 multi-token IQ down dispatch (`#9292`, `=1` `iq512x_rows`, `=2` `iq512_rows`) |
 
@@ -251,6 +266,7 @@ Setup: `--kv int8 --max-context 311296 --prefill 4096 --mtp --spec 4`, 2 reps (r
 | **+ Tier-1 lossless VRAM recovery (`b69c9fa62`, `--spec 8`)** | **16 GB** | **`6.5 s`** | **`9.12 GiB`** | `10,478` | `8,192 tok` (`17.0 s`, cap) | **`483.3 t/s`** (`8.13 ms`, `3.93`, `draft 0.84`) | **`98.2%`** | **`7,362` GPU exp** (`14,780 MiB`) |
 | **+ P0+P1+P2 (`3b501361f`, strict 0-ULP, `--spec 8`)** | **16 GB** | **`6.5 s`** | **`9.16 GiB`** | `10,580` | `8,192 tok` (`16.1 s`, cap) | **`508.5 t/s`** (**`7.44 ms`**, `3.78`, **`draft 0.64`**) | **`98.8%`** | **`7,362` GPU exp** (`14,794 MiB`) |
 | **+ P3 GDN `mid_chain` + `dense_tc` (`d5727ed53`, `--spec 8`)** | **16 GB** | **`6.5 s`** | **`9.17 GiB`** | `10,579` | `5,339 tok` (`12.0 s`, stop)* | `445.2 t/s`* (**`7.31 ms`**, `GPU-reach 5.12`, `draft 0.66`) | **`98.7%`** | **`7,362` GPU exp** (`14,796 MiB`) |
+| **+ P4a + P8 + P10 (`c9fa95c5b`, `--spec 8`)** | **16 GB** | **`6.5 s`** | **`9.41 GiB`** | **`13,284-13,854`** | `8,192 tok` (`15.0 s`, cap) | **`544.7 t/s`** (**`6.88-7.17 ms`**, `3.91`, `GPU-reach 4.72-4.75`, `adapt 0.00`) | **`98.5-98.6%`** | **`7,362` GPU exp** (`14,782 MiB` clean) |
 | *Same with `Q8_0+BF16` DFlash2 (`539 MB`, `--spec 6`)* | *16 GB* | *`7.4 s`* | *`9.70 GiB`* | *`10,420`* | *`8,192 tok` (`19.4 s`)* | *`423.1 t/s` (`7.60 ms`, `3.22`, `62.9%`)* | *`97.6%`* | *`-205` GPU exp* |
 | **Strata `UD-Q4_K_XL` (ALL 3 WINS + `1,024` ctx rows)** | **16 GB** | **`8.5 s`** | **`14.94 GiB`** | `11,815` | `6,782 tok` (`21.4 s`, stop) | **`317.3 t/s`** (`8.22 ms`, `2.61`) | **`95.7%`** | **`5,220` (`+341`) GPU exp** |
 | *Reference: Basalt v0.7.2 NVFP4 (`15,352 MiB` VRAM, `dflash2`, `6,490` GPU exp)* | *16 GB* | *`10.5 s`* | *`21.16 GiB`* | *`14,201`* | *`8,192 tok` (`16.5 s`)* | *`496.6 t/s` (`7.14-7.28 ms`, `3.54`, `draft 0.97`)* | *`97.8%`* | *n/a* |
@@ -265,11 +281,14 @@ Setup: `--kv int8 --max-context 311296 --prefill 4096 --mtp --spec 4`, 2 reps (r
 | **+ Tier-1 lossless VRAM recovery (`b69c9fa62`, `--spec 6`)** | **12 GB** | **`6.4 s`** | **`13.11 GiB`** | `10,050` | `4,230 tok` (`13.0 s`, stop) | **`325.4 t/s`** (`8.94 ms`, `2.91`, `draft 0.88`) | **`93.7%`** | **`4,637` GPU exp** (`10,684 MiB`) |
 | **+ P0+P1+P2 (`3b501361f`, strict 0-ULP, `--spec 6`)** | **12 GB** | **`6.4 s`** | **`13.16 GiB`** | `10,170` | `8,042 tok` (`25.3 s`, stop) | `318.5 t/s` (`9.04 ms`, `2.88`, `draft 0.77`) | `93.4%` | **`4,637` GPU exp** (`10,698 MiB`) |
 | **+ P3 GDN `mid_chain` + `dense_tc` (`d5727ed53`, `--spec 6`)** | **12 GB** | **`6.4 s`** | **`13.18 GiB`** | `10,172` | `8,192 tok` (`23.4 s`, cap) | **`349.7 t/s`** (**`8.73 ms`**, `3.05`, **`GPU-reach 4.41`**) | **`94.2%`** | **`4,637` GPU exp** (`10,700 MiB`) |
-| *Reference: Basalt v0.7.2 NVFP4 (`11,256 MiB` VRAM, `--spec 8`, `4,063` GPU exp)* | *12 GB* | *`10.5 s`* | *`21.99 GiB`* | *`13,800`* | *`7,062 tok` (`22.2 s`)* | *`317.7 t/s` (`9.21 ms`, `2.93`)* | *`91.4%`* | *n/a* |
+| **+ P4a + P8 + P10 (`c9fa95c5b`, `--spec 6`)** | **12 GB** | **`6.5 s`** | **`13.41 GiB`** | **`13,395-13,543`** | `8,192 tok` (`22.1 s`, cap) | **`371.5 t/s`** (**`8.48-9.01 ms`**, `3.11-3.35`, **`GPU-reach 4.14-4.15`**, `adapt 0.00`) | **`93.4-94.0%`** | **`4,637` GPU exp** (`10,686 MiB` clean) |
+| *Reference: Basalt v0.7.2 NVFP4 (`11,256 MiB` VRAM, `--spec 8`, `4,063` GPU exp)* | *12 GB* | *`10.5 s`* | *`21.99 GiB`* | *`13,977`* | *`7,062 tok` (`22.2 s`)* | *`317.7 t/s` (`9.21 ms`, `2.93`)* | *`91.4%`* | *n/a* |
+| **Strata `UD-Q3_K_XL` (`c9fa95c5b`, `--kv-resident 0 --spec 8`)** | **32 GB** | **`6.9 s`** | **`5.08 GiB`** | **`13,999`** | `4,949 tok` (`8.9 s`, stop) | **`557.8 t/s`** (**`5.60 ms`**, `3.12`, `draft 0.60`; T1 `4.92 ms`) | **`100%`** | **`10,240` GPU exp** (`21,852 MiB`) |
+| *Reference: Basalt v0.7.2 NVFP4 (`24,354 MiB` VRAM, `--spec 8`, `10,240` GPU exp)* | *32 GB* | *`10.0 s`* | *`14.17 GiB`* | *`17,834`* | *`8,192 tok` (`17.1 s`)* | *`478.5 t/s` (`6.05 ms`, `2.89`; T1 `6.19 ms`)* | *`100%`* | *n/a* |
 | *Same with `Q8_0+BF16` DFlash2 (`539 MB`, `--spec 6`)* | *12 GB* | *`7.4 s`* | *`13.69 GiB`* | *`9,991`* | *`4,119 tok` (`14.3 s`)* | *`288.6 t/s` (`11.11 ms`, `3.21`, `64.2%`)* | *`89.7%`* | *`-205` GPU exp* |
 | **Strata `UD-Q4_K_XL` (ALL 3 WINS + static `en` vocab)** | **12 GB** | **`8.4 s`** | **`18.94 GiB`** | `10,407` | `8,066 tok` (`39.5 s`, stop) | **`204.0 t/s`** (`12.29 ms`, `2.51`) | `87.3%` | **`3,163` (`+339`) GPU exp** |
 
-*\*P0+P1+P2 (`3b501361f`) is strictly 0-ULP bit-identical (`100/100` on `ref_32k`, `512/512` on `ref_76k` T1). P3 (`d5727ed53`) adds `mid_chain`/`dense_tc`/`dec_gdn_rec` (teacher-forced KL `N=100, V=248,320`: `T=8` `100/100` top-1, mean KL `0.000348`; `T=1` `99/100` top-1, mean KL `0.000647`; vs `llama.cpp` exact f16 teacher `T=1` mean KL `0.008541` vs `0.009804` stock); on 16 GB T5 its 1-ULP tie hit natural EOS at `5,339` tok (`AL=3.25`, `7.31 ms/win`, `-0.20 ms` `GPU-reach wait` vs `3b501361f`), while on 12 GB T5 it ran the full `8,192` tok at `8.73 ms/win` (`349.7 t/s`, `+10.1%` faster than Basalt v0.7.2). On 32 GB T1 (`46,919`), `d5727ed53` runs `5.68 ms/win` (`draft 0.61 ms`, warm-up `T=1..8: 4..6 ms`) vs `6.18 ms/win` on `b69c9fa62` and `5.91 ms/win` on Basalt v0.7.2.*
+*\*P0+P1+P2 (`3b501361f`) is strictly 0-ULP bit-identical (`100/100` on `ref_32k`, `512/512` on `ref_76k` T1). P3 (`d5727ed53`) adds `mid_chain`/`dense_tc`/`dec_gdn_rec` (teacher-forced KL `N=100, V=248,320`: `T=8` `100/100` top-1, mean KL `0.000348`; `T=1` `99/100` top-1, mean KL `0.000647`; vs `llama.cpp` exact f16 teacher `T=1` mean KL `0.008541` vs `0.009804` stock). P4a+P8+P10 (`c9fa95c5b`) add 0-ULP 3-branch parallel QSA (`f9461c75b`), 0-ULP early `AdaptWorker` (`c9fa95c5b`), and fused `IQ3_S/Q4_K` TC MoE + dynamic large-chunk borrow + async loan return (`975c2bf1e`, `00d3a34c1`): combined vs P10-only KL is `0.000000` (`100/100` top-1 on `T=1` & `T=8`), combined vs exact FP16 prefill is `100/100` top-1 (`KL 0.002032` at `T=1`, `0.001600` at `T=8`, strictly better than `4cab2da59`'s `99/100`, `0.002195`), and `STRATA_ADAPT_CHECKRES=1` passed with `0` residency mismatches.*
 
 *On 12 GB over 8,192 continuous tokens (48.8 s decode), the 1 GiB rolling shadow pool eliminates `99.83-99.87%` of blocking sync-D2H swaps (`72k` zero-D2H vs `~100` sync-D2H), delivering `97.7%` of full-RAM TG while cutting `15.7 GiB` RAM with `--ple-io direct`. On 16 GB, `Shadow Pool + --ple-io direct` cuts `19.7 GiB` RAM (`35.6 -> 15.9 GiB`) at `95.9%` of full-RAM TG (`246.9` vs `257.4 t/s`).*
 
