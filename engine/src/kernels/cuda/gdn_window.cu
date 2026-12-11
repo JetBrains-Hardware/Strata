@@ -168,6 +168,7 @@ using GdnClusterPtr = void*;
 using GdnClusterPtr = cg::cluster_group*;
 #endif
 
+#if !GDN_WIN_NO_CLUSTERS
 template <int MAXT, int NJ, bool SPLIT, class Smem = RecSmem<NJ, rec_rows(MAXT), SPLIT>>
 __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, int rank, Smem& sm,
                                           GdnClusterPtr cluster) {
@@ -348,20 +349,35 @@ __device__ __forceinline__ void rec_block(const DecRecArgs& a, int T, int head, 
 #endif
     }
 }
+#endif  // !GDN_WIN_NO_CLUSTERS
 
-#if !GDN_WIN_NO_CLUSTERS
 template <int MAXT, int NJ>
-__global__ void __cluster_dims__(4, 1, 1) __launch_bounds__(S) rec_kernel(const DecRecArgs a, int T) {
+__global__ void
+#if !GDN_WIN_NO_CLUSTERS
+__cluster_dims__(4, 1, 1)
+#endif
+__launch_bounds__(S) rec_kernel(const DecRecArgs a, int T) {
+#if !GDN_WIN_NO_CLUSTERS
     __shared__ RecSmem<NJ, rec_rows(MAXT)> sm;
     cg::cluster_group cl = cg::this_cluster();
     rec_block<MAXT, NJ, false>(a, T, blockIdx.x / 4, blockIdx.x % 4, sm, &cl);
-}
+#elif defined(__CUDA_ARCH__)
+    (void) a;
+    (void) T;
+    __trap();
 #endif
+}
 
 template <int MAXT, int NJ>
 __global__ void __launch_bounds__(S) rec_split_kernel(const DecRecArgs a, int T) {
+#if !GDN_WIN_NO_CLUSTERS
     __shared__ RecSmem<NJ, rec_rows(MAXT), true> sm;
     rec_block<MAXT, NJ, true>(a, T, blockIdx.x / 4, blockIdx.x % 4, sm, nullptr);
+#elif defined(__CUDA_ARCH__)
+    (void) a;
+    (void) T;
+    __trap();
+#endif
 }
 
 __global__ void __launch_bounds__(128) rec_norm_kernel(const DecRecArgs a, int T) {
