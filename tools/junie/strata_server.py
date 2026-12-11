@@ -17,9 +17,11 @@ if sys.platform == "win32":
     sys.modules["_wmi"] = None
 
 import argparse
+import copy
 import dataclasses
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -50,6 +52,11 @@ QWEN4_PROFILE_FILES = ("expert-profile-40x256.bin", "profile.bin")
 QWEN4_MTP_DIRS = ("mtp-rt", "mtp-rt-blk40")
 QWEN4_DEFAULT_SPEC_K = 3
 QWEN4_VISION_MAX_TOKENS = 300
+PRESET_CHOICES: tuple[str, ...] = ("off", "auto", "12gb", "16gb", "24gb", "32gb")
+AUTO_PREPARE_SCHEMA = 1
+_SHARD1_RE = re.compile(r"-00001-of-00002\.gguf$", re.IGNORECASE)
+_SHARD2_RE = re.compile(r"-00002-of-00002\.gguf$", re.IGNORECASE)
+_PREFERRED_MMPROJ_NAMES: tuple[str, ...] = ("mmproj-BF16.gguf", "mmproj-F16.gguf", "mmproj-F32.gguf")
 OPENAI_INPUT_TOKENS_PATH = "/v1/chat/completions/input_tokens"
 OPENAI_INPUT_TOKENS_ALIASES = {
     "/v1/v1/chat/completions/input_tokens": OPENAI_INPUT_TOKENS_PATH,
@@ -112,6 +119,10 @@ QWEN4_KV_MAP: dict[str, str] = {
 
 class ConfigError(ValueError):
     """User-facing configuration or validation error."""
+
+
+class RawQwen4Error(ConfigError):
+    """Raised when `detect_family` encounters an unprepared raw Qwen4 GGUF."""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -427,9 +438,9 @@ def _dir_has_raw_qwen4_gguf(directory: Path, server_root: Path) -> bool:
     return False
 
 
-def _raw_qwen4_error(target: Path, reason: str = "") -> ConfigError:
+def _raw_qwen4_error(target: Path, reason: str = "") -> RawQwen4Error:
     detail = f" ({reason})" if reason else ""
-    return ConfigError(
+    return RawQwen4Error(
         f"{target} is an unprepared Qwen4 GGUF{detail}. "
         f"Prepare it into a bundle directory first by running: python {PREPARE_QWEN4_HINT}"
     )
@@ -1463,11 +1474,453 @@ def build_parser() -> argparse.ArgumentParser:
         help="Extra argument forwarded to the engine binary (repeatable; use --extra-engine-arg=--flag).",
     )
     ap.add_argument(
+        "--preset",
+        choices=PRESET_CHOICES,
+        default="off",
+        help=(
+            "Apply recommended hardware defaults for unset flags: "
+            "off (default), auto (detect GPU VRAM via nvidia-smi), 12gb, 16gb, 24gb, or 32gb."
+        ),
+    )
+    ap.add_argument(
+        "--auto-prepare",
+        action="store_true",
+        default=False,
+        help=(
+            "Automatically prepare raw Qwen4 GGUF shards (and raw DFlash2 safetensors folders) on first run, "
+            "caching the prepared files beside the source or in --prepare-dir."
+        ),
+    )
+    ap.add_argument(
+        "--prepare-dir",
+        default=None,
+        metavar="DIR",
+        help="Cache directory for --auto-prepare outputs (default: .strata-prepared beside the GGUF).",
+    )
+    ap.add_argument(
         "--print-config",
         action="store_true",
         help="Print synthesized run-config JSON to stdout and exit 0 without starting the server.",
     )
     return ap
+
+
+def probe_gpu_vram_mib(
+    gpu: str | None = None,
+    *,
+    runner: Callable[..., Any] = subprocess.run,
+    which_fn: Callable[..., str | None] = shutil.which,
+) -> int | None:
+    """Return total GPU VRAM in MiB via `nvidia-smi`, or `None` when unavailable."""
+    smi = which_fn("nvidia-smi")
+    if not smi:
+        return None
+    try:
+        res = runner(
+            [smi, "--query-gpu=memory.total", "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if getattr(res, "returncode", 1) != 0:
+        return None
+    values: list[int] = []
+    for line in (getattr(res, "stdout", "") or "").splitlines():
+        token = line.strip().split(",")[0].strip()
+        if not token:
+            continue
+        try:
+            values.append(int(float(token)))
+        except ValueError:
+            continue
+    if not values:
+        return None
+    if gpu is not None and str(gpu).strip():
+        indices: list[int] = []
+        for part in str(gpu).split(","):
+            part = part.strip()
+            if part.isdigit():
+                idx = int(part)
+                if 0 <= idx < len(values):
+                    indices.append(idx)
+        if indices:
+            return min(values[i] for i in indices)
+    return values[0]
+
+
+def resolve_vram_preset(
+    preset: str | None,
+    *,
+    gpu: str | None = None,
+    runner: Callable[..., Any] = subprocess.run,
+    which_fn: Callable[..., str | None] = shutil.which,
+) -> tuple[str | None, int | None]:
+    """Resolve `--preset` into a canonical tier (`12gb`, `16gb`, `24gb`, or `None`) and optional detected MiB."""
+    raw = str(preset or "off").strip().lower()
+    if raw == "off":
+        return None, None
+    if raw in ("12gb", "16gb"):
+        return raw, None
+    if raw in ("24gb", "32gb"):
+        return "24gb", None
+    if raw == "auto":
+        vram_mib = probe_gpu_vram_mib(gpu, runner=runner, which_fn=which_fn)
+        if vram_mib is None:
+            return "16gb", None
+        if vram_mib < 14336:
+            return "12gb", vram_mib
+        if vram_mib < 22528:
+            return "16gb", vram_mib
+        return "24gb", vram_mib
+    raise ConfigError(f"Unsupported --preset {preset!r}; expected one of: {', '.join(PRESET_CHOICES)}")
+
+
+def apply_preset_defaults(
+    args: argparse.Namespace,
+    family: str,
+    tier: str,
+    layout: Layout,
+    *,
+    has_dflash2: bool = False,
+) -> argparse.Namespace:
+    """Return a copy of `args` with recommended tier defaults filled in for unset flags only."""
+    eff = copy.copy(args)
+    if family == "qwen4":
+        if eff.kv_cache is None:
+            eff.kv_cache = "int8"
+        if eff.ctx_size is None:
+            eff.ctx_size = 311296
+        if eff.ple_io is None:
+            eff.ple_io = "direct"
+
+        if tier in ("12gb", "16gb"):
+            if eff.kv_resident is None:
+                eff.kv_resident = 16384
+                if eff.kv_early_pf is None:
+                    eff.kv_early_pf = "on"
+                if eff.kv_early_lead is None:
+                    eff.kv_early_lead = 1
+                if eff.kv_early_max_miss is None:
+                    eff.kv_early_max_miss = 512
+                if eff.kv_early_rows is None:
+                    eff.kv_early_rows = 0
+                if eff.kv_early_hc is None:
+                    eff.kv_early_hc = "on"
+            if not eff.resident_experts:
+                eff.resident_experts = True
+            if eff.exchange_rotate is None:
+                eff.exchange_rotate = "on"
+            if eff.resident_shadow_mb is None:
+                eff.resident_shadow_mb = 1024
+            if eff.shadow_bg_d2h is None:
+                eff.shadow_bg_d2h = 32
+            if eff.adapt_every is None:
+                eff.adapt_every = 1
+            if eff.adapt_decay is None:
+                eff.adapt_decay = 0.85
+            if eff.adapt_nowait is None:
+                eff.adapt_nowait = "on"
+        else:
+            if eff.kv_resident is None:
+                eff.kv_resident = 0
+
+        if has_dflash2:
+            if eff.spec is None:
+                eff.spec = 6 if tier == "12gb" else 8
+            if eff.draft_vocab is None and (layout.server_root / "data" / "draft_vocab_en.bin").is_file():
+                eff.draft_vocab = "en"
+    elif family == "inkling":
+        if eff.chunk is None:
+            eff.chunk = 4096
+        if eff.ctx_size is None:
+            eff.ctx_size = 131072
+        if tier in ("12gb", "16gb"):
+            if eff.kv_cache is None:
+                eff.kv_cache = "kvq"
+            if eff.tier_shadow_mb is None:
+                eff.tier_shadow_mb = 1024
+            if eff.tier_bg_d2h is None:
+                eff.tier_bg_d2h = 6
+        else:
+            if eff.kv_cache is None:
+                eff.kv_cache = "fp8"
+    return eff
+
+
+def _file_stamp(path: Path | None) -> dict[str, Any] | None:
+    if path is None or not path.is_file():
+        return None
+    st = path.stat()
+    return {
+        "name": path.name,
+        "size": st.st_size,
+        "mtime_ns": st.st_mtime_ns,
+    }
+
+
+def _find_raw_qwen4_shard1(target: Path, server_root: Path) -> Path:
+    if target.is_file():
+        return target.resolve()
+    if not target.is_dir():
+        raise ConfigError(f"Model path does not exist: {target}")
+    ggufs = sorted(p for p in target.iterdir() if p.is_file() and p.suffix.lower() == ".gguf")
+    shard1s = [p for p in ggufs if _SHARD1_RE.search(p.name)]
+    if len(shard1s) == 1:
+        return shard1s[0].resolve()
+    if len(shard1s) > 1:
+        names = ", ".join(p.name for p in shard1s)
+        raise ConfigError(
+            f"Multiple Qwen4 shard-1 GGUFs found in {target}: {names}. Pass the specific shard-1 .gguf path."
+        )
+    raw_cands = [
+        p for p in ggufs
+        if not p.name.lower().startswith("mmproj")
+        and not _SHARD2_RE.search(p.name)
+        and (read_gguf_architecture(p, server_root) in QWEN4_GGUF_ARCHS or "qwen4" in p.name.lower())
+    ]
+    if len(raw_cands) == 1:
+        return raw_cands[0].resolve()
+    raise ConfigError(f"Could not find a unique Qwen4 shard-1 GGUF inside {target}")
+
+
+def _find_raw_qwen4_ple(shard1: Path, explicit: str | None) -> Path | None:
+    if explicit:
+        p = Path(explicit).resolve()
+        if not p.is_file():
+            raise ConfigError(f"--ple-gguf file does not exist: {p}")
+        return p
+    if _SHARD1_RE.search(shard1.name):
+        paired = shard1.with_name(_SHARD1_RE.sub("-00002-of-00002.gguf", shard1.name))
+        if paired.is_file():
+            return paired.resolve()
+    cands = [
+        p for p in sorted(shard1.parent.iterdir())
+        if p.is_file()
+        and p.resolve() != shard1.resolve()
+        and p.suffix.lower() == ".gguf"
+        and not p.name.lower().startswith("mmproj")
+        and (_SHARD2_RE.search(p.name) or "ple" in p.name.lower() or "ngram" in p.name.lower())
+    ]
+    if len(cands) == 1:
+        return cands[0].resolve()
+    return None
+
+
+def _find_raw_qwen4_mmproj(shard1: Path, explicit: str | None, no_vision: bool) -> Path | None:
+    if no_vision:
+        return None
+    if explicit:
+        p = Path(explicit).resolve()
+        if not p.is_file():
+            raise ConfigError(f"--mmproj file does not exist: {p}")
+        return p
+    search_dirs = [shard1.parent]
+    if shard1.parent.parent != shard1.parent:
+        search_dirs.append(shard1.parent.parent)
+    for d in search_dirs:
+        if not d.is_dir():
+            continue
+        for name in _PREFERRED_MMPROJ_NAMES:
+            cand = d / name
+            if cand.is_file():
+                return cand.resolve()
+    for p in sorted(shard1.parent.iterdir()):
+        if p.is_file() and p.name.lower().startswith("mmproj") and p.suffix.lower() == ".gguf":
+            return p.resolve()
+    return None
+
+
+def _qwen4_prepared_bundle_dir(shard1: Path, prepare_dir: str | None) -> Path:
+    stem = _SHARD1_RE.sub("", shard1.name)
+    if stem.lower().endswith(".gguf"):
+        stem = stem[:-5]
+    base = Path(prepare_dir).resolve() if prepare_dir else (shard1.parent / ".strata-prepared")
+    return base / stem
+
+
+def _is_prepared_bundle_current(bundle_dir: Path, expected_stamp: dict[str, Any]) -> bool:
+    stamp_path = bundle_dir / ".strata-source.json"
+    if not stamp_path.is_file():
+        return False
+    required = (
+        bundle_dir / QWEN4_BUNDLE_MANIFEST,
+        bundle_dir / "trunk40.gguf",
+        bundle_dir / "ple.gguf",
+        bundle_dir / "expert-profile-40x256.bin",
+        bundle_dir / "pack" / "native_experts.txt",
+    )
+    if not all(p.is_file() for p in required):
+        return False
+    try:
+        recorded = json.loads(stamp_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    return recorded == expected_stamp
+
+
+def _resolve_companion_script(name: str, *, script_path: Path | None = None, layout: Layout | None = None) -> Path:
+    here = (Path(script_path) if script_path is not None else Path(__file__)).resolve().parent
+    cands = [here / name]
+    if layout is not None:
+        cands.append(layout.server_root / name)
+    for cand in cands:
+        if cand.is_file():
+            return cand.resolve()
+    raise ConfigError(
+        f"Auto-prepare script {name!r} was not found beside strata_server.py ({here}). "
+        f"Prepare the model manually first or use a runtime package that bundles {name}."
+    )
+
+
+def plan_auto_prepare_qwen4(
+    model_path: str | Path,
+    args: argparse.Namespace,
+    layout: Layout,
+) -> tuple[Path, Path | None, Path | None, Path, dict[str, Any], bool]:
+    """Compute shard1, ple, mmproj, target bundle dir, source stamp, and whether cached bundle is ready."""
+    target = Path(model_path).resolve()
+    shard1 = _find_raw_qwen4_shard1(target, layout.server_root)
+    ple = _find_raw_qwen4_ple(shard1, args.ple_gguf)
+    mmproj = _find_raw_qwen4_mmproj(shard1, args.mmproj, bool(args.no_vision))
+    bundle_dir = _qwen4_prepared_bundle_dir(shard1, getattr(args, "prepare_dir", None))
+    stamp: dict[str, Any] = {
+        "schema": AUTO_PREPARE_SCHEMA,
+        "shard1": _file_stamp(shard1),
+        "ple": _file_stamp(ple),
+        "mmproj": _file_stamp(mmproj),
+    }
+    ready = _is_prepared_bundle_current(bundle_dir, stamp)
+    return shard1, ple, mmproj, bundle_dir, stamp, ready
+
+
+def auto_prepare_qwen4(
+    model_path: str | Path,
+    args: argparse.Namespace,
+    layout: Layout,
+    *,
+    runner: Callable[..., Any] = subprocess.run,
+    python_exe: str | None = None,
+    script_path: Path | None = None,
+    err=None,
+) -> Path:
+    """Prepare raw Qwen4 GGUF shard(s) once into a cached bundle directory and return its path."""
+    stderr = sys.stderr if err is None else err
+    shard1, ple, mmproj, bundle_dir, stamp, ready = plan_auto_prepare_qwen4(model_path, args, layout)
+    if ready:
+        print(f"[strata_server] reusing prepared Qwen4 bundle: {bundle_dir}", file=stderr, flush=True)
+        return bundle_dir
+
+    prep_script = _resolve_companion_script("prepare_qwen4_gguf.py", script_path=script_path, layout=layout)
+    py = python_exe or sys.executable
+    bundle_dir.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        py, str(prep_script),
+        "--gguf", str(shard1),
+        "--out", str(bundle_dir),
+        "--link-ple",
+        "--no-sha256",
+        "--force",
+    ]
+    if ple is not None:
+        cmd.extend(["--ple-gguf", str(ple)])
+    if mmproj is not None:
+        cmd.extend(["--mmproj", str(mmproj)])
+
+    print(
+        f"[strata_server] first-time Qwen4 GGUF preparation -> {bundle_dir} (this runs once and is cached)...",
+        file=stderr,
+        flush=True,
+    )
+    res = runner(cmd, check=False)
+    rc = 0 if res is None else int(getattr(res, "returncode", 0))
+    if rc != 0:
+        raise ConfigError(f"Auto-preparation of Qwen4 GGUF failed (prepare_qwen4_gguf.py exit {rc})")
+
+    (bundle_dir / ".strata-source.json").write_text(json.dumps(stamp, indent=2) + "\n", encoding="utf-8")
+    return bundle_dir
+
+
+def auto_prepare_dflash2(
+    draft_model: str | None,
+    args: argparse.Namespace,
+    layout: Layout,
+    *,
+    runner: Callable[..., Any] = subprocess.run,
+    python_exe: str | None = None,
+    script_path: Path | None = None,
+    err=None,
+) -> str | None:
+    """If `draft_model` is a raw DFlash2 safetensors folder/file, pack it once to q4_0-selq4 .pack."""
+    if not draft_model:
+        return None
+    p = Path(draft_model).resolve()
+    if p.is_file() and p.suffix.lower() == ".pack":
+        return str(p)
+
+    src_dir: Path | None = None
+    st_file: Path | None = None
+    cfg_file: Path | None = None
+    if p.is_dir():
+        cand_st = p / "model.safetensors"
+        cand_cfg = p / "config.json"
+        if cand_st.is_file() and cand_cfg.is_file():
+            src_dir, st_file, cfg_file = p, cand_st, cand_cfg
+    elif p.is_file() and p.suffix.lower() == ".safetensors":
+        cand_cfg = p.parent / "config.json"
+        if cand_cfg.is_file():
+            src_dir, st_file, cfg_file = p.parent, p, cand_cfg
+
+    if src_dir is None or st_file is None or cfg_file is None:
+        return draft_model
+
+    stderr = sys.stderr if err is None else err
+    stem = re.sub(r"[^a-z0-9._-]+", "-", src_dir.name.lower()).strip("-.") or "dflash2"
+    out_dir = Path(args.prepare_dir).resolve() if getattr(args, "prepare_dir", None) else src_dir
+    out_pack = out_dir / f"{stem}.q4_0-selq4.pack"
+    stamp_path = out_pack.with_name(out_pack.name + ".source.json")
+    expected_stamp = {
+        "schema": AUTO_PREPARE_SCHEMA,
+        "format": "q4_0-selq4",
+        "safetensors": _file_stamp(st_file),
+        "config": _file_stamp(cfg_file),
+    }
+
+    if out_pack.is_file() and stamp_path.is_file():
+        try:
+            recorded = json.loads(stamp_path.read_text(encoding="utf-8"))
+            if recorded == expected_stamp and out_pack.read_bytes()[:4] == b"DF2P":
+                print(f"[strata_server] reusing packed DFlash2 drafter: {out_pack}", file=stderr, flush=True)
+                return str(out_pack)
+        except (OSError, ValueError):
+            pass
+
+    pkg_script = _resolve_companion_script("package_dflash2_hf.py", script_path=script_path, layout=layout)
+    py = python_exe or sys.executable
+    out_dir.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        py, str(pkg_script),
+        "--local-dir", str(src_dir),
+        "--safetensors-file", st_file.name,
+        "--format", "q4_0-selq4",
+        "--out", str(out_pack),
+        "--no-sha256",
+        "--force",
+    ]
+    print(
+        f"[strata_server] first-time DFlash2 packing -> {out_pack} (this runs once and is cached)...",
+        file=stderr,
+        flush=True,
+    )
+    res = runner(cmd, check=False)
+    rc = 0 if res is None else int(getattr(res, "returncode", 0))
+    if rc != 0 or not out_pack.is_file():
+        raise ConfigError(f"Auto-packing DFlash2 drafter failed (package_dflash2_hf.py exit {rc})")
+
+    stamp_path.write_text(json.dumps(expected_stamp, indent=2) + "\n", encoding="utf-8")
+    return str(out_pack)
 
 
 def _validate_args(args: argparse.Namespace) -> None:
@@ -1528,23 +1981,87 @@ def main(
         if not args.model:
             raise ConfigError("Either --model PATH or --config PATH is required (or pass --version)")
 
-        detected = detect_family(args.model, args.family, server_root=layout.server_root)
+        try:
+            detected = detect_family(args.model, args.family, server_root=layout.server_root)
+        except RawQwen4Error:
+            if not args.auto_prepare:
+                raise
+            shard1, ple, mmproj, bundle_dir, _stamp, ready = plan_auto_prepare_qwen4(args.model, args, layout)
+            if args.print_config and not ready:
+                tier, vram_mib = resolve_vram_preset(args.preset, gpu=args.gpu, runner=runner)
+                plan_obj: dict[str, Any] = {
+                    "auto_prepare_pending": True,
+                    "family": "qwen4",
+                    "shard1": str(shard1),
+                    "ple_gguf": str(ple) if ple else None,
+                    "mmproj": str(mmproj) if mmproj else None,
+                    "prepared_bundle_dir": str(bundle_dir),
+                    "preset": args.preset,
+                    "resolved_tier": tier,
+                    "detected_vram_mib": vram_mib,
+                }
+                print(json.dumps(plan_obj, indent=2))
+                return 0
+            prepared_dir = auto_prepare_qwen4(
+                args.model,
+                args,
+                layout,
+                runner=runner,
+                script_path=script_path,
+            )
+            detected = detect_family(prepared_dir, "qwen4", server_root=layout.server_root)
+
+        effective_args = args
+        if detected.family == "qwen4" and args.auto_prepare and args.draft_model and not args.print_config:
+            packed_draft = auto_prepare_dflash2(
+                args.draft_model,
+                args,
+                layout,
+                runner=runner,
+                script_path=script_path,
+            )
+            if packed_draft != args.draft_model:
+                effective_args = copy.copy(args)
+                effective_args.draft_model = packed_draft
+
+        tier, vram_mib = resolve_vram_preset(effective_args.preset, gpu=effective_args.gpu, runner=runner)
+        if tier is not None:
+            has_df2 = (
+                detected.family == "qwen4"
+                and str(effective_args.drafting or "auto").strip().lower() != "off"
+                and detected.bundle_dir is not None
+                and _find_qwen4_dflash2(detected.bundle_dir, detected.manifest, effective_args.draft_model) is not None
+            )
+            vram_note = f" (detected {vram_mib} MiB VRAM)" if vram_mib is not None else ""
+            print(
+                f"[strata_server] preset={effective_args.preset} -> {tier}{vram_note} for {detected.family}",
+                file=sys.stderr,
+                flush=True,
+            )
+            effective_args = apply_preset_defaults(
+                effective_args,
+                detected.family,
+                tier,
+                layout,
+                has_dflash2=has_df2,
+            )
+
         if detected.family == "inkling":
-            cfg = build_inkling_config(args, detected, layout, environ=environ)
+            cfg = build_inkling_config(effective_args, detected, layout, environ=environ)
         else:
-            cfg = build_qwen4_config(args, detected, layout)
+            cfg = build_qwen4_config(effective_args, detected, layout)
 
         if args.print_config:
             print(json.dumps(cfg, indent=2))
             return 0
 
         # Validate API key before writing temporary files or touching tokenizer
-        resolve_api_key(args, environ=environ)
+        resolve_api_key(effective_args, environ=environ)
 
         tmp_tok_dir: Path | None = None
         tmp_cfg_path: Path | None = None
         try:
-            if detected.family == "inkling" and not args.tokenizer:
+            if detected.family == "inkling" and not effective_args.tokenizer:
                 tmp_tok_dir = _maybe_extract_gguf_tokenizer(cfg, detected.model_path, layout.server_root)
 
             with tempfile.NamedTemporaryFile(
@@ -1557,7 +2074,7 @@ def main(
                 tmp_cfg_path = Path(fh.name)
                 json.dump(cfg, fh, indent=2)
 
-            server_argv = build_server_argv(tmp_cfg_path, args, environ=environ)
+            server_argv = build_server_argv(tmp_cfg_path, effective_args, environ=environ)
             serve_server = None
             if server_main is None:
                 ensure_import_paths(layout.server_root)

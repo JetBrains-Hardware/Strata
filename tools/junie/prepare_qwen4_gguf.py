@@ -195,15 +195,18 @@ def _import_strata_server():
 
 def default_tools_dir(script_path: Path | None = None) -> Path:
     here = (Path(script_path) if script_path is not None else Path(__file__)).resolve().parent
-    candidates = (
-        here.parents[1] / "terminal" / "tools" if len(here.parents) >= 2 else here / "tools",
+    candidates = [
         here / "tools",
+        *( [here.parents[1] / "terminal" / "tools"] if len(here.parents) >= 2 else [] ),
         here.parent / "tools",
-    )
+    ]
+    for cand in candidates:
+        if cand.is_dir() and (cand / "qwen4_split_gguf.py").is_file():
+            return cand
     for cand in candidates:
         if cand.is_dir():
             return cand
-    return candidates[0]
+    return candidates[-1]
 
 
 def default_data_dir(tools_dir: Path, script_path: Path | None = None) -> Path:

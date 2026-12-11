@@ -657,9 +657,17 @@ def create_pack_zip(
     return out_zip, digest
 
 
-def default_pack_script() -> Path:
-    repo_root = Path(__file__).resolve().parents[2]
-    return repo_root / "terminal" / "tools" / "dflash2_pack.py"
+def default_pack_script(script_path: Path | None = None) -> Path:
+    here = (Path(script_path) if script_path is not None else Path(__file__)).resolve().parent
+    candidates = [
+        here / "tools" / "dflash2_pack.py",
+        *( [here.parents[1] / "terminal" / "tools" / "dflash2_pack.py"] if len(here.parents) >= 2 else [] ),
+        here.parent / "tools" / "dflash2_pack.py",
+    ]
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return candidates[-1]
 
 
 def check_pack_dependencies() -> None:

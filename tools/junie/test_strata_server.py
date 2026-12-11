@@ -1511,5 +1511,276 @@ class TestOpenAIInputTokensEndpoint(unittest.TestCase):
         self.assertIs(S.make_handler, orig_make_handler)
 
 
+class TestPresetAndAutoPrepare(unittest.TestCase):
+    def test_resolve_vram_preset_tiers_and_auto_detection(self):
+        def fake_smi(mib_output: str):
+            def _runner(cmd, **kw):
+                return subprocess.CompletedProcess(cmd, 0, stdout=mib_output, stderr="")
+            return _runner
+
+        self.assertEqual(strata_server.resolve_vram_preset("off"), (None, None))
+        self.assertEqual(strata_server.resolve_vram_preset("12gb"), ("12gb", None))
+        self.assertEqual(strata_server.resolve_vram_preset("16gb"), ("16gb", None))
+        self.assertEqual(strata_server.resolve_vram_preset("24gb"), ("24gb", None))
+        self.assertEqual(strata_server.resolve_vram_preset("32gb"), ("24gb", None))
+
+        self.assertEqual(
+            strata_server.resolve_vram_preset("auto", runner=fake_smi("12288\n"), which_fn=lambda _: "nvidia-smi"),
+            ("12gb", 12288),
+        )
+        self.assertEqual(
+            strata_server.resolve_vram_preset("auto", runner=fake_smi("16303\n"), which_fn=lambda _: "nvidia-smi"),
+            ("16gb", 16303),
+        )
+        self.assertEqual(
+            strata_server.resolve_vram_preset("auto", runner=fake_smi("32607\n"), which_fn=lambda _: "nvidia-smi"),
+            ("24gb", 32607),
+        )
+        # Fallback when nvidia-smi is unavailable -> safe 16gb tier
+        self.assertEqual(
+            strata_server.resolve_vram_preset("auto", which_fn=lambda _: None),
+            ("16gb", None),
+        )
+
+    def test_qwen4_preset_12gb_16gb_24gb_and_explicit_overrides(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bin_dir = root / "bin"
+            _touch(strata_server.expected_binary_path(bin_dir, "strata"))
+            bundle = _make_qwen4_bundle(root / "bundle", with_manifest=True)
+            df2 = _touch(bundle / "qwen4-35b-a3b-dflash2-incoai.q4_0-selq4.pack", b"DF2P")
+            layout = strata_server.Layout("source", REPO_ROOT / "terminal", bin_dir, None)
+            detected = strata_server.detect_family(bundle, "auto", server_root=layout.server_root)
+
+            # 16 GB preset with DFlash2 -> streamed KV + resident experts + spec 8 + draft-vocab en
+            args_16 = strata_server.build_parser().parse_args(["--model", str(bundle), "--draft-model", str(df2)])
+            eff_16 = strata_server.apply_preset_defaults(args_16, "qwen4", "16gb", layout, has_dflash2=True)
+            cfg_16 = strata_server.build_qwen4_config(eff_16, detected, layout)
+            ea_16 = cfg_16["args"]
+            self.assertEqual(ea_16[ea_16.index("--kv") + 1], "int8")
+            self.assertEqual(ea_16[ea_16.index("--max-context") + 1], "311296")
+            self.assertEqual(ea_16[ea_16.index("--kv-resident") + 1], "16384")
+            self.assertIn("--resident-experts", ea_16)
+            self.assertEqual(ea_16[ea_16.index("--ple-io") + 1], "direct")
+            self.assertEqual(ea_16[ea_16.index("--spec") + 1], "8")
+            self.assertIn("--mtp-draft-vocab", ea_16)
+            self.assertTrue(ea_16[ea_16.index("--mtp-draft-vocab") + 1].endswith("draft_vocab_en.bin"))
+
+            # 12 GB preset -> spec 6
+            args_12 = strata_server.build_parser().parse_args(["--model", str(bundle), "--draft-model", str(df2)])
+            eff_12 = strata_server.apply_preset_defaults(args_12, "qwen4", "12gb", layout, has_dflash2=True)
+            cfg_12 = strata_server.build_qwen4_config(eff_12, detected, layout)
+            self.assertEqual(cfg_12["args"][cfg_12["args"].index("--spec") + 1], "6")
+
+            # 24/32 GB preset -> full VRAM kv-resident 0, no resident-experts, spec 8
+            args_32 = strata_server.build_parser().parse_args(["--model", str(bundle), "--draft-model", str(df2)])
+            eff_32 = strata_server.apply_preset_defaults(args_32, "qwen4", "24gb", layout, has_dflash2=True)
+            cfg_32 = strata_server.build_qwen4_config(eff_32, detected, layout)
+            self.assertEqual(cfg_32["args"][cfg_32["args"].index("--kv-resident") + 1], "0")
+            self.assertNotIn("--resident-experts", cfg_32["args"])
+            self.assertEqual(cfg_32["args"][cfg_32["args"].index("--spec") + 1], "8")
+
+            # Explicit CLI override beats preset default
+            args_ov = strata_server.build_parser().parse_args([
+                "--model", str(bundle), "--ctx-size", "65536", "--spec", "4", "--draft-model", str(df2),
+            ])
+            eff_ov = strata_server.apply_preset_defaults(args_ov, "qwen4", "16gb", layout, has_dflash2=True)
+            cfg_ov = strata_server.build_qwen4_config(eff_ov, detected, layout)
+            self.assertEqual(cfg_ov["args"][cfg_ov["args"].index("--max-context") + 1], "65536")
+            self.assertEqual(cfg_ov["args"][cfg_ov["args"].index("--spec") + 1], "4")
+
+    def test_inkling_preset_16gb_and_32gb(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bin_dir = root / "bin"
+            _touch(strata_server.expected_binary_path(bin_dir, "strata-inkling"))
+            model = _write_minimal_gguf(root / "Inkling-2-Mini-UD-Q3_K_XL.gguf", {"general.architecture": "inkling2"})
+            layout = strata_server.Layout("source", REPO_ROOT / "terminal", bin_dir, None)
+            detected = strata_server.detect_family(model, "auto", server_root=layout.server_root)
+
+            args_16 = strata_server.build_parser().parse_args(["--model", str(model)])
+            eff_16 = strata_server.apply_preset_defaults(args_16, "inkling", "16gb", layout)
+            cfg_16 = strata_server.build_inkling_config(eff_16, detected, layout)
+            self.assertEqual(cfg_16["args"][cfg_16["args"].index("--kv") + 1], "kvq")
+            self.assertEqual(cfg_16["args"][cfg_16["args"].index("--chunk") + 1], "4096")
+            self.assertEqual(cfg_16["args"][cfg_16["args"].index("--tier-shadow-mb") + 1], "1024")
+
+            args_32 = strata_server.build_parser().parse_args(["--model", str(model)])
+            eff_32 = strata_server.apply_preset_defaults(args_32, "inkling", "24gb", layout)
+            cfg_32 = strata_server.build_inkling_config(eff_32, detected, layout)
+            self.assertEqual(cfg_32["args"][cfg_32["args"].index("--kv") + 1], "fp8")
+            self.assertNotIn("--tier-shadow-mb", cfg_32["args"])
+
+    def test_auto_prepare_qwen4_runs_once_then_reuses_cache(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bin_dir = root / "bin"
+            _touch(strata_server.expected_binary_path(bin_dir, "strata"))
+            raw_dir = root / "raw"
+            shard1 = _write_minimal_gguf(
+                raw_dir / "Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf",
+                {"general.architecture": "qwen4exp"},
+            )
+            shard2 = _touch(raw_dir / "Qwen4-35B-A3B-UD-Q3_K_XL-00002-of-00002.gguf", b"ple")
+            mmproj = _touch(root / "mmproj-BF16.gguf", b"mmproj")  # parent dir auto-discovery
+            layout = strata_server.Layout("source", REPO_ROOT / "terminal", bin_dir, None)
+
+            calls: list[list[str]] = []
+
+            def fake_runner(cmd: list[str], **kw):
+                calls.append(cmd)
+                out_dir = Path(cmd[cmd.index("--out") + 1])
+                out_dir.mkdir(parents=True, exist_ok=True)
+                _write_minimal_gguf(out_dir / "trunk40.gguf", {"general.architecture": "qwen4exp"})
+                _touch(out_dir / "ple.gguf", b"ple")
+                _touch(out_dir / "expert-profile-40x256.bin", b"STRP")
+                _touch(out_dir / "pack" / "native_experts.txt", b"experts")
+                _touch(out_dir / "pack" / "tokenizer" / "vocab.json", b"{}")
+                _touch(out_dir / "mmproj-BF16.gguf", b"mmproj")
+                (out_dir / "qwen4-bundle.json").write_text(
+                    json.dumps({
+                        "schema_version": 1,
+                        "model_name": "Qwen4-35B-A3B-UD-Q3_K_XL",
+                        "trunk": "trunk40.gguf",
+                        "ple_gguf": "ple.gguf",
+                        "pack": "pack",
+                        "expert_profile": "expert-profile-40x256.bin",
+                        "mmproj": "mmproj-BF16.gguf",
+                    }),
+                    encoding="utf-8",
+                )
+                return subprocess.CompletedProcess(cmd, 0)
+
+            args = strata_server.build_parser().parse_args([
+                "--model", str(shard1),
+                "--auto-prepare",
+                "--preset", "16gb",
+            ])
+
+            # 1) --print-config before preparation prints pending plan without invoking prepare script
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc_plan = strata_server.main(
+                    ["--bin-dir", str(bin_dir), "--model", str(shard1), "--auto-prepare", "--preset", "16gb", "--print-config"],
+                    runner=fake_runner,
+                )
+            self.assertEqual(rc_plan, 0)
+            self.assertEqual(len(calls), 0)
+            plan_json = json.loads(buf.getvalue())
+            self.assertTrue(plan_json["auto_prepare_pending"])
+            self.assertEqual(plan_json["ple_gguf"], str(shard2.resolve()))
+            self.assertEqual(plan_json["mmproj"], str(mmproj.resolve()))
+            self.assertEqual(plan_json["resolved_tier"], "16gb")
+
+            # 2) First real auto-prepare invokes prepare_qwen4_gguf.py once
+            prepared_1 = strata_server.auto_prepare_qwen4(
+                shard1, args, layout, runner=fake_runner, err=io.StringIO()
+            )
+            self.assertEqual(len(calls), 1)
+            self.assertIn("--ple-gguf", calls[0])
+            self.assertIn("--mmproj", calls[0])
+            self.assertTrue((prepared_1 / ".strata-source.json").is_file())
+
+            # 3) Second call reuses cached bundle with zero subprocess calls
+            prepared_2 = strata_server.auto_prepare_qwen4(
+                raw_dir, args, layout, runner=fake_runner, err=io.StringIO()
+            )
+            self.assertEqual(prepared_2, prepared_1)
+            self.assertEqual(len(calls), 1)
+
+    def test_auto_prepare_dflash2_packs_once_and_reuses(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            df_dir = root / "incoai-dflash2"
+            _touch(df_dir / "model.safetensors", b"weights")
+            _touch(df_dir / "config.json", b"{}")
+            layout = strata_server.Layout("source", REPO_ROOT / "terminal", root, None)
+
+            calls: list[list[str]] = []
+
+            def fake_runner(cmd: list[str], **kw):
+                calls.append(cmd)
+                out_pack = Path(cmd[cmd.index("--out") + 1])
+                _touch(out_pack, b"DF2P" + b"\x00" * 4096)
+                return subprocess.CompletedProcess(cmd, 0)
+
+            args = strata_server.build_parser().parse_args(["--auto-prepare"])
+            packed_1 = strata_server.auto_prepare_dflash2(
+                str(df_dir), args, layout, runner=fake_runner, err=io.StringIO()
+            )
+            self.assertEqual(len(calls), 1)
+            self.assertTrue(str(packed_1).endswith("incoai-dflash2.q4_0-selq4.pack"))
+
+            packed_2 = strata_server.auto_prepare_dflash2(
+                str(df_dir), args, layout, runner=fake_runner, err=io.StringIO()
+            )
+            self.assertEqual(packed_2, packed_1)
+            self.assertEqual(len(calls), 1)
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows PowerShell launcher test")
+    def test_run_strata_ps1_positional_ggufs_and_dry_run(self):
+        ps1 = HERE / "run-strata.ps1"
+        self.assertTrue(ps1.is_file())
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            bin_dir = root / "bin"
+            _touch(strata_server.expected_binary_path(bin_dir, "strata"))
+            _touch(strata_server.expected_binary_path(bin_dir, "strata-inkling"))
+
+            # 1) Raw Qwen4 shard1 + shard2 + mmproj + .pack passed positionally with -DryRun
+            raw_dir = root / "qwen4-raw"
+            shard1 = _write_minimal_gguf(
+                raw_dir / "Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf",
+                {"general.architecture": "qwen4exp"},
+            )
+            shard2 = _touch(raw_dir / "Qwen4-35B-A3B-UD-Q3_K_XL-00002-of-00002.gguf", b"ple")
+            mmproj = _touch(raw_dir / "mmproj-BF16.gguf", b"mmproj")
+            df2 = _touch(raw_dir / "qwen4-35b-a3b-dflash2-incoai.q4_0-selq4.pack", b"DF2P")
+
+            res = subprocess.run(
+                [
+                    "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                    "-File", str(ps1),
+                    str(shard1), str(shard2), str(mmproj), str(df2),
+                    "-Tier", "16gb",
+                    "-DryRun",
+                    "--bin-dir", str(bin_dir),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(res.returncode, 0, msg=f"stdout={res.stdout}\nstderr={res.stderr}")
+            plan = json.loads(res.stdout)
+            self.assertTrue(plan["auto_prepare_pending"])
+            self.assertEqual(plan["ple_gguf"], str(shard2.resolve()))
+            self.assertEqual(plan["mmproj"], str(mmproj.resolve()))
+            self.assertEqual(plan["resolved_tier"], "16gb")
+
+            # 2) Inkling GGUF passed positionally with -Tier 32gb -DryRun -> full synthesized config
+            ink = _write_minimal_gguf(
+                root / "Inkling-2-Mini-UD-Q3_K_XL.gguf",
+                {"general.architecture": "inkling2"},
+            )
+            res2 = subprocess.run(
+                [
+                    "powershell", "-NoProfile", "-ExecutionPolicy", "Bypass",
+                    "-File", str(ps1),
+                    str(ink),
+                    "-Tier", "32gb",
+                    "-DryRun",
+                    "--bin-dir", str(bin_dir),
+                ],
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(res2.returncode, 0, msg=f"stdout={res2.stdout}\nstderr={res2.stderr}")
+            cfg = json.loads(res2.stdout)
+            self.assertEqual(cfg["arch"], strata_server.INKLING_ARCH)
+            self.assertEqual(cfg["args"][cfg["args"].index("--kv") + 1], "fp8")
+            self.assertEqual(cfg["args"][cfg["args"].index("--max-context") + 1], "131072")
+
+
 if __name__ == "__main__":
     unittest.main()
