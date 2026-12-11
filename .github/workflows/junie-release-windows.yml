@@ -100,6 +100,39 @@ jobs:
             throw "ninja --version failed after installation with exit code $LASTEXITCODE"
           }
 
+      # Git for Windows 2.56.1.windows.2 (rolled out in windows-2022 20261207.389.1) dropped
+      # unzip, which ggml-org/ccache-action@v1.2.24 invokes via Git's sh.exe to extract ccache
+      # (see hendrikmuhs/ccache-action#487). Ensure unzip is on PATH before running ccache-action.
+      - name: Ensure unzip is installed
+        shell: pwsh
+        run: |
+          Set-StrictMode -Version Latest
+          $ErrorActionPreference = 'Stop'
+          if (Get-Command -Name 'unzip' -ErrorAction SilentlyContinue) {
+            $ver = & unzip -v
+            if ($LASTEXITCODE -eq 0) {
+              $ver | Select-Object -First 1
+              Write-Host "unzip is already installed."
+              exit 0
+            }
+          }
+          Write-Host "Installing unzip via Chocolatey..."
+          & choco install unzip -y --no-progress
+          if ($LASTEXITCODE -ne 0) {
+            throw "choco install unzip failed with exit code $LASTEXITCODE"
+          }
+          $chocoBin = Join-Path $env:ProgramData 'chocolatey\bin'
+          if (Test-Path -LiteralPath $chocoBin -PathType Container) {
+            $env:PATH = "$chocoBin;$env:PATH"
+            $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+            [System.IO.File]::AppendAllText($env:GITHUB_PATH, "$chocoBin`n", $utf8NoBom)
+          }
+          $ver = & unzip -v
+          if ($LASTEXITCODE -ne 0) {
+            throw "unzip -v failed after installation with exit code $LASTEXITCODE"
+          }
+          $ver | Select-Object -First 1
+
       # Note on ccache + MSVC /Z7:
       # When -UseCcache is passed, tools/junie/build_windows_cuda.py configures engine/ with
       # -DSTRATA_KEEP_SYMBOLS=ON so engine/cmake/strata_symbols.cmake emits /Z7 (embedded debug
