@@ -1,0 +1,41 @@
+Engine code ported from sergqwer/strata-nvfp4 (MIT License)
+===========================================================
+
+Parts of the Qwen4 CUDA engine in this fork are ported from sergqwer/strata-nvfp4
+(https://github.com/sergqwer/strata-nvfp4, authored by sergqwer / sergiywith,
+v0.2.15-nvfp4.9, commit 29156b37dd880b409fe84daee252cc15ce547ccb):
+
+  engine/src/kernels/cuda/hc8_read.cuh
+  engine/src/kernels/cuda/fused_gr.cu
+  engine/include/strata/kernels/fused_gr.hpp   8-bit repacked hyper-connection read (hc8)
+  engine/src/core/native_dense.cpp             single-slab dense weight allocation (STRATA_DENSE_SLAB)
+  engine/src/program/generate.cpp              persistent AdaptWorker and STRATA_ADAPT_EARLY
+  engine/include/strata/core/verify.hpp        Verifier::set_served_hook
+
+For the 8-bit hyper-connection read (hc8), sergqwer/strata-nvfp4 itself credits
+Basalt (Jesús Gulfo, MIT); see notices/BASALT-MIT.txt for the full lineage and
+Basalt license text.
+
+sergqwer/strata-nvfp4 is distributed under the MIT License:
+
+MIT License
+
+Copyright (c) 2026 Niko1221 and the Strata contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

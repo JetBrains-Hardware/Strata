@@ -1,0 +1,51 @@
+Basalt engine code ported or adapted from jesdga95/basalt (MIT License)
+=======================================================================
+
+Parts of the Qwen4 CUDA engine in this fork are ported or adapted from Basalt
+(https://github.com/jesdga95/basalt, v0.7.2, commit c696074aa19b348df8efcdf2ce5da31f3a61293e):
+
+  engine/src/kernels/cuda/dense_tc.cu          persistent INT8 tensor-core dense GEMM
+  engine/src/kernels/cuda/gdn_window.cu        fused GDN recurrence window kernel
+  engine/src/kernels/cuda/mid_chain.cu         persistent cooperative GDN mid-chain
+  engine/src/kernels/cuda/mid_chain_kernel.cuh GDN mid-chain device kernel
+  engine/src/kernels/cuda/mid_chain_bound.cuh  GDN mid-chain loop bounds
+  engine/src/kernels/cuda/mid_chain_tma.cuh    GDN mid-chain TMA helpers
+  engine/src/kernels/cuda/wait_abort.cu        bounded cooperative wait guard
+  engine/src/kernels/cuda/qsa_dec_fused.cu     fused QSA decode pre/post kernels
+  engine/src/kernels/cuda/qsa_mid.cu           QSA mid-stage fused merge + Q8_1
+  engine/src/kernels/cuda/qsa_decode_attn.cu   fused QSA decode attention additions
+  engine/src/kernels/cuda/qsa_select.cu        register-resident block scores and cluster top-k
+  engine/include/strata/program/loan_return.hpp
+  engine/src/prefill/prefill.cpp
+  engine/src/program/generate.cpp              dynamic prefill expert-loan design and async return
+
+In addition, the 8-bit hyper-connection read in engine/src/kernels/cuda/hc8_read.cuh
+was ported via sergqwer/strata-nvfp4 (see notices/STRATA-NVFP4-MIT.txt), which itself
+credits Basalt for that kernel. Upstream engine/src/inkling2/hip/ink_hip_df2.hip.h also
+references this notice for selector and top-16 extraction code adapted from the same author.
+Basalt also guided our independent implementations of dynamic draft-head context rows,
+pruned selector codebook caching in VRAM, and verify-graph PDL wiring.
+
+Basalt is distributed under the MIT License:
+
+MIT License
+
+Copyright (c) 2026 Jesús Gulfo
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

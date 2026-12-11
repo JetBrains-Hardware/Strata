@@ -1958,7 +1958,8 @@ __device__ __forceinline__ void row_dot_20_sub16(const uint8_t* row, const block
     }
 }
 
-// 16-lane sub-warp row dot for K = nb * ipb == 80 (or 64 for n_embd == 2048):
+// 16-lane sub-warp row dot for K = nb * ipb == 80 (or 64 for n_embd == 2048; q4_lite support ported from
+// upstream Niko1221/Strata PR #7993 by li-yifei, MIT License, notices/UPSTREAM-PRS-MIT.txt):
 // 2 rows per warp (16 rows per 256-thread block), 100% active lanes, bitwise identical addition tree to row_dot_multi.
 // NITEMS > 0 fixes the count at compile time (64 or 80); NITEMS == 0 uses the runtime nitems (64 or 80) without
 // duplicating the call site.

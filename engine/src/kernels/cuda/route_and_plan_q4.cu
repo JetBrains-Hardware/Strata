@@ -1,5 +1,7 @@
 // src/kernels/cuda/route_and_plan_q4.cu - the qwen4-opt fused 256 x 8 router + all-resident expert plan (route_and_plan_256x8,
 // see include/strata/kernels/verify_kernels.hpp), split out of verify_kernels.cu.
+// Fast-math split and router bit-match ported from upstream Niko1221/Strata PR #9187 by DevDock-AI
+// (MIT License, notices/UPSTREAM-PRS-MIT.txt).
 //
 // Built with --use_fast_math like native_router.cu (cmake/strata_gpu_engine.cmake): the fused router must give the same ids and
 // the same weight bits as native_router_topk_logits, whose expf / divide are the fast-math forms.  Inside verify_kernels.cu

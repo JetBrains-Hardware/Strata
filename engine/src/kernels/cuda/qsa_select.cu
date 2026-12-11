@@ -2811,6 +2811,8 @@ bool scores_early_exit() {
 
 #if !defined(__HIPCC__)
 // STRATA_SELECT_LONG (verify.cpp): the long-context decode select, qsa_block_scores_long / qsa_block_topk_long.
+// Enabled across all CUDA builds and updated with __match_any_sync / NQ=16 DX scores from upstream
+// Niko1221/Strata PRs #8516 and #8527 by osnoser1 (MIT License, notices/UPSTREAM-PRS-MIT.txt).
 // ---- decode block scores bit for bit block_scores_multi_kernel's, without its shuffles (STRATA_SCORES_DX, default on
 // 6.x, under STRATA_SELECT_LONG).  The multi kernel gives a block to a warp and pays 5 shuffles per head per (block, query) for 4 products per
 // lane: on GP100 a decode window's call costs ~88 us more per query at 300K cells.  Here lane i of warp h builds, for

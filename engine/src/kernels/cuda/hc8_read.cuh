@@ -1,6 +1,8 @@
 // src/kernels/cuda/hc8_read.cuh - included by fused_gr.cu inside its anonymous namespace (GrMulti, gr_q8_tail, the
 // PDL helpers).  The hyper-connection read of a verify window on 8-bit weights, built for NVIDIA sm_120
 // (STRATA_HC_Q8=1 on CUDA; STRATA_HC8_NV=0 keeps the gfx12-built Q8_0 kernels above).  See NOTES-hc8.md.
+// Ported from sergqwer/strata-nvfp4 (MIT License, notices/STRATA-NVFP4-MIT.txt), which ports the 8-bit
+// hyper-connection read from jesdga95/basalt (MIT License, notices/BASALT-MIT.txt).
 //
 // Weights: the Q8_0 copies of w_down / w_up, repacked in place at load (fused_gr_hc8_repack) into the int8 codes,
 // row-major and 16-byte aligned, followed by one fp16 scale per 32 codes (block order) - the same bytes as Q8_0, so

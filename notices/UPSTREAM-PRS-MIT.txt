@@ -1,0 +1,50 @@
+Cherry-picked upstream Niko1221/Strata pull requests and format compatibility (MIT License)
+===========================================================================================
+
+This fork cherry-picks engine optimizations from the following open pull requests
+submitted to upstream Niko1221/Strata (https://github.com/Niko1221/Strata, MIT License):
+
+  PR #7993  li-yifei
+            engine/src/kernels/cuda/iq_kernels.cu
+            16-lane sub-warp gate/up paths for q4_lite (n_embd=2048).
+
+  PR #8516  osnoser1 (Alfonso Andrés López Molina)
+            engine/src/kernels/cuda/qsa_select.cu
+            Build opt-in STRATA_SELECT_LONG multi-CTA top-k and DX block scores on all CUDA builds.
+
+  PR #8527  osnoser1 (Alfonso Andrés López Molina)
+            engine/src/kernels/cuda/qsa_select.cu
+            __match_any_sync histogram on sm_70+ and NQ=16 block_scores_dx.
+
+  PR #9141  zacharyblasczyk (Zachary Blasczyk)
+            (consolidating #9069 / #9077 and related CUDA tier-1 improvements)
+            engine/src/kernels/cuda/moe_sh9_q4.cuh, iq_kernels.cu, verify_kernels.cu,
+            kv_stream.cu, dflash2.cu
+            STRATA_IQ3_SH9, STRATA_GDN_PIPE_T8 / GDN_W64_PIPE, STRATA_KV_STREAM_FAST,
+            and STRATA_DF2_SM120_GEMM.
+
+  PR #9160  zacharyblasczyk (Zachary Blasczyk)
+            engine/src/kernels/cuda/qsa_prompt_attn.cu
+            Free-Half m16n8k32 radix folding for QSA prompt attention.
+
+  PR #9187  DevDock-AI
+            engine/src/kernels/cuda/route_and_plan_q4.cu,
+            engine/src/kernels/route_and_plan_parity.cpp
+            Fused router + plan bit-matching native_router_topk_logits.
+
+  PR #9204  joshuaswarren (Joshua Warren)
+            engine/src/q4lite/q4_gdn.cu
+            Run q4_lite GDN commit through the state-only kernel.
+
+  PR #9292  osnoser1 (Alfonso Andrés López Molina)
+            engine/src/kernels/cpu/native_expert.cpp
+            Opt-in AVX-512 iq512_rows dispatch (STRATA_IQ512_DOWN).
+
+Format compatibility (no third-party code copied):
+
+  ggml-org/llama.cpp PR #32218  pwilkin (MIT License)
+            engine/src/inkling2/ink_gguf_loader.h,
+            engine/src/inkling2/cuda/ink_dspark.cuh
+            Mainline DSpark/DFlash GGUF tensor layout compatibility.
+
+All upstream Strata contributions are distributed under Strata's MIT License (see LICENSE).

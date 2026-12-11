@@ -1127,6 +1127,18 @@ class TestEndToEndMockedPackaging(unittest.TestCase):
                 self.assertIn("strata-inkling.exe", names)
                 self.assertIn("strata-vision.exe", names)
                 self.assertIn("build-info.json", names)
+                self.assertIn("LICENSE", names)
+                for notice in (
+                    "licenses/BASALT-MIT.txt",
+                    "licenses/STRATA-NVFP4-MIT.txt",
+                    "licenses/UPSTREAM-PRS-MIT.txt",
+                    "licenses/DFLASH2-TJM8874-MIT.txt",
+                    "licenses/strata-static-components.txt",
+                    "licenses/microsoft-vc-runtime.txt",
+                ):
+                    self.assertIn(notice, names)
+                self.assertNotIn("licenses/QWEN4-35B-A3B-APACHE-2.0.txt", names)
+                self.assertNotIn("licenses/INKLING-2-MINI-DFLASH2-APACHE-2.0.txt", names)
                 self.assertIn("python/python.exe", names)
                 self.assertIn("python/python312.dll", names)
                 self.assertIn("python/Lib/site-packages/sitecustomize.py", names)

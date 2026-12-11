@@ -1397,6 +1397,7 @@ def run_build(
             bundled_python_ver = BUNDLED_PYTHON_VERSION
 
         bwc.stage_server_tree(repo, strata_stage / "server")
+        bwc.stage_engine_notices(repo, strata_stage, include_vc_notice=False)
         audit_combined_elf(
             strata_stage,
             cudart_stage,

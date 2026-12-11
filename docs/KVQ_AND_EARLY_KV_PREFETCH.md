@@ -349,3 +349,16 @@ Setup: `128k` ctx (`320k` for 300k), greedy, `--emulate-vram-mib 16303` (16 GB) 
 
 - **12 GB total RAM reduction**: **`-8.15 GiB` (`-50%` at load, `23.01 -> 14.85 GiB` at 300k; `16.22 -> 10.14 GiB` in 80k growing-prefix session)** via `-6.08 GiB` shadow-complement expert arena + `-2.08 GiB` `InkModelFile::release_load_buffers()`, with **0 sync D2H stalls** and **`+4.1%` faster 4,096-token steady decode (`71.3` vs `68.5 t/s`)** vs full-dup.
 - **16 GB non-KVQ note**: `--kv fp8` at 300k requires `4.88 GiB` of elastic KV shedding which exceeds a `1 GiB` tail shadow pool; use `--kv kvq` for 300k on 16 GB (0 host experts, `4.81-4.89 GiB` steady RAM @80k, `9.58 GiB` @300k).
+
+---
+
+## 4. Engine Credits & Notices
+
+Engine-side third-party notices for this fork live in `notices/` (model and drafter weight notices are shipped separately with the model distributions):
+
+- **[Strata](https://github.com/Niko1221/Strata)** (`Niko1221` and the Strata contributors, MIT, `LICENSE`): upstream engine base.
+- **[Basalt](https://github.com/jesdga95/basalt)** (`Jesús Gulfo` / `jesdga95`, MIT, `notices/BASALT-MIT.txt`): persistent GDN `mid_chain`, INT8 tensor-core `dense_tc`, fused GDN recurrence, parallel QSA kernels (`qsa_dec_fused`, `qsa_mid`, cluster top-k), prefill expert-loan design (`loan_return.hpp`), and the 8-bit hyper-connection read lineage (`hc8`); also guided our independent implementations of dynamic draft-head context rows, pruned selector codebook caching in VRAM, and verify-graph PDL wiring.
+- **[strata-nvfp4](https://github.com/sergqwer/strata-nvfp4)** (`sergqwer`, MIT, `notices/STRATA-NVFP4-MIT.txt`; itself crediting Basalt for `hc8`): 8-bit hyper-connection read (`hc8_read.cuh`), single-slab dense allocation (`STRATA_DENSE_SLAB`), and the early persistent adapt worker (`AdaptWorker`, `set_served_hook`, `STRATA_ADAPT_EARLY`).
+- **Cherry-picked open upstream Strata PRs** (MIT, `notices/UPSTREAM-PRS-MIT.txt`): `#7993` (`li-yifei`), `#8516` / `#8527` / `#9292` (`osnoser1`), `#9141` / `#9160` (`zacharyblasczyk`), `#9187` (`DevDock-AI`), and `#9204` (`joshuaswarren`).
+- **Format compatibility**: mainline DSpark/DFlash GGUF tensor layout defined by `ggml-org/llama.cpp#32218` (`pwilkin`, MIT).
+

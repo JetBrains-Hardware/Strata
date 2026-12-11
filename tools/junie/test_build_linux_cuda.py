@@ -503,6 +503,17 @@ class TestLinuxEndToEndMockedPackaging(unittest.TestCase):
                     self.assertIn("python/bin/python3", names)
                     self.assertIn("server/strata_server.py", names)
                     self.assertIn("build-info.json", names)
+                    self.assertIn("LICENSE", names)
+                    for notice in (
+                        "licenses/BASALT-MIT.txt",
+                        "licenses/STRATA-NVFP4-MIT.txt",
+                        "licenses/UPSTREAM-PRS-MIT.txt",
+                        "licenses/DFLASH2-TJM8874-MIT.txt",
+                        "licenses/strata-static-components.txt",
+                    ):
+                        self.assertIn(notice, names)
+                    self.assertNotIn("licenses/QWEN4-35B-A3B-APACHE-2.0.txt", names)
+                    self.assertNotIn("licenses/INKLING-2-MINI-DFLASH2-APACHE-2.0.txt", names)
                     for bin_name in ("strata", "strata-inkling", "strata-vision", "python/bin/python3"):
                         self.assertTrue(tf.getmember(bin_name).mode & 0o111, f"{bin_name} not executable")
                     info = json.loads(tf.extractfile("build-info.json").read().decode("utf-8"))

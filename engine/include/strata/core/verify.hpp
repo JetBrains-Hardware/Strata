@@ -433,6 +433,7 @@ public:
     double ms_gate = 0;   ///< host time spent holding a layer's plan for the adaptive copies (decode timing prints it)
     /// Called once on the host thread right after the window's last layer is served (before waiting on cs_),
     /// so independent host work (e.g. adaptive swap ranking/staging) can overlap the GPU tail.
+    /// Ported from sergqwer/strata-nvfp4 (MIT License, notices/STRATA-NVFP4-MIT.txt).
     void set_served_hook(std::function<void()> f) { served_hook_ = std::move(f); }
     cudaStream_t stream() const { return cs_; }
     int device() const { return device_; }

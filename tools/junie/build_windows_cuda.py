@@ -104,6 +104,17 @@ SERVER_PYTHON_PACKAGES: tuple[str, ...] = (
 PYTHON_EXTRA_WINDOWS_OS: frozenset[str] = frozenset({"cabinet.dll"})
 PE_BINARY_SUFFIXES: frozenset[str] = frozenset({".exe", ".dll", ".pyd"})
 
+# Engine-only third-party notice files bundled into packaged runtime archives (`licenses/`).
+# Model and drafter weight notices are shipped separately with the model distributions in junie-local.
+ENGINE_NOTICE_FILES: tuple[str, ...] = (
+    "notices/BASALT-MIT.txt",
+    "notices/STRATA-NVFP4-MIT.txt",
+    "notices/UPSTREAM-PRS-MIT.txt",
+    "notices/DFLASH2-TJM8874-MIT.txt",
+    "tools/packaging/notices/strata-static-components.txt",
+)
+VC_RUNTIME_NOTICE_REL: str = "tools/packaging/notices/microsoft-vc-runtime.txt"
+
 # Curated `terminal/tools/` helper modules imported by `strata_server.py`, `serve/`, and `strata_control/`.
 SERVER_TOOLS_FILES: tuple[str, ...] = (
     "strata_tokenizer.py",
@@ -1594,6 +1605,35 @@ def _copy_filtered_tree(src: Path, dst: Path) -> list[str]:
     return copied
 
 
+def stage_engine_notices(
+    repo: Path,
+    strata_stage: Path,
+    *,
+    include_vc_notice: bool = False,
+) -> list[str]:
+    """Copy `LICENSE` and engine-only third-party notices into `<strata_stage>/licenses/`."""
+    staged: list[str] = []
+    license_src = repo / "LICENSE"
+    if not license_src.is_file():
+        raise BuildError(f"Missing repository LICENSE file: {license_src}")
+    shutil.copy2(license_src, strata_stage / "LICENSE")
+    staged.append("LICENSE")
+
+    licenses_dir = strata_stage / "licenses"
+    licenses_dir.mkdir(parents=True, exist_ok=True)
+    rel_list = list(ENGINE_NOTICE_FILES)
+    if include_vc_notice:
+        rel_list.append(VC_RUNTIME_NOTICE_REL)
+    for rel in rel_list:
+        src = repo / rel
+        if not src.is_file():
+            raise BuildError(f"Missing required engine notice file: {src}")
+        dst = licenses_dir / src.name
+        shutil.copy2(src, dst)
+        staged.append(f"licenses/{src.name}")
+    return staged
+
+
 def stage_server_tree(repo: Path, server_stage: Path) -> list[str]:
     """Stage `server/` (`strata_server.py`, `serve/`, `strata_control/`, and curated `tools/`)."""
     server_stage.mkdir(parents=True, exist_ok=True)
@@ -2189,6 +2229,7 @@ def run_build(
             bundled_python_ver = BUNDLED_PYTHON_VERSION
 
         stage_server_tree(repo, strata_stage / "server")
+        stage_engine_notices(repo, strata_stage, include_vc_notice=bool(bundled_dlls))
         audit_combined_dlls(strata_stage, cudart_stage, target_arch=target_arch)
 
         build_info = write_build_info(

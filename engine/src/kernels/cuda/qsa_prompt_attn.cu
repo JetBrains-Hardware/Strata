@@ -1,4 +1,6 @@
 // src/kernels/cuda/qsa_prompt_attn.cu - see include/strata/kernels/qsa_prompt_attn.hpp.
+// Includes Free-Half m16n8k32 radix folding ported from upstream Niko1221/Strata PR #9160
+// by zacharyblasczyk (MIT License, notices/UPSTREAM-PRS-MIT.txt).
 #include "strata/core/emulate.hpp"
 #include "strata/core/sm120_series.hpp"
 #include "strata/core/defaults_026.hpp"

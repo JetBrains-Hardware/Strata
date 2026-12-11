@@ -1693,6 +1693,7 @@ bool parse_i64_list(const char* s, std::vector<int64_t>& out, std::string& err) 
 }
 
 /// Persistent worker thread for the serve loop's adaptive rounds (avoids spawning/joining a std::thread per window).
+/// Ported from sergqwer/strata-nvfp4 (MIT License, notices/STRATA-NVFP4-MIT.txt).
 struct AdaptWorker {
     std::thread th;
     std::mutex m;
