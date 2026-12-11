@@ -55,6 +55,9 @@ public:
     bool bind(const WeightTable& wt, const NativeHead* head, const std::string& vocab_file, std::string& err, int head_device = -1);
     /// STRATA_DF2_HEAD=native (CUDA / HIP): bind() ignores the vocabulary file and runs the draft head on the target's whole head (no pruned copy).
     static bool head_native() { const char* e = std::getenv("STRATA_DF2_HEAD"); return e != nullptr && e[0] == 'n'; }
+    /// True when indexed draft-head MMVQ can read pruned rows directly from the target head (0 MiB dhead_ copy).
+    static bool indexed_head_usable(int head_type, int ndraft, int64_t n_dvocab);
+    bool head_indexed() const { return head_indexed_; }
     /// DF-05: before bind, the MTP drafter's gathered draft-head rows and vocabulary (device pointers it keeps owning) when they are the same bytes this
     /// drafter would gather; bind then uses them instead of a second copy (about 213 MiB on Flash-Next) and checks the vocabulary against the file.
     struct SharedHead { const uint8_t* rows = nullptr; const int32_t* vocab_dev = nullptr; const std::vector<int32_t>* vocab_host = nullptr; int64_t n = 0; int type = -1; };
@@ -219,7 +222,13 @@ private:
     uint8_t* dhead_ = nullptr;      ///< the draft vocabulary's head rows (owned), or null with head_w_ the whole head
     SharedHead shared_;             ///< offered by the MTP drafter (DF-05)
     bool dhead_shared_ = false;     ///< dhead_ / dvocab_ are the MTP drafter's, not freed here
+    bool head_indexed_ = false;     ///< true when draft head reads directly from full head via dvocab_ (no dhead_ copy)
     bool bound_ = false;
+    uint8_t* alloc_slab_ = nullptr; ///< single contiguous VRAM slab holding alloc() buffers + KV ring + tags
+    void* cb_host_ = nullptr;       ///< mapped pinned host memory for selector codebooks (STRATA_DF2_CB_HOST, default ON on CUDA)
+    uint64_t cb_host_bytes_ = 0;
+    const uint8_t* cb_pred_dev_ = nullptr;
+    const uint8_t* cb_succ_dev_ = nullptr;
     // Dynamic prompt-context rows appended at the tail of the static draft head (STRATA_DF2_CTX_ROWS, default 1024).
     const void* full_head_w_ = nullptr;
     int64_t head_row_bytes_ = 0;

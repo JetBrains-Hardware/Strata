@@ -3845,6 +3845,19 @@ int main(int argc, char** argv) {
     // pipe or a file is block-buffered, so a program that dies loses every line it had already printed - which
     // turns "it crashed at step 7" into "it crashed somewhere", and the difference is a debugging session.
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_GPU_METAL)
+    // Default CUDA_MODULE_LOADING=LAZY before any CUDA context init: eliminates ~445 MiB of eager
+    // unused cubin + cuBLAS/cuBLASLt module residency and cuts warm-up from ~770 ms to ~80 ms.
+    // Respects any explicit user setting (e.g. CUDA_MODULE_LOADING=EAGER).
+    if (std::getenv("CUDA_MODULE_LOADING") == nullptr) {
+#if defined(_WIN32)
+        _putenv_s("CUDA_MODULE_LOADING", "LAZY");
+        SetEnvironmentVariableA("CUDA_MODULE_LOADING", "LAZY");
+#else
+        setenv("CUDA_MODULE_LOADING", "LAZY", 0);
+#endif
+    }
+#endif
     // A requested pipelined MTP window needs deferred commits. Keep an explicit
     // self-commit choice, but prevent architecture defaults from silently overriding the request.
     if (strata::program::batch_groups::disable_default_self_commit(std::getenv("STRATA_PIPED_MTP"), std::getenv("STRATA_BATCH_SELF_COMMIT"))) {
@@ -9205,13 +9218,22 @@ int main(int argc, char** argv) {
         if (df2_expect_share) return 0;   // (its logits are in the 48 MiB the callers add)
         if (strata::core::Dflash2Drafter::head_native()) return (int64_t) 7 * n_vocab * (int64_t) sizeof(float);   // STRATA_DF2_HEAD=native: no pruned copy, the logits of every row
         if (!df2_solo) return (int64_t) mtp.bind_bytes(native_head.row_bytes(), n_vocab);
-        int64_t bytes = (int64_t) std::min(o.spec, (int) strata::kernels::kVerifyNarrowT) * n_vocab * (int64_t) sizeof(float);
+        int64_t vocab_rows = 0;
         if (FILE* f = std::fopen(df2_vocab_path().c_str(), "rb")) {
             std::fseek(f, 0, SEEK_END);
             const long size = std::ftell(f);
             std::fclose(f);
-            if (size >= 4 && size % 4 == 0) bytes += (int64_t) (size / 4) * (int64_t) native_head.row_bytes() + (int64_t) size;
+            if (size >= 4 && size % 4 == 0) vocab_rows = (int64_t) (size / 4);
         }
+        int64_t ctx_rows = 1024;
+        if (const char* ce = std::getenv("STRATA_DF2_CTX_ROWS"); ce != nullptr && ce[0] != '\0')
+            ctx_rows = std::max<int64_t>(0, std::atoll(ce));
+        const int64_t total_rows = vocab_rows > 0 ? std::min<int64_t>(n_vocab, vocab_rows + ctx_rows) : n_vocab;
+        const bool indexed = vocab_rows > 0 && !multi_gpu && !native_head.is_split() &&
+                             strata::core::Dflash2Drafter::indexed_head_usable(native_head.type(), o.spec - 1, total_rows);
+        int64_t bytes = (int64_t) strata::core::Dflash2Drafter::kDrafts * total_rows * (int64_t) sizeof(float);
+        if (vocab_rows > 0) bytes += total_rows * (int64_t) sizeof(int32_t);
+        if (vocab_rows > 0 && !indexed) bytes += total_rows * (int64_t) native_head.row_bytes();
         return bytes;
     };
     float* d_logits = nullptr;
@@ -10068,7 +10090,13 @@ int main(int argc, char** argv) {
             for (const auto& d : slot_mtp)
                 mtp_bind += (int64_t) d->bind_bytes(native_head.row_bytes(), n_vocab);
 #if defined(STRATA_HAVE_DFLASH2)
-        if (use_df2 && native_head.loaded()) mtp_bind += df2_head_bytes() + (48 << 20) + (o.serve ? (112 << 20) : 0);   // DFlash2's own draft head and logits (serve: and the prompt staging), bound after this
+        if (use_df2 && native_head.loaded()) {
+            // df2_head_bytes() already prices draft head (0 when indexed), dvocab, and logits.
+            // Solo DFlash2 needs ~96 MiB headroom on top of late_mib (192 MiB) for lazy kernel modules,
+            // verify buffers, CtxBatch, and 8 graph captures so post-capture free VRAM stays >= reserve.
+            const int64_t df2_extra = df2_solo ? (112ll << 20) : ((48ll << 20) + (o.serve ? (112ll << 20) : 0));
+            mtp_bind += df2_head_bytes() + df2_extra;
+        }
 #endif
         const int64_t reserve = (((int64_t) o.vram_reserve_mib + prefill_mib) << 20) + mtp_bind + pipe_first;
         const int64_t max_blob = (int64_t) nibble_max_slot_bytes();   // max_blob (STRATA_EXPERT_NIBBLE: or a larger 4-bit slot)
@@ -14519,6 +14547,9 @@ int main(int argc, char** argv) {
 #endif
         peer_autonomous_guard(peer, host_res, g.n_layers, g.n_expert);
         if (peer.valid()) ver.set_peer(&peer, 0);
+        if (!multi_gpu && stages.empty() && !o.pcie_frac_auto && o.pcie_frac <= 0.0 && o.batch == 0 &&
+            !peer.valid() && !remote_opt && !o.adapt_async && o.pipeline_windows <= 0 && !pcie_balance() && !o.spec_split)
+            ver.set_no_pcie_share(true);
         if (!ver.init(wt, g, ss, vh, native_head.loaded() || prefill_head_alias_bound ? &native_head : nullptr,
                       batch_max_t(), err) ||
             (use_mtp && !prefill_head_alias_bound && !mtp.bind(last_st && !mtp_first ? last_st->wt : wt, last_st ? &last_st->head : &native_head,

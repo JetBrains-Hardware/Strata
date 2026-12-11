@@ -175,6 +175,11 @@ bool native_mmvq_il_supported(int ggml_type, int ncols, int n_out);
 // warp takes 1, 2 or 4 rows and reads the columns from the interleaved copy; native_mmvq (x_q8_1) when not supported.
 void native_mmvq_il(int ggml_type, const void* weights, const void* x_q8_1, const void* x_il, float* y, int n_in,
                     int n_out, int ncols, void* stream);
+// Indexed-row variant: output row r reads source weight row row_map[r] (or writes 0.0f if row_map[r] < 0).
+// Eliminates copying pruned draft-head rows out of the full output head.
+bool native_mmvq_il_indexed_supported(int ggml_type, int ncols, int n_out);
+void native_mmvq_il_indexed(int ggml_type, const void* weights, const int32_t* row_map, const void* x_q8_1,
+                            const void* x_il, float* y, int n_in, int n_out, int ncols, void* stream);
 // The table's rows a warp (0, 1, 2, 4; 0 = native_mmvq's kernels) for a card of compute capability `cc` (major * 10 + minor).
 // Per-architecture tables plus STRATA_MMVQ_IL_ROWS; see native_mmvq.cu and docs/MMVQ_IL_TABLE.md.
 int native_mmvq_il_rows_for(int cc, int ggml_type, int ncols, int n_out);
