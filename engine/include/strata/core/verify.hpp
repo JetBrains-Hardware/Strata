@@ -820,6 +820,9 @@ private:
     // fork b063c13 (STRATA_SIDE_MIXER=2): a second branch for the GDN gate projection and the QSA queries' chain
     cudaStream_t side2_ = nullptr;
     cudaEvent_t pfork_ = nullptr, pjoin_ = nullptr;
+    // P4a (STRATA_QSA_PAR3): 3-branch parallel QSA side streams (qs_[0..2]) + sync events (qev_[0..4])
+    cudaStream_t qs_[3] = {};
+    cudaEvent_t qev_[5] = {};
     // Early speculative KV prefetch (default ON when KV streaming is active; STRATA_KV_EARLY_PF=0 disables):
     // runs the target QSA layer's indexer from layer -1/-2 on a CUDA-graph-capturable side stream and prefetches
     // up to kv_pf_max_miss_ (512/1024) missed KV blocks from host RAM so they arrive before exact resolve.

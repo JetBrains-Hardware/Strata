@@ -113,7 +113,9 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
       src/kernels/cuda/wait_abort.cu
       src/kernels/cuda/dense_tc.cu
       src/kernels/cuda/gdn_window.cu
-      src/kernels/cuda/mid_chain.cu)
+      src/kernels/cuda/mid_chain.cu
+      src/kernels/cuda/qsa_mid.cu
+      src/kernels/cuda/qsa_dec_fused.cu)
   endif()
   if(STRATA_ENABLE_HIP)
     target_sources(strata_kernels PRIVATE
@@ -285,6 +287,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
       src/kernels/cuda/native_flash_attn.cu
       src/kernels/cuda/native_qsa_indexer.cu
       src/kernels/cuda/native_qsa_score.cu
+      src/kernels/cuda/qsa_dec_fused.cu
       PROPERTIES COMPILE_OPTIONS "$<IF:$<BOOL:${STRATA_HIP_GFX906}>,,--use_fast_math>")
   elseif(STRATA_ENABLE_HIP)
     # Keep Q8_K's multiply and magic-bias rounding as separate FP32 operations on HIP; contraction to an

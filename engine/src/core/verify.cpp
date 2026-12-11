@@ -87,6 +87,8 @@ bool nv8211_batch_wide() {
 #include "strata/kernels/dense_tc.hpp"
 #include "strata/kernels/gdn_window.hpp"
 #include "strata/kernels/mid_chain.hpp"
+#include "strata/kernels/qsa_dec_fused.hpp"
+#include "strata/kernels/qsa_mid.hpp"
 #include "strata/kernels/wait_abort.hpp"
 #endif
 #include "strata/core/dispatch_stats.hpp"
@@ -273,13 +275,32 @@ inline bool g_qfuse_hc() {
     return false;
 #endif
 }
-// STRATA_GRAPH_PRIO=1 (opt-in): the window graph's kernel nodes keep their capturing stream's
-// priority (side_ high, sh_cs_ low).  Unset / 0: every node at the launch stream's priority, as before.
+// P4a (STRATA_QSA_PAR3): 3-branch parallel QSA across priority side streams + qsa_qproj_half + fused pre/post.
+// Default ON on sm_90+ (when dense_tc is enabled); STRATA_QSA_PAR3=0 reverts cleanly.
+[[maybe_unused]] inline bool qsa_par3_enabled() {
+#if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
+    return false;
+#else
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_QSA_PAR3");
+        if (v != nullptr && *v != '\0') return std::atoi(v) != 0;
+        return strata::kernels::dense_tc_enabled();
+    }();
+    return on;
+#endif
+}
+// STRATA_GRAPH_PRIO: the window graph's kernel nodes keep their capturing stream's
+// priority (side_ / qs_ high, cs_ mid, sh_cs_ low). Defaults ON when STRATA_QSA_PAR3 is active (sm_90+);
+// explicit STRATA_GRAPH_PRIO=0/1 overrides, and STRATA_QSA_PAR3=0 reverts it to off.
 [[maybe_unused]] inline bool graph_prio_on() {   // (every HIP caller is guarded off)
 #if defined(STRATA_USE_HIP) || defined(STRATA_HIP_GFX906) || defined(STRATA_GPU_METAL)
     return false;
 #else
-    static const bool on = [] { const char* v = std::getenv("STRATA_GRAPH_PRIO"); return v != nullptr && std::atoi(v) != 0; }();
+    static const bool on = [] {
+        const char* v = std::getenv("STRATA_GRAPH_PRIO");
+        if (v != nullptr && *v != '\0') return std::atoi(v) != 0;
+        return qsa_par3_enabled();
+    }();
     return on;
 #endif
 }
@@ -835,6 +856,8 @@ Verifier::~Verifier() {
     if (cs_) cudaStreamSynchronize(cs_);
     if (sh_cs_) cudaStreamSynchronize(sh_cs_);
     if (kv_pf_stream_) cudaStreamSynchronize(kv_pf_stream_);
+    for (cudaStream_t q : qs_)
+        if (q) cudaStreamSynchronize(q);
 #ifdef STRATA_WITH_LOOP
     if (bypass_loaded_) select_loop_bypass(false);
 #endif
@@ -896,6 +919,10 @@ Verifier::~Verifier() {
     if (side_) cudaStreamDestroy(side_);
     if (side2_) cudaStreamDestroy(side2_);
     for (cudaEvent_t e : {mfork_, mjoin_, pfork_, pjoin_})
+        if (e) cudaEventDestroy(e);
+    for (cudaStream_t q : qs_)
+        if (q) cudaStreamDestroy(q);
+    for (cudaEvent_t e : qev_)
         if (e) cudaEventDestroy(e);
     if (kv_pf_stream_) cudaStreamDestroy(kv_pf_stream_);
     if (kv_pf_fork_) cudaEventDestroy(kv_pf_fork_);
@@ -1630,6 +1657,19 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         err = "verify: the mixer branch's stream / events could not be created";
         return false;
     }
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    if (qsa_par3_enabled()) {
+        bool qok = true;
+        for (cudaStream_t& q : qs_)
+            qok = qok && (gprio ? make_stream(&q, gp_hi) : cudaStreamCreateWithFlags(&q, cudaStreamNonBlocking)) == cudaSuccess;
+        for (cudaEvent_t& e : qev_)
+            qok = qok && cudaEventCreateWithFlags(&e, cudaEventDisableTiming) == cudaSuccess;
+        if (!qok) {
+            err = "verify: the QSA 3-branch streams / events could not be created";
+            return false;
+        }
+    }
+#endif
     if (kv_pf_on_) {
         bool pf_ok = false;
 #if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906)
@@ -2435,6 +2475,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                             err = "verify: early KV prefetch idx_done record failed";
                             return false;
                         }
+                        note_prio_fork(kv_pf_stream_);
                     } else {
                         qsa_block_scores(st_t.idx_pooled, st_t.idx_dead, pf_qidx_g,
                                          step_ + (size_t) tb * kStepCount, pf_n, max_blocks_, s,
@@ -2443,6 +2484,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                             err = "verify: early KV prefetch idx_done record failed";
                             return false;
                         }
+                        note_prio_fork(kv_pf_stream_);
                         qsa_block_topk(pf_scores_g, step_ + (size_t) tb * kStepCount, pf_n, max_blocks_,
                                        cap_, s, pf_sel_g, kv_pf_stream_);
                     }
@@ -2953,6 +2995,248 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }();
                 const bool qb = dec_batch && n > 1 && native_qsa_enabled() && native_rope_enabled() && (!st.kv_q4 || qb_q4);
                 if (!q8_attn) quant_in(xm, (int) N);
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                const bool qsa_par3 =
+                    qsa_par3_enabled() && qs_[0] != nullptr && !batch_rec_ && !tree_rec_ && G == 1 &&
+                    dec_batch && !g_no_batch_kv && native_qsa_enabled() && native_rope_enabled() &&
+                    n >= 1 && n <= 8 &&
+                    strata::kernels::qsa_dec_fused_supported(s) &&
+                    ((st.kv_int8 && !st.kv_rot && !st.kv_hybrid && !st.kv_q4) ||
+                     (!st.kv_int8 && !st.kv_rot && !st.kv_hybrid && !st.kv_q4) ||
+                     (st.kv_q4 && st.kv_rot && st.kv_mode == 0 && st.host.k_q4 == nullptr)) &&
+#if defined(STRATA_KV_FP8)
+                    !strata::kernels::kv_fp8_enabled() &&
+#endif
+#ifdef STRATA_WITH_LOOP
+                    !has_qsa_l &&
+#endif
+                    true;
+                if (qsa_par3) {
+                    auto qsa_dense = [&](const WeightRef* w, float* out, int n_in, int n_out, cudaStream_t ns) {
+                        if (strata::kernels::dense_tc_enabled() && n >= 1 && n <= 8 &&
+                            strata::kernels::dense_tc_supported(w->native_type, n_in, n_out, w->native_data)) {
+                            strata::kernels::dense_tc(w->native_type, w->native_data, xq_, out, n_in, n_out, n, ns);
+                        } else {
+                            native_mmvq(w->native_type, w->native_data, xq_, out, n_in, n_out, n, ns);
+                        }
+                    };
+                    const bool qhalf = strata::kernels::qsa_qproj_half_supported(
+                        wq->native_type, wq->native_data, (int) N, (int) (NH * 2 * HD));
+                    strata::dispatch::notef("qsa layer: par3 qhalf=%ld kv_int8=%ld kv_mode=%ld",
+                                            (long) qhalf, (long) st.kv_int8, (long) st.kv_mode);
+                    // Fork cs -> qs_[0..2]
+                    note_prio_fork(cs);
+                    if (cudaEventRecord(qev_[0], cs) != cudaSuccess) {
+                        err = "verify: QSA par3 fork record failed";
+                        return false;
+                    }
+                    for (cudaStream_t q : qs_) {
+                        if (cudaStreamWaitEvent(q, qev_[0], 0) != cudaSuccess) {
+                            err = "verify: QSA par3 fork wait failed";
+                            return false;
+                        }
+                    }
+                    // Branch qs_[1]: indexer.q_proj + q_idx norm/RoPE -> signal qev_[4] -> attn_v -> signal qev_[1]
+                    bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) wiq->data, qidx_ + tb * IQ * ID,
+                                              IQ * ID, N, IQ * ID, n, qs_[1]);
+                    {
+                        strata::kernels::QsaDecQPost qi2;
+                        qi2.q_idx = qidx_ + tb * IQ * ID;
+                        qi2.pos_i = pos_i + tb * IQ;
+                        qi2.idx_q_norm = (const float*) wiqn->data;
+                        qi2.eps = EPS;
+                        qi2.part = 2;
+                        strata::kernels::qsa_dec_q_post(qi2, n, s, rope_scaling(), qs_[1]);
+                    }
+                    if (cudaEventRecord(qev_[4], qs_[1]) != cudaSuccess) {
+                        err = "verify: QSA par3 q_idx event record failed";
+                        return false;
+                    }
+                    qsa_dense(wv, vcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD), qs_[1]);
+                    note_prio_tail(qs_[1], 1);
+                    if (cudaEventRecord(qev_[1], qs_[1]) != cudaSuccess) {
+                        err = "verify: QSA par3 v_proj event record failed";
+                        return false;
+                    }
+                    // Branch qs_[2]: indexer.k_proj -> [wait kv_pf_idx_done_] -> idx_snap + idx_append
+                    //                -> [wait qev_[4]] -> block_scores -> block_topk -> signal qev_[2]
+                    bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) wik->data, idx_raw + tb * ID,
+                                              ID, N, ID, n, qs_[2]);
+                    if (kv_pf_idx_pending_qsa == qi) {
+                        if (cudaStreamWaitEvent(qs_[2], kv_pf_idx_done_, 0) != cudaSuccess) {
+                            err = "verify: early KV prefetch idx_done join failed";
+                            return false;
+                        }
+                        kv_pf_idx_pending_qsa = -1;
+                    }
+                    {
+                        strata::kernels::QsaDecKvPost ia;
+                        ia.steps = step_ + tb * kStepCount;
+                        ia.idx_raw = idx_raw + tb * ID;
+                        ia.idx_k_norm = (const float*) wikn->data;
+                        ia.tail = st.idx_tail;
+                        ia.dead = st.idx_dead;
+                        ia.pooled = st.idx_pooled;
+                        ia.block_pos = st.idx_block_pos;
+                        ia.tail_snap = grp == 0 ? tail_snap_ + (size_t) qi * TS : nullptr;
+                        ia.max_cells = (int) st.max_cells;
+                        ia.eps = EPS;
+                        ia.part = 2;
+                        strata::kernels::qsa_dec_kv_post(ia, n, s, rope_scaling(), qs_[2]);
+                    }
+                    if (cudaStreamWaitEvent(qs_[2], qev_[4], 0) != cudaSuccess) {
+                        err = "verify: QSA par3 q_idx wait failed";
+                        return false;
+                    }
+                    if (sel_long_) {
+                        qsa_block_scores_long(st.idx_pooled, st.idx_dead, qidx_ + tb * IQ * ID,
+                                              step_ + tb * kStepCount, n, max_blocks_, s,
+                                              scores_ + (size_t) tb * max_blocks_, qs_[2], -1);
+                        qsa_block_topk_long(scores_ + (size_t) tb * max_blocks_, step_ + tb * kStepCount, n,
+                                            max_blocks_, cap_, s, sel_ + (size_t) tb * cap_, qs_[2], -1,
+                                            topk_scratch_);
+                    } else {
+                        qsa_block_scores(st.idx_pooled, st.idx_dead, qidx_ + tb * IQ * ID, step_ + tb * kStepCount,
+                                         n, max_blocks_, s, scores_ + (size_t) tb * max_blocks_, qs_[2]);
+                        qsa_block_topk(scores_ + (size_t) tb * max_blocks_, step_ + tb * kStepCount, n, max_blocks_,
+                                       cap_, s, sel_ + (size_t) tb * cap_, qs_[2]);
+                    }
+                    note_prio_tail(qs_[2], 1);
+                    if (cudaEventRecord(qev_[2], qs_[2]) != cudaSuccess) {
+                        err = "verify: QSA par3 select event record failed";
+                        return false;
+                    }
+                    // Branch qs_[0]: attn_k -> [wait qev_[1]] -> fused kv_post(part=1) -> signal qev_[3]
+                    qsa_dense(wk, kcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD), qs_[0]);
+                    if (cudaStreamWaitEvent(qs_[0], qev_[1], 0) != cudaSuccess) {
+                        err = "verify: QSA par3 v_proj wait failed";
+                        return false;
+                    }
+                    {
+                        strata::kernels::QsaDecKvPost ka;
+                        ka.kcur = kcur_ + tb * NKV * HD;
+                        ka.vcur = vcur_ + tb * NKV * HD;
+                        ka.pos_k = pos_k + tb * NKV;
+                        ka.k_norm = (const float*) wkn->data;
+                        ka.steps = step_ + tb * kStepCount;
+                        ka.k_q = st.k_q;
+                        ka.v_q = st.v_q;
+                        ka.k_scale = st.k_scale;
+                        ka.v_scale = st.v_scale;
+                        if (st.kv_q4) {
+                            ka.k_q4 = st.k_q4;
+                            ka.v_q4 = st.v_q4;
+                        }
+                        ka.k_pool = st.k_pool;
+                        ka.v_pool = st.v_pool;
+                        ka.page_table = st.page_table;
+                        ka.host = st.host;
+                        ka.eps = EPS;
+                        ka.part = 1;
+                        strata::kernels::qsa_dec_kv_post(ka, n, s, rope_scaling(), qs_[0]);
+                    }
+                    note_prio_tail(qs_[0], 1);
+                    if (cudaEventRecord(qev_[3], qs_[0]) != cudaSuccess) {
+                        err = "verify: QSA par3 kv_post event record failed";
+                        return false;
+                    }
+                    // Main stream cs: attn_q query half (part 0) + fused q_post(part=1)
+                    stamp(l, 7, grp);
+                    if (qhalf)
+                        strata::kernels::qsa_qproj_half(wq->native_type, wq->native_data, xq_,
+                                                        qfull_ + tb * NH * 2 * HD, (int) N, (int) (NH * 2 * HD),
+                                                        n, 0, 0, cs);
+                    else
+                        qsa_dense(wq, qfull_ + tb * NH * 2 * HD, (int) N, (int) (NH * 2 * HD), cs);
+                    stamp(l, 8, grp);
+                    {
+                        strata::kernels::QsaDecQPost qp1;
+                        qp1.q_full = qfull_ + tb * NH * 2 * HD;
+                        qp1.qcur = qcur_ + tb * NH * HD;
+                        qp1.pos_q = pos_ + tb * NH;
+                        qp1.q_norm = (const float*) wqn->data;
+                        qp1.eps = EPS;
+                        qp1.rot = st.kv_rot;
+                        qp1.part = 1;
+                        strata::kernels::qsa_dec_q_post(qp1, n, s, rope_scaling(), cs);
+                    }
+                    stamp(l, 9, grp);
+                    // Launch attn_q gate half (part 1) on qs_[0] in parallel with kv_resolve + attention chunks
+                    if (qhalf) {
+                        note_prio_fork(cs);
+                        if (cudaEventRecord(qev_[0], cs) != cudaSuccess ||
+                            cudaStreamWaitEvent(qs_[0], qev_[0], 0) != cudaSuccess) {
+                            err = "verify: QSA par3 gate half fork failed";
+                            return false;
+                        }
+                        strata::kernels::qsa_qproj_half(wq->native_type, wq->native_data, xq_,
+                                                        qfull_ + tb * NH * 2 * HD, (int) N, (int) (NH * 2 * HD),
+                                                        n, 1, 0, qs_[0]);
+                        note_prio_tail(qs_[0], 1);
+                        if (cudaEventRecord(qev_[1], qs_[0]) != cudaSuccess) {
+                            err = "verify: QSA par3 gate half record failed";
+                            return false;
+                        }
+                    }
+                    stamp(l, 10, grp);
+                    if (cudaStreamWaitEvent(cs, qev_[3], 0) != cudaSuccess ||
+                        cudaStreamWaitEvent(cs, qev_[2], 0) != cudaSuccess) {
+                        err = "verify: QSA par3 join failed";
+                        return false;
+                    }
+                    stamp(l, 11, grp);
+                    if (kv_pf_pending_qsa == qi) {
+                        if (cudaStreamWaitEvent(cs, kv_pf_join_, 0) != cudaSuccess) {
+                            err = "verify: early KV prefetch join failed";
+                            return false;
+                        }
+                        kv_pf_pending_qsa = -1;
+                    }
+                    const int32_t* const attn_step = step_ + tb * kStepCount;
+                    qsa_kv_resolve(st, *g_, sel_ + (size_t) tb * cap_, attn_step, n, cap_, cs);
+                    stamp(l, 12, grp);
+                    const QsaAttnPools pools = qsa_attn_pools(st);
+                    static const bool split_attn_p3 = [] {
+                        const char* v = std::getenv("STRATA_QSA_SPLIT_ATTN");
+                        return v != nullptr && std::atoi(v) != 0;
+                    }();
+                    const bool fused_gate_q8 = !split_attn_p3 && !st.kv_rot && !st.kv_hybrid;
+                    if (fused_gate_q8) {
+                        qsa_decode_attn_batch_gated(qcur_ + tb * NH * HD, pools, sel_ + (size_t) tb * cap_,
+                                                    attn_step, cap_, s,
+                                                    attn_scratch_ + (size_t) tb * attn_scratch_floats_,
+                                                    attn_ + tb * NH * HD, n, cs,
+                                                    qfull_ + tb * NH * 2 * HD, xq_,
+                                                    qhalf ? (void*) qev_[1] : nullptr);
+                        il_ready = false;
+                        stamp(l, 13, grp);
+                        stamp(l, 14, grp);
+                    } else {
+                        if (!(split_attn_p3 && qsa_decode_attn_split(
+                                  qcur_ + tb * NH * HD, pools, sel_ + (size_t) tb * cap_, attn_step, cap_, s,
+                                  attn_scratch_ + (size_t) tb * attn_scratch_floats_,
+                                  (uint64_t) n * (uint64_t) attn_scratch_floats_, attn_ + tb * NH * HD, n, cs))) {
+                            qsa_decode_attn_batch(qcur_ + tb * NH * HD, pools, sel_ + (size_t) tb * cap_,
+                                                  attn_step, cap_, s,
+                                                  attn_scratch_ + (size_t) tb * attn_scratch_floats_,
+                                                  attn_ + tb * NH * HD, n, cs);
+                        }
+                        stamp(l, 13, grp);
+                        if (st.kv_rot || st.kv_hybrid)
+                            fwht256_inplace_cuda(attn_ + tb * NH * HD, (int64_t) n * NH, cs);
+                        if (qhalf && cudaStreamWaitEvent(cs, qev_[1], 0) != cudaSuccess) {
+                            err = "verify: QSA par3 gate half join failed";
+                            return false;
+                        }
+                        native_qsa_gate_apply(attn_ + tb * NH * HD, qfull_ + tb * NH * 2 * HD,
+                                              attn32_ + tb * NH * HD, (int) (n * NH), (int) HD, cs);
+                        stamp(l, 14, grp);
+                        quant_in(attn32_ + tb * NH * HD, (int) (NH * HD));
+                    }
+                    mm(wo, bo_ + tb * N, (int) (NH * HD), (int) N);
+                } else
+#endif
+                {
                 // STRATA_DF_BRANCH: the query side (q and its norm/RoPE/rotation on side 0, the indexer query on side 1)
                 // beside the K/V side; the indexer query joins before the block scores, the query before attention
 #ifdef STRATA_WITH_LOOP
@@ -3652,6 +3936,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     loop_lora_add(attn32_ + (size_t) tb * NH * HD, (int) (NH * HD), bo_ + (size_t) tb * N, (int) N,
                                   pass, l, LoopTarget::kQsaO, n, cs);
 #endif
+                }
             }
         } catch (const std::exception& e) {
             err = "verify layer " + std::to_string(l) + ": " + e.what();

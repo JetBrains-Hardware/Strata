@@ -2550,6 +2550,112 @@ __device__ __forceinline__ unsigned long long cl_excl_scan64(unsigned long long 
 }
 #endif
 
+#if !defined(__HIPCC__)
+// P4a: register-resident block scores (2 * sms CTAs, 6-shuffle 4-head reduce-scatter, PDL) and mbarrier cluster top-k
+// (zero dynamic SMEM, async reduce-scatter, PDL), ported from jesdga95/basalt (MIT License). Bit-identical to
+// block_scores_multi_kernel and block_topk_cluster_kernel. Controlled by STRATA_QSA_PAR3 (default ON on sm_90+).
+bool qsa_par3_select_on() {
+    static const int env = [] {
+        const char* v = std::getenv("STRATA_QSA_PAR3");
+        return (v != nullptr && *v != '\0') ? (std::atoi(v) != 0 ? 1 : 0) : -1;
+    }();
+    if (env == 0) return false;
+    static int ok[64] = {};
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
+    if (ok[dev] == 0) {
+        int major = 0;
+        const bool sm90 = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
+                          strata::cc_major_of(major) >= 9;
+        if (!sm90) cudaGetLastError();
+        ok[dev] = sm90 ? 1 : 2;
+    }
+    return ok[dev] == 1;
+}
+
+__device__ __forceinline__ float heads_score_rg(float a0, float a1, float a2, float a3, int lane) {
+    const bool hi = (lane & 16) != 0, b = (lane & 8) != 0;
+    const float r0 = __shfl_xor_sync(0xffffffffu, hi ? a0 : a2, 16);
+    const float r1 = __shfl_xor_sync(0xffffffffu, hi ? a1 : a3, 16);
+    const float e0 = (hi ? a2 : a0) + r0, e1 = (hi ? a3 : a1) + r1;
+    const float r2 = __shfl_xor_sync(0xffffffffu, b ? e0 : e1, 8);
+    float f = (b ? e1 : e0) + r2;
+    f += __shfl_xor_sync(0xffffffffu, f, 4);
+    f += __shfl_xor_sync(0xffffffffu, f, 2);
+    f += __shfl_xor_sync(0xffffffffu, f, 1);
+    const float r = f > 0.0f ? f : 0.0f;
+    const float g1 = __shfl_sync(0xffffffffu, r, 8), g2 = __shfl_sync(0xffffffffu, r, 16),
+                g3 = __shfl_sync(0xffffffffu, r, 24);
+    return ((r + g1) + g2) + g3;
+}
+
+template <int NQ>
+__global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_rg_kernel(const float* pooled_,
+                                                                           const float* dead_,
+                                                                           const float* q_idx_,
+                                                                           const int32_t* steps_, int nq,
+                                                                           int64_t max_blocks, float* out_) {
+    pdl_wait();
+    const float* STRATA_PDL_RESTRICT pooled = pooled_;
+    const float* STRATA_PDL_RESTRICT dead = dead_;
+    const float* STRATA_PDL_RESTRICT q_idx = q_idx_;
+    const int32_t* STRATA_PDL_RESTRICT steps = steps_;
+    float* STRATA_PDL_RESTRICT out = out_;
+    {
+        const int q0 = (int) blockIdx.y * NQ;
+        if (q0 >= nq) { pdl_trigger(); return; }
+        q_idx += (size_t) q0 * IDX_HEADS * IDX_DIM;
+        steps += (size_t) q0 * kStepCount;
+        out += (size_t) q0 * max_blocks;
+        nq = nq - q0 < NQ ? nq - q0 : NQ;
+    }
+    int64_t top = 0;
+    for (int q = 0; q < nq; ++q) {
+        const int64_t nb = steps[q * kStepCount + kStepNBid];
+        top = nb > top ? nb : top;
+    }
+    const int lane = threadIdx.x & 31;
+    const int64_t wstride = (int64_t) gridDim.x * SCORE_WARPS;
+    int64_t b = (int64_t) blockIdx.x * SCORE_WARPS + (threadIdx.x >> 5);
+    const int64_t lim = top < max_blocks - 1 ? top : max_blocks - 1;
+    if (b > lim) { pdl_trigger(); return; }
+    float4 kp = *reinterpret_cast<const float4*>(pooled + b * IDX_DIM + lane * 4);
+    int64_t nbid[NQ], nkv[NQ];
+    float4 qr[NQ][IDX_HEADS];
+#pragma unroll
+    for (int qi = 0; qi < NQ; ++qi) {
+        const int qc = qi < nq ? qi : nq - 1;
+        nbid[qi] = qi < nq ? steps[qc * kStepCount + kStepNBid] : -1;
+        nkv[qi] = steps[qc * kStepCount + kStepNKv];
+#pragma unroll
+        for (int h = 0; h < IDX_HEADS; ++h)
+            qr[qi][h] = *reinterpret_cast<const float4*>(q_idx + (qc * IDX_HEADS + h) * IDX_DIM + lane * 4);
+    }
+    const float4 kd = *reinterpret_cast<const float4*>(dead + lane * 4);
+    for (; b <= lim; b += wstride) {
+        const float4 cur = kp;
+        if (b + wstride <= lim) kp = *reinterpret_cast<const float4*>(pooled + (b + wstride) * IDX_DIM + lane * 4);
+#pragma unroll
+        for (int qi = 0; qi < NQ; ++qi) {
+            if (b > nbid[qi]) continue;
+            const float4 k4 = (b == nbid[qi]) ? kd : cur;
+            float dd[IDX_HEADS];
+#pragma unroll
+            for (int h = 0; h < IDX_HEADS; ++h) {
+                const float4 q4 = qr[qi][h];
+                dd[h] = k4.x * q4.x + k4.y * q4.y + k4.z * q4.z + k4.w * q4.w;
+            }
+            float score = heads_score_rg(dd[0], dd[1], dd[2], dd[3], lane);
+            if (lane == 0) {
+                if (b == nbid[qi] && nkv[qi] % R != 0) score += 1e9f;
+                out[qi * max_blocks + b] = score;
+            }
+        }
+    }
+    pdl_trigger();
+}
+#endif
+
 // grid (CL_N, nq), cluster (CL_N, 1, 1), CL_T threads, dynamic shared memory: ceil(max_blocks / CL_N) keys
 __global__ void __launch_bounds__(CL_T) block_topk_cluster_kernel(const float* __restrict__ scores,
                                                                   const int32_t* __restrict__ steps, int64_t max_blocks,
@@ -3317,6 +3423,36 @@ void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx
             if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores halve: %s\n", cudaGetErrorString(e)); std::exit(1); }
             return;
         }
+#if !defined(__HIPCC__)
+        if (qsa_par3_select_on()) {
+            static std::atomic<int> rg_grid[64];
+            int dev = 0;
+            if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); dev = 0; }
+            int gx = rg_grid[dev].load(std::memory_order_acquire);
+            if (gx == 0) {
+                int sms = 0;
+                cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+                gx = 2 * (sms > 0 ? sms : 64);
+                rg_grid[dev].store(gx, std::memory_order_release);
+            }
+            const dim3 g((unsigned) gx);
+            if (nq <= 2)
+                launch_pdl(block_scores_rg_kernel<2>, g, dim3(SCORE_WARPS * 32), 0, (cudaStream_t) stream, pooled, dead,
+                           q_idx, steps, (int) nq, max_blocks, scores);
+            else if (nq <= 4)
+                launch_pdl(block_scores_rg_kernel<4>, g, dim3(SCORE_WARPS * 32), 0, (cudaStream_t) stream, pooled, dead,
+                           q_idx, steps, (int) nq, max_blocks, scores);
+            else {
+                const unsigned rows = (unsigned) ((nq + 3) / 4);
+                launch_pdl(block_scores_rg_kernel<4>, dim3(g.x / rows > 0 ? g.x / rows : 1u, rows),
+                           dim3(SCORE_WARPS * 32), 0, (cudaStream_t) stream, pooled, dead, q_idx, steps, (int) nq,
+                           max_blocks, scores);
+            }
+            const cudaError_t e = cudaGetLastError();
+            if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores rg: %s\n", cudaGetErrorString(e)); std::exit(1); }
+            return;
+        }
+#endif
         launch_pdl(block_scores_multi_kernel, dim3(256), dim3(SCORE_WARPS * 32), 0, (cudaStream_t) stream, pooled, dead, q_idx, steps, (int) nq,
                    max_blocks, scores, scores_early_exit(), QsaScoreRows{});
         const cudaError_t e = cudaGetLastError();
@@ -3679,6 +3815,223 @@ static bool topk_active_turing_device() {
 }
 #endif
 
+#if STRATA_SEL_CLUSTER
+__device__ __forceinline__ uint32_t cl_smem_u32(const void* p) { return (uint32_t) __cvta_generic_to_shared(p); }
+__device__ __forceinline__ void cl_mbar_init(uint32_t a, int count) {
+    asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;\n" ::"r"(a), "r"(count) : "memory");
+}
+__device__ __forceinline__ void cl_mbar_expect(uint32_t a, uint32_t bytes) {
+    asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;\n" ::"r"(a), "r"(bytes) : "memory");
+}
+__device__ __forceinline__ void cl_mbar_wait(uint32_t a) {
+    asm volatile(
+        "{\n .reg .pred P1;\n CL_LAB_WAIT:\n mbarrier.try_wait.parity.shared::cta.b64 P1, [%0], 0;\n @P1 bra CL_DONE;\n bra CL_LAB_WAIT;\n CL_DONE:\n}\n" ::"r"(a)
+        : "memory");
+}
+__device__ __forceinline__ uint32_t cl_map32(uint32_t a, unsigned rank) {
+    uint32_t o;
+    asm volatile("mapa.shared::cluster.u32 %0, %1, %2;\n" : "=r"(o) : "r"(a), "r"(rank));
+    return o;
+}
+__device__ __forceinline__ void cl_st_async4(uint32_t dst, int4 v, uint32_t dst_bar) {
+    asm volatile("st.async.weak.shared::cluster.mbarrier::complete_tx::bytes.v4.b32 [%0], {%1, %2, %3, %4}, [%5];\n" ::"r"(dst),
+                 "r"(v.x), "r"(v.y), "r"(v.z), "r"(v.w), "r"(dst_bar)
+                 : "memory");
+}
+__device__ __forceinline__ void cl_st_async1(uint32_t dst, int v, uint32_t dst_bar) {
+    asm volatile("st.async.weak.shared::cluster.mbarrier::complete_tx::bytes.b32 [%0], %1, [%2];\n" ::"r"(dst), "r"(v), "r"(dst_bar)
+                 : "memory");
+}
+__device__ __forceinline__ void cl_st_async2(uint32_t dst, unsigned long long v, uint32_t dst_bar) {
+    asm volatile("st.async.weak.shared::cluster.mbarrier::complete_tx::bytes.v2.b32 [%0], {%1, %2}, [%3];\n" ::"r"(dst),
+                 "r"((uint32_t) v), "r"((uint32_t) (v >> 32)), "r"(dst_bar)
+                 : "memory");
+}
+#endif
+
+// mbarrier reduce-scatter cluster top-k (sm_90+, 0 dynamic SMEM, PDL-enabled).
+__global__ void __launch_bounds__(CL_T) block_topk_cluster_mbar_kernel(const float* scores_,
+                                                                       const int32_t* steps_, int64_t max_blocks,
+                                                                       int64_t cap, int32_t* ids_) {
+#if STRATA_SEL_CLUSTER
+    __shared__ __align__(16) uint32_t hin[4][CL_N][16];
+    __shared__ int stot[4][CL_N];
+    __shared__ __align__(8) int sdig[4][2];
+    __shared__ __align__(8) unsigned long long mbar[13];
+    __shared__ __align__(16) int hloc[2][256];
+    __shared__ unsigned long long cnt[CL_N];
+    __shared__ unsigned long long s_warp[33];
+    __shared__ uint32_t s_prefix;
+    __shared__ int s_above;
+    const unsigned rank = cl_rank();
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    if (t == 0) {
+        for (int i = 0; i < 13; ++i) cl_mbar_init(cl_smem_u32(&mbar[i]), 1);
+        asm volatile("fence.mbarrier_init.release.cluster;\n" ::: "memory");
+        for (int i = 0; i < 4; ++i) {
+            cl_mbar_expect(cl_smem_u32(&mbar[3 * i]), CL_N * 64);
+            cl_mbar_expect(cl_smem_u32(&mbar[3 * i + 1]), CL_N * 4);
+            cl_mbar_expect(cl_smem_u32(&mbar[3 * i + 2]), 8);
+        }
+        cl_mbar_expect(cl_smem_u32(&mbar[12]), CL_N * 8);
+    }
+    cl_arrive();
+    pdl_wait();
+    const float* STRATA_PDL_RESTRICT scores = scores_;
+    const int32_t* STRATA_PDL_RESTRICT steps = steps_;
+    int32_t* STRATA_PDL_RESTRICT ids = ids_;
+    const int64_t qi = blockIdx.y;
+    const int32_t* st = steps + qi * kStepCount;
+    const int64_t n_kv = st[kStepNKv], n_bid = st[kStepNBid], width = st[kStepWidth];
+    int32_t* out = ids + qi * cap;
+    if (n_kv <= width) {
+        for (int64_t j = (int64_t) rank * CL_T + t; j < n_kv; j += (int64_t) CL_N * CL_T) out[j] = (int32_t) j;
+        pdl_trigger();
+        return;
+    }
+    const int wtail = (int) (n_kv - n_bid * R);
+    const int64_t nbe = n_bid + (wtail > 0 ? 1 : 0);
+    const int64_t per = (nbe + CL_N - 1) / CL_N;
+    const int64_t lo = (int64_t) rank * per < nbe ? (int64_t) rank * per : nbe;
+    const int64_t hi = lo + per < nbe ? lo + per : nbe;
+    const int n = (int) (hi - lo);
+    const int tail_i = (wtail > 0 && n_bid >= lo && n_bid < hi) ? (int) (n_bid - lo) : -1;
+    const float* sc = scores + qi * max_blocks;
+    const uint32_t tail_key = wtail > 0 ? order_key(sc[n_bid]) : 0;
+    for (int i = t; i < 2 * 256; i += CL_T) (&hloc[0][0])[i] = 0;
+    __syncthreads();
+    uint32_t prefix = 0;
+    int above = 0;
+    for (int pass = 0; pass < 4; ++pass) {
+        const int shift = 24 - 8 * pass;
+        const uint32_t hmask = pass == 0 ? 0u : (0xffffffffu << (shift + 8));
+        int* hl = hloc[pass & 1];
+        float nx = t < n ? sc[lo + t] : 0.0f;
+        for (int i0 = 0; i0 < n; i0 += CL_T) {
+            const int i = i0 + t;
+            const float cur = nx;
+            if (i + CL_T < n) nx = sc[lo + i + CL_T];
+            int bin = -1;
+            if (i < n) {
+                const uint32_t k = order_key(cur);
+                if ((k & hmask) == prefix) bin = (int) ((k >> shift) & 255);
+            }
+            const unsigned same = __match_any_sync(0xffffffffu, bin);
+            if (bin >= 0 && lane == __ffs(same) - 1) atomicAdd(&hl[bin], __popc(same));
+        }
+        __syncthreads();
+        if (pass == 0) cl_wait();
+        for (int i = t; i < 256; i += CL_T) hloc[(pass + 1) & 1][i] = 0;
+        if (warp == 0) {
+            {
+                const int dst = lane >> 2, c = lane & 3;
+                const int* h = hl + dst * 32 + c * 8;
+                int4 v;
+                v.x = (int) ((uint32_t) h[0] | ((uint32_t) h[1] << 16));
+                v.y = (int) ((uint32_t) h[2] | ((uint32_t) h[3] << 16));
+                v.z = (int) ((uint32_t) h[4] | ((uint32_t) h[5] << 16));
+                v.w = (int) ((uint32_t) h[6] | ((uint32_t) h[7] << 16));
+                cl_st_async4(cl_map32(cl_smem_u32(reinterpret_cast<int4*>(&hin[pass][rank][0]) + c), (unsigned) dst), v,
+                             cl_map32(cl_smem_u32(&mbar[3 * pass]), (unsigned) dst));
+            }
+            cl_mbar_wait(cl_smem_u32(&mbar[3 * pass]));
+            int tj = 0;
+#pragma unroll
+            for (int r = 0; r < CL_N; ++r) tj += (int) ((hin[pass][r][lane >> 1] >> ((lane & 1) * 16)) & 0xffffu);
+            tj *= R;
+            if (wtail > 0 && (tail_key & hmask) == prefix && ((tail_key >> shift) & 255u) == rank * 32u + lane)
+                tj += wtail - R;
+            int stotal = tj;
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) stotal += __shfl_xor_sync(0xffffffffu, stotal, o);
+            if (lane < CL_N)
+                cl_st_async1(cl_map32(cl_smem_u32(&stot[pass][rank]), (unsigned) lane), stotal,
+                             cl_map32(cl_smem_u32(&mbar[3 * pass + 1]), (unsigned) lane));
+            cl_mbar_wait(cl_smem_u32(&mbar[3 * pass + 1]));
+            const int need = (int) width - above;
+            const int sv = lane < CL_N ? stot[pass][CL_N - 1 - lane] : 0;
+            int incl = sv;
+#pragma unroll
+            for (int o = 1; o < 32; o <<= 1) {
+                const int y = __shfl_up_sync(0xffffffffu, incl, o);
+                if (lane >= o) incl += y;
+            }
+            const int excl = incl - sv;
+            const unsigned hit = __ballot_sync(0xffffffffu, lane < CL_N && excl < need && incl >= need);
+            const int who = hit ? __ffs(hit) - 1 : CL_N - 1;
+            const int owner = CL_N - 1 - who;
+            const int excl_s = __shfl_sync(0xffffffffu, excl, who);
+            if ((int) rank == owner) {
+                const int needc = need - excl_s;
+                int x = tj;
+#pragma unroll
+                for (int o = 1; o < 32; o <<= 1) {
+                    const int y = __shfl_down_sync(0xffffffffu, x, o);
+                    if (lane + o < 32) x += y;
+                }
+                const int ex = x - tj;
+                const unsigned h2 = __ballot_sync(0xffffffffu, ex < needc && x >= needc);
+                const int w2 = h2 ? __ffs(h2) - 1 : 0;
+                const int dig = 32 * owner + w2;
+                const int add = excl_s + __shfl_sync(0xffffffffu, ex, w2);
+                if (lane < CL_N)
+                    cl_st_async2(cl_map32(cl_smem_u32(&sdig[pass][0]), (unsigned) lane),
+                                 (unsigned long long) (uint32_t) dig | ((unsigned long long) (uint32_t) add << 32),
+                                 cl_map32(cl_smem_u32(&mbar[3 * pass + 2]), (unsigned) lane));
+            }
+            cl_mbar_wait(cl_smem_u32(&mbar[3 * pass + 2]));
+            if (lane == 0) {
+                s_prefix = prefix | ((uint32_t) sdig[pass][0] << shift);
+                s_above = above + sdig[pass][1];
+            }
+        }
+        __syncthreads();
+        prefix = s_prefix;
+        above = s_above;
+    }
+    const uint32_t thr = prefix;
+    const int64_t eq_budget = width - above;
+    const int seg = (n + CL_T - 1) / CL_T;
+    const int s0 = t * seg < n ? t * seg : n, s1 = s0 + seg < n ? s0 + seg : n;
+    uint32_t gt = 0, eq = 0;
+    unsigned long long m_gt = 0, m_eq = 0;
+    for (int i = s0; i < s1; ++i) {
+        const uint32_t k = order_key(sc[lo + i]), w = i == tail_i ? (uint32_t) wtail : (uint32_t) R;
+        if (k > thr) { gt += w; m_gt |= 1ull << (i - s0); }
+        else if (k == thr) { eq += w; m_eq |= 1ull << (i - s0); }
+    }
+    unsigned long long cta;
+    const unsigned long long before =
+        cl_excl_scan64((unsigned long long) gt | ((unsigned long long) eq << 32), s_warp, cta);
+    if (t < CL_N) cl_st_async2(cl_map32(cl_smem_u32(&cnt[rank]), (unsigned) t), cta,
+                               cl_map32(cl_smem_u32(&mbar[12]), (unsigned) t));
+    cl_mbar_wait(cl_smem_u32(&mbar[12]));
+    int64_t gt_off = 0, eq_off = 0;
+    for (unsigned r = 0; r < rank; ++r) {
+        gt_off += (int64_t) (cnt[r] & 0xffffffffu);
+        eq_off += (int64_t) (cnt[r] >> 32);
+    }
+    const int64_t eq_before = eq_off + (int64_t) (before >> 32);
+    int64_t wpos = gt_off + (int64_t) (before & 0xffffffffu) + (eq_before < eq_budget ? eq_before : eq_budget);
+    int64_t eq_left = eq_budget - eq_before;
+    if (eq_left < 0) eq_left = 0;
+    for (unsigned long long m = m_gt | m_eq; m != 0; m &= m - 1) {
+        const int j = __ffsll((long long) m) - 1, i = s0 + j;
+        const int w = i == tail_i ? wtail : R;
+        const int64_t b = lo + i;
+        if ((m_gt >> j) & 1ull) {
+            for (int c = 0; c < w; ++c) out[wpos++] = (int32_t) (b * R + c);
+        } else {
+            for (int c = 0; c < w && eq_left > 0; ++c, --eq_left) out[wpos++] = (int32_t) (b * R + c);
+        }
+    }
+    pdl_trigger();
+#else
+    (void) scores_; (void) steps_; (void) max_blocks; (void) cap; (void) ids_;
+    __trap();
+#endif
+}
+
 bool qsa_block_topk_cluster(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
                             const QsaShapes& s, int32_t* ids, void* stream) {
 #if defined(__HIPCC__)
@@ -3706,6 +4059,29 @@ bool qsa_block_topk_cluster(const float* scores, const int32_t* steps, int64_t n
         ok[dev] = code ? 1 : 2;
     }
     if (ok[dev] != 1) return false;
+    const int64_t per_cta = (max_blocks + CL_N - 1) / CL_N;
+    if (qsa_par3_select_on() && per_cta <= 0xffff) {
+        cudaLaunchConfig_t cfg{};
+        cudaLaunchAttribute at[2];
+        at[0].id = cudaLaunchAttributeClusterDimension;
+        at[0].val.clusterDim.x = CL_N;
+        at[0].val.clusterDim.y = 1;
+        at[0].val.clusterDim.z = 1;
+        cfg.gridDim = dim3(CL_N, (unsigned) nq, 1);
+        cfg.blockDim = dim3(CL_T, 1, 1);
+        cfg.dynamicSmemBytes = 0;
+        cfg.stream = (cudaStream_t) stream;
+        cfg.attrs = at;
+        cfg.numAttrs = 1;
+        if (pdl_scope() && pdl_launch_ok((const void*) block_topk_cluster_mbar_kernel, (cudaStream_t) stream)) {
+            at[1].id = cudaLaunchAttributeProgrammaticStreamSerialization;
+            at[1].val.programmaticStreamSerializationAllowed = 1;
+            cfg.numAttrs = 2;
+        }
+        const cudaError_t e = cudaLaunchKernelEx(&cfg, block_topk_cluster_mbar_kernel, scores, steps, max_blocks, cap, ids);
+        if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_topk cluster mbar: %s\n", cudaGetErrorString(e)); std::exit(1); }
+        return true;
+    }
     if (smem > opt[dev]) {   // a larger capacity: opt in, and check that a cluster of CL_N such CTAs can be resident
         int clusters = 0;
         cudaLaunchConfig_t q{};

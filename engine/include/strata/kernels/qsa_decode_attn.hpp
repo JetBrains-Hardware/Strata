@@ -67,6 +67,13 @@ void qsa_decode_attn_step(const float* q, const QsaAttnPools& pools, const int32
 void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                            int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream);
 
+/// Same as qsa_decode_attn_batch, with optional event wait `merge_after` between chunks and merge (so the gate half
+/// of attn_q overlaps the chunks pass) and optional fused output gate + q8_1 quantization directly into `xq`
+/// (eliminating separate gate and quantize_q8_1 launches). When `q_full` and `xq` are non-null, `attn` is not written.
+void qsa_decode_attn_batch_gated(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
+                                 int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream,
+                                 const float* q_full, void* xq, void* merge_after);
+
 /// Host-side descriptor capacity; individual device kernels use compact or smaller by-value descriptors.
 constexpr int kQsaAttnMaxSlots = 64;
 
