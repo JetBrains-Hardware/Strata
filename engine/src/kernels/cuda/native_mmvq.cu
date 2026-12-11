@@ -171,8 +171,8 @@ __launch_bounds__(QUANT_THREADS, 1)
 __global__ void native_quantize_q8_1_kernel(const float* x_, Q81Block* y_, int n_in) {
     const float* STRATA_PDL_RESTRICT x = x_;   // __restrict__ below sm_70 only (pdl.hpp, #1469)
     Q81Block* STRATA_PDL_RESTRICT y = y_;
-    pdl_trigger();   // PDL (pdl.hpp): the projection after this one may start loading its weights
     pdl_wait();
+    pdl_trigger();   // PDL (pdl.hpp): the projection after this one may start loading its weights
     const int i = int(blockIdx.x) * QUANT_THREADS + int(threadIdx.x);
     if (i >= n_in) return; // n_in is a multiple of 32: only whole warps return.
     const float xi = x[i];
@@ -1295,8 +1295,8 @@ __global__ void native_mmvq_multi_kernel(const typename F::Block* __restrict__ w
             for (int i = 0; i < ROWS; ++i)
                 if (row0 + i < n_out) w0[i] = F::load(w + std::size_t(row0 + i) * blocks_per_row + kbx, kqs);
         }
-        pdl_trigger();
         pdl_wait();
+        pdl_trigger();
         if (kbx < blocks_per_row) {
             const int kby = kbx * F::KBY;
 #pragma unroll

@@ -915,6 +915,7 @@ private:
     PeerExperts* peer_ = nullptr;
     int parity_ = 0;
     bool peer_autonomous_ = false;
+    bool pdl_force_off_ = false;   // automatic fallback if PDL graph capture fails
 
     // device
     void* arena_ = nullptr;

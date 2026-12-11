@@ -44,8 +44,8 @@ template<bool ZADD = false, bool GATED = false>
 __global__ void combine(const float* parts_, const float* weights_,
                         const float* shared_, float* output_,
                         int64_t n_embd, int k, const float* sg_ = nullptr) {
-    pdl_trigger();
     pdl_wait();
+    pdl_trigger();
     const float* STRATA_PDL_RESTRICT parts = parts_;
     const float* STRATA_PDL_RESTRICT weights = weights_;
     const float* STRATA_PDL_RESTRICT shared = shared_;
@@ -86,8 +86,8 @@ template<bool ZADD = false, bool GATED = false>
 __global__ void combine_k_vec4(const float4* parts4_, const float* weights_,
                                const float4* shared4_, float4* output4_,
                                int64_t n4, const float* sg_ = nullptr) {
-    pdl_trigger();
     pdl_wait();
+    pdl_trigger();
     const float4* STRATA_PDL_RESTRICT parts4 = parts4_;
     const float* STRATA_PDL_RESTRICT weights = weights_;
     const float4* STRATA_PDL_RESTRICT shared4 = shared4_;
@@ -157,8 +157,8 @@ __global__ void combine_k10_vec4_hits(const float4* parts4_, const float4* hits4
                                       const int32_t* dst_, const int32_t* count_,
                                       const float* weights_, const float4* shared4_,
                                       float4* output4_, int64_t n4) {
-    pdl_trigger();
     pdl_wait();
+    pdl_trigger();
     const float4* STRATA_PDL_RESTRICT parts4 = parts4_;
     const float4* STRATA_PDL_RESTRICT hits4 = hits4_;
     const int32_t* STRATA_PDL_RESTRICT dst = dst_;

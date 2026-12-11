@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include "strata/kernels/qsa_select.hpp"
+#include "strata/kernels/pdl.hpp"
 #include "strata/kernels/qsa_two_pass.hpp"
 #include "strata/kernels/qsa_two_pass_status.hpp"
 #include "strata/kernels/gfx_arch.hpp"
@@ -1204,9 +1205,13 @@ __device__ __forceinline__ int block_excl_scan(int v, int* s_warp, int& total) {
 }
 
 template <int PER>
-__global__ void __launch_bounds__(TK_T) block_topk_reg_kernel(const float* __restrict__ scores,
-                                                              const int32_t* __restrict__ steps, int64_t max_blocks,
-                                                              int64_t cap, int32_t* __restrict__ ids) {
+__global__ void __launch_bounds__(TK_T) block_topk_reg_kernel(const float* scores_,
+                                                              const int32_t* steps_, int64_t max_blocks,
+                                                              int64_t cap, int32_t* ids_) {
+    pdl_wait();
+    const float* STRATA_PDL_RESTRICT scores = scores_;
+    const int32_t* STRATA_PDL_RESTRICT steps = steps_;
+    int32_t* STRATA_PDL_RESTRICT ids = ids_;
     __shared__ int hist[TK_T / 32][256];
     __shared__ int s_warp[33];
     __shared__ int s_digit, s_above;
@@ -1217,6 +1222,7 @@ __global__ void __launch_bounds__(TK_T) block_topk_reg_kernel(const float* __res
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     if (n_kv <= width) {
         for (int64_t j = t; j < n_kv; j += TK_T) out[j] = (int32_t) j;
+        pdl_trigger();
         return;
     }
     const float* sc = scores + qi * max_blocks;
@@ -1309,6 +1315,7 @@ __global__ void __launch_bounds__(TK_T) block_topk_reg_kernel(const float* __res
             for (int c = 0; c < w && eq_left > 0; ++c, --eq_left) out[wpos++] = (int32_t) (b * R + c);
         }
     }
+    pdl_trigger();
 }
 
 // ---- a query with more blocks than the register kernel holds (contexts past 4 * 1024 * TK_PER cells): the register
@@ -1896,10 +1903,14 @@ block_topk_wide_v2_kernel(const float* __restrict__ scores, const int32_t* __res
 constexpr int TS_MAXQ = 4096;
 __device__ int g_tk_fail[TS_MAXQ];   // block_topk_sample_kernel: 1 = the query is block_topk_wide_kernel<true>'s
 template <bool ONLY_FAILED = false>
-__global__ void __launch_bounds__(TK_T) block_topk_wide_kernel(const float* __restrict__ scores,
-                                                               const int32_t* __restrict__ steps, int64_t max_blocks,
-                                                               int64_t cap, int32_t* __restrict__ ids) {
-    if (ONLY_FAILED && !g_tk_fail[blockIdx.x]) return;
+__global__ void __launch_bounds__(TK_T) block_topk_wide_kernel(const float* scores_,
+                                                               const int32_t* steps_, int64_t max_blocks,
+                                                               int64_t cap, int32_t* ids_) {
+    pdl_wait();
+    const float* STRATA_PDL_RESTRICT scores = scores_;
+    const int32_t* STRATA_PDL_RESTRICT steps = steps_;
+    int32_t* STRATA_PDL_RESTRICT ids = ids_;
+    if (ONLY_FAILED && !g_tk_fail[blockIdx.x]) { pdl_trigger(); return; }
     __shared__ int hist[TK_T / 32][256];
     __shared__ int s_gt[TK_T / 32], s_eq[TK_T / 32];
     __shared__ int s_digit, s_above;
@@ -2006,6 +2017,7 @@ __global__ void __launch_bounds__(TK_T) block_topk_wide_kernel(const float* __re
         run_eq += __shfl_sync(0xffffffffu, pe, 31);
         run_sel += __shfl_sync(0xffffffffu, ps, 31);
     }
+    pdl_trigger();
 }
 
 
@@ -2015,11 +2027,11 @@ __global__ void __launch_bounds__(TK_T) block_topk_wide_kernel(const float* __re
 // qsa_block_scores takes it for every call without an active-block count and at most MQ queries: the captured decode
 // window, the uncaptured decode, and prefill's pooled16 call.
 constexpr int MQ = 8;
-__device__ __forceinline__ void block_scores_multi_body(const float* __restrict__ pooled,
-                                                        const float* __restrict__ dead,
-                                                        const float* __restrict__ q_idx,
-                                                        const int32_t* __restrict__ steps, int nq, int64_t max_blocks,
-                                                        float* __restrict__ out, bool early_exit,
+__device__ __forceinline__ void block_scores_multi_body(const float* STRATA_PDL_RESTRICT pooled,
+                                                        const float* STRATA_PDL_RESTRICT dead,
+                                                        const float* STRATA_PDL_RESTRICT q_idx,
+                                                        const int32_t* STRATA_PDL_RESTRICT steps, int nq, int64_t max_blocks,
+                                                        float* STRATA_PDL_RESTRICT out, bool early_exit,
                                                         const QsaScoreRows& srow) {
     __shared__ __align__(16) float qs[MQ * IDX_HEADS * IDX_DIM];
     __shared__ int64_t s_nkv[MQ], s_nbid[MQ];
@@ -2071,13 +2083,20 @@ __device__ __forceinline__ void block_scores_multi_body(const float* __restrict_
     }
 }
 
-__global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_multi_kernel(const float* __restrict__ pooled,
-                                                                              const float* __restrict__ dead,
-                                                                              const float* __restrict__ q_idx,
-                                                                              const int32_t* __restrict__ steps, int nq,
-                                                                              int64_t max_blocks, float* __restrict__ out,
+__global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_multi_kernel(const float* pooled_,
+                                                                              const float* dead_,
+                                                                              const float* q_idx_,
+                                                                              const int32_t* steps_, int nq,
+                                                                              int64_t max_blocks, float* out_,
                                                                               bool early_exit, QsaScoreRows srow = {}) {
+    pdl_wait();
+    const float* STRATA_PDL_RESTRICT pooled = pooled_;
+    const float* STRATA_PDL_RESTRICT dead = dead_;
+    const float* STRATA_PDL_RESTRICT q_idx = q_idx_;
+    const int32_t* STRATA_PDL_RESTRICT steps = steps_;
+    float* STRATA_PDL_RESTRICT out = out_;
     block_scores_multi_body(pooled, dead, q_idx, steps, nq, max_blocks, out, early_exit, srow);
+    pdl_trigger();
 }
 
 // Wide decode windows (nq = 9..64, no active_blocks): tile block_scores_multi_body across blockIdx.y in groups of MQ.
@@ -3298,8 +3317,8 @@ void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx
             if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores halve: %s\n", cudaGetErrorString(e)); std::exit(1); }
             return;
         }
-        block_scores_multi_kernel<<<256, SCORE_WARPS * 32, 0, (cudaStream_t) stream>>>(pooled, dead, q_idx, steps, (int) nq,
-                                                                                     max_blocks, scores, scores_early_exit());
+        launch_pdl(block_scores_multi_kernel, dim3(256), dim3(SCORE_WARPS * 32), 0, (cudaStream_t) stream, pooled, dead, q_idx, steps, (int) nq,
+                   max_blocks, scores, scores_early_exit(), QsaScoreRows{});
         const cudaError_t e = cudaGetLastError();
         if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores multi: %s\n", cudaGetErrorString(e)); std::exit(1); }
         return;
@@ -4317,12 +4336,12 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
             block_topk_wide_kernel<true><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
         } else
 #endif
-        block_topk_wide_kernel<false><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
+        launch_pdl(block_topk_wide_kernel<false>, dim3((unsigned) nq), dim3(TK_T), 0, (cudaStream_t) stream, scores, steps, max_blocks, cap, ids);
     } else
     if (reach <= (int64_t) TK_T * TK_PER)
-        block_topk_reg_kernel<TK_PER><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
+        launch_pdl(block_topk_reg_kernel<TK_PER>, dim3((unsigned) nq), dim3(TK_T), 0, (cudaStream_t) stream, scores, steps, max_blocks, cap, ids);
     else
-        block_topk_reg_kernel<TK_PER_MAX><<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
+        launch_pdl(block_topk_reg_kernel<TK_PER_MAX>, dim3((unsigned) nq), dim3(TK_T), 0, (cudaStream_t) stream, scores, steps, max_blocks, cap, ids);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_topk: %s\n", cudaGetErrorString(e)); std::exit(1); }
 }

@@ -192,8 +192,8 @@ __device__ __forceinline__ void attn_chunk_body(const float* STRATA_PDL_RESTRICT
                                                 float* STRATA_PDL_RESTRICT_SM90 part_acc, float* STRATA_PDL_RESTRICT_SM90 part_m,
                                                 float* STRATA_PDL_RESTRICT_SM90 part_l, int n_chunks, int cap,
                                                 long long scratch_stride) {
-    pdl_trigger();
     pdl_wait();
+    pdl_trigger();
     // batched form: query blockIdx.z, with its own q row, selection, step and scratch
     q += (size_t) blockIdx.z * (size_t) (n_kv_heads * G) * HD;
     ids += (size_t) blockIdx.z * (size_t) cap;
@@ -450,8 +450,8 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_q8_v3_kernel(const float* 
                                                                    int page_size, float scale, float* part_acc_,
                                                                    float* part_m_, float* part_l_,
                                                                    int n_chunks, int cap = 0, long long scratch_stride = 0) {
-    pdl_trigger();
     pdl_wait();
+    pdl_trigger();
     const float* STRATA_PDL_RESTRICT_SM90 q = q_;
     const int32_t* STRATA_PDL_RESTRICT_SM90 ids = ids_;
     const int32_t* STRATA_PDL_RESTRICT_SM90 step = step_;
@@ -845,8 +845,8 @@ __global__ void __launch_bounds__(HD) attn_merge_kernel(const float* part_acc_,
                                                         const float* part_m_,
                                                         const float* part_l_, int n_chunks,
                                                         float* attn_, long long scratch_stride = 0) {
-    pdl_trigger();
     pdl_wait();
+    pdl_trigger();
     const float* STRATA_PDL_RESTRICT_SM90 part_acc = part_acc_;
     const float* STRATA_PDL_RESTRICT_SM90 part_m = part_m_;
     const float* STRATA_PDL_RESTRICT_SM90 part_l = part_l_;
@@ -927,8 +927,8 @@ __global__ void __launch_bounds__(HD) attn_merge_v2_kernel(const float* part_acc
                                                            const float* part_l_, int n_chunks,
                                                            const int32_t* steps_,
                                                            float* attn_, long long scratch_stride = 0) {
-    pdl_trigger();
     pdl_wait();
+    pdl_trigger();
     const float* STRATA_PDL_RESTRICT_SM90 part_acc = part_acc_;
     const float* STRATA_PDL_RESTRICT_SM90 part_m = part_m_;
     const float* STRATA_PDL_RESTRICT_SM90 part_l = part_l_;

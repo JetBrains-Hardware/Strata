@@ -1878,8 +1878,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #else
         false;
 #endif
-    const bool pdl_on = G == 1 && pdl_supported() &&
-        (std::getenv("STRATA_DF_PDL") != nullptr || ((ar_on() || dev_hits) && !batch_rec_) || batch_pdl);
+    const bool pdl_env_set = std::getenv("STRATA_VERIFY_PDL") != nullptr || std::getenv("STRATA_DF_PDL") != nullptr;
+    const bool pdl_on = !pdl_force_off_ && G == 1 && pdl_supported() &&
+        (pdl_env_set || ((ar_on() || dev_hits) && !batch_rec_) || batch_pdl);
     struct PdlScope {
         bool prev;
         explicit PdlScope(bool on) : prev(pdl_scope()) { pdl_scope() = on; }
@@ -4507,10 +4508,30 @@ bool Verifier::capture(int T, std::string& err) {
 #endif
     std::string rerr;
     tree_rec_ = is_tree;
-    const bool ok = record_window(T, cs_, rerr);
+    bool ok = record_window(T, cs_, rerr);
     tree_rec_ = false;
     cudaGraph_t graph = nullptr;
-    const cudaError_t ce = cudaStreamEndCapture(cs_, &graph);
+    cudaError_t ce = cudaStreamEndCapture(cs_, &graph);
+    if ((!ok || ce != cudaSuccess) && !pdl_force_off_ && strata::kernels::pdl_supported()) {
+        if (graph) { cudaGraphDestroy(graph); graph = nullptr; }
+        (void) cudaGetLastError();
+        std::fprintf(stderr, "strata verify: PDL capture failed for %d-token window (%s); falling back without PDL\n",
+                     T, ok ? cudaGetErrorString(ce) : rerr.c_str());
+        pdl_force_off_ = true;
+        if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+            err = "verify: begin fallback capture failed";
+            return false;
+        }
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+        prio_forks_.clear();
+        prio_tails_.clear();
+#endif
+        rerr.clear();
+        tree_rec_ = is_tree;
+        ok = record_window(T, cs_, rerr);
+        tree_rec_ = false;
+        ce = cudaStreamEndCapture(cs_, &graph);
+    }
     if (!ok) {
         if (graph) cudaGraphDestroy(graph);
         err = rerr;

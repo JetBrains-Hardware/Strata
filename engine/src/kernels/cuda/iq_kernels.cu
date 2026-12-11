@@ -3370,8 +3370,8 @@ __device__ __forceinline__ void q8_1_store(const float xi, block_q8_1* STRATA_PD
 }
 
 __global__ void quantize_q8_1_kernel(const float* x_, block_q8_1* y_, long long n) {
-    pdl_trigger();
     pdl_wait();
+    pdl_trigger();
     const float* STRATA_PDL_RESTRICT x = x_;
     block_q8_1* STRATA_PDL_RESTRICT y = y_;
     const long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;

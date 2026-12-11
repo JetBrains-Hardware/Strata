@@ -23,6 +23,7 @@
 // SOFTWARE.
 
 #include "strata/kernels/native_qsa.hpp"
+#include "strata/kernels/pdl.hpp"
 #include <cuda_runtime.h>
 #include <atomic>
 #include <cmath>
@@ -42,8 +43,11 @@ __device__ __forceinline__ float warp_sum(float value) {
     return value;
 }
 template<int BlockSize>
-__global__ void norm(const float* input, const float* __restrict__ gamma, float* output,
+__global__ void norm(const float* input_, const float* __restrict__ gamma, float* output_,
                      int n_cols, float epsilon) {
+    pdl_wait();
+    const float* STRATA_PDL_RESTRICT input = input_;
+    float* STRATA_PDL_RESTRICT output = output_;
     const int tid = threadIdx.x;
     const std::size_t row_offset = std::size_t(blockIdx.x) * n_cols;
     input += row_offset; output += row_offset;
@@ -65,11 +69,15 @@ __global__ void norm(const float* input, const float* __restrict__ gamma, float*
     const float scale = rsqrtf(mean + epsilon);
     for (std::size_t col = tid; col < std::size_t(n_cols); col += BlockSize)
         output[col] = scale * input[col] * gamma[col];
+    pdl_trigger();
 }
 // As norm, with gamma[groups * n_cols]: row r is group r % groups and reads its own slice of gamma.
 template<int BlockSize>
-__global__ void norm_grouped(const float* input, const float* __restrict__ gamma, float* output,
+__global__ void norm_grouped(const float* input_, const float* __restrict__ gamma, float* output_,
                              int n_cols, int groups, float epsilon) {
+    pdl_wait();
+    const float* STRATA_PDL_RESTRICT input = input_;
+    float* STRATA_PDL_RESTRICT output = output_;
     const int tid = threadIdx.x;
     const std::size_t row_offset = std::size_t(blockIdx.x) * n_cols;
     input += row_offset; output += row_offset;
@@ -90,15 +98,21 @@ __global__ void norm_grouped(const float* input, const float* __restrict__ gamma
     const float scale = rsqrtf(mean + epsilon);
     for (std::size_t col = tid; col < std::size_t(n_cols); col += BlockSize)
         output[col] = scale * input[col] * gamma[col];
+    pdl_trigger();
 }
-__global__ void gate(const float* attn, const float* __restrict__ q_full, float* output,
+__global__ void gate(const float* attn_, const float* q_full_, float* output_,
                      int n_head, int head_dim) {
+    pdl_wait();
+    const float* STRATA_PDL_RESTRICT attn = attn_;
+    const float* STRATA_PDL_RESTRICT q_full = q_full_;
+    float* STRATA_PDL_RESTRICT output = output_;
     const std::size_t i = std::size_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i >= std::size_t(n_head) * head_dim) return;
+    if (i >= std::size_t(n_head) * head_dim) { pdl_trigger(); return; }
     const std::size_t head = i / head_dim, channel = i % head_dim;
     const float raw = q_full[head * 2 * head_dim + head_dim + channel];
     const float sigmoid = 1.0f / (1.0f + expf(-raw));
     output[i] = attn[i] * sigmoid;
+    pdl_trigger();
 }
 std::size_t elements(int cols, int rows) {
     if (cols <= 0 || rows <= 0 || std::uint64_t(cols) * rows > std::uint64_t(std::numeric_limits<int>::max()))
@@ -137,9 +151,9 @@ void native_qsa_rms_norm_weighted(const float* input, const float* gamma, float*
         throw std::invalid_argument("native QSA requires finite nonnegative epsilon");
     buffers(input, count * 4, gamma, std::size_t(n_cols) * 4, output, stream);
     if (n_cols < 1024)
-        norm<256><<<unsigned(n_rows), 256, 0, static_cast<cudaStream_t>(stream)>>>(input, gamma, output, n_cols, epsilon);
+        launch_pdl(norm<256>, dim3(unsigned(n_rows)), dim3(256), 0, static_cast<cudaStream_t>(stream), input, gamma, output, n_cols, epsilon);
     else
-        norm<1024><<<unsigned(n_rows), 1024, 0, static_cast<cudaStream_t>(stream)>>>(input, gamma, output, n_cols, epsilon);
+        launch_pdl(norm<1024>, dim3(unsigned(n_rows)), dim3(1024), 0, static_cast<cudaStream_t>(stream), input, gamma, output, n_cols, epsilon);
     check_launch();
 }
 void native_qsa_rms_norm_grouped(const float* input, const float* gamma, float* output,
@@ -150,18 +164,18 @@ void native_qsa_rms_norm_grouped(const float* input, const float* gamma, float* 
         throw std::invalid_argument("native QSA requires finite nonnegative epsilon");
     buffers(input, count * 4, gamma, std::size_t(n_cols) * groups * 4, output, stream);
     if (n_cols < 1024)
-        norm_grouped<256><<<unsigned(n_rows), 256, 0, static_cast<cudaStream_t>(stream)>>>(input, gamma, output, n_cols,
-                                                                                         groups, epsilon);
+        launch_pdl(norm_grouped<256>, dim3(unsigned(n_rows)), dim3(256), 0, static_cast<cudaStream_t>(stream), input, gamma, output, n_cols,
+                   groups, epsilon);
     else
-        norm_grouped<1024><<<unsigned(n_rows), 1024, 0, static_cast<cudaStream_t>(stream)>>>(input, gamma, output, n_cols,
-                                                                                           groups, epsilon);
+        launch_pdl(norm_grouped<1024>, dim3(unsigned(n_rows)), dim3(1024), 0, static_cast<cudaStream_t>(stream), input, gamma, output, n_cols,
+                   groups, epsilon);
     check_launch();
 }
 void native_qsa_gate_apply(const float* attn, const float* q_full, float* output,
                            int n_head, int head_dim, void* stream) {
     const auto count = elements(head_dim, n_head);
     buffers(attn, count * 4, q_full, count * 8, output, stream);
-    gate<<<unsigned((count + 255) / 256), 256, 0, static_cast<cudaStream_t>(stream)>>>(attn, q_full, output, n_head, head_dim);
+    launch_pdl(gate, dim3(unsigned((count + 255) / 256)), dim3(256), 0, static_cast<cudaStream_t>(stream), attn, q_full, output, n_head, head_dim);
     check_launch();
 }
 } // namespace strata::kernels

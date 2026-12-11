@@ -44,8 +44,8 @@ void check(const char* what) {
 }
 
 // `commit` (one token): the history then keeps it - [hist1, hist2, x_0], each thread its channel's, after reading them
-__device__ __forceinline__ void gdn_conv_l2_body(const int bx, const int by, float* hist, const float* __restrict__ qkv,
-                                                              const float* __restrict__ w, float* __restrict__ h,
+__device__ __forceinline__ void gdn_conv_l2_body(const int bx, const int by, float* hist, const float* STRATA_PDL_RESTRICT qkv,
+                                                              const float* __restrict__ w, float* STRATA_PDL_RESTRICT h,
                                                               int C, int qk_heads, float eps, int t_begin, bool commit) {
     __shared__ float part[S / 32];
     const int t = t_begin + by;
@@ -76,10 +76,14 @@ __device__ __forceinline__ void gdn_conv_l2_body(const int bx, const int by, flo
     h[(size_t) t * C + c] = y;
 }
 
-__global__ void __launch_bounds__(S) gdn_conv_l2_multi_kernel(float* hist, const float* __restrict__ qkv,
-                                                              const float* __restrict__ w, float* __restrict__ h,
+__global__ void __launch_bounds__(S) gdn_conv_l2_multi_kernel(float* hist, const float* qkv_,
+                                                              const float* __restrict__ w, float* h_,
                                                               int C, int qk_heads, float eps, int t_begin, bool commit) {
+    pdl_wait();
+    const float* STRATA_PDL_RESTRICT qkv = qkv_;
+    float* STRATA_PDL_RESTRICT h = h_;
     gdn_conv_l2_body(blockIdx.x, blockIdx.y, hist, qkv, w, h, C, qk_heads, eps, t_begin, commit);
+    pdl_trigger();
 }
 
 __global__ void __launch_bounds__(S) gdn_conv_l2_groups_kernel(GdnConvGroups groups, const float* qkv,
@@ -118,11 +122,11 @@ __global__ void gdn_conv_commit_kernel(float* __restrict__ hist, const float* __
 #endif
 
 template <int MAX_T = kVerifyNarrowT, bool EXACT_T = false>
-__device__ __forceinline__ void gdn_ab_body(const int bx, const float* __restrict__ x, const uint16_t* __restrict__ wa,
+__device__ __forceinline__ void gdn_ab_body(const int bx, const float* STRATA_PDL_RESTRICT x, const uint16_t* __restrict__ wa,
                                                           const uint16_t* __restrict__ wb,
                                                           const float* __restrict__ dt,
-                                                          const float* __restrict__ ssm_a, float* __restrict__ gate,
-                                                          float* __restrict__ beta, int n, int h_v, int T, int fast = 0) {
+                                                          const float* __restrict__ ssm_a, float* STRATA_PDL_RESTRICT gate,
+                                                          float* STRATA_PDL_RESTRICT beta, int n, int h_v, int T, int fast = 0) {
     const int row = bx * 2 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
     if (row >= 2 * h_v) return;
     const bool is_beta = row >= h_v;
@@ -145,8 +149,8 @@ __device__ __forceinline__ void gdn_ab_body(const int bx, const float* __restric
             for (int t = 0; t < MAX_T; ++t) {
                 if (!EXACT_T && t >= T) break;
                 const float* xt = x + (size_t) t * n;
-                const float4 xa = __ldg(reinterpret_cast<const float4*>(xt + j * 8));
-                const float4 xb = __ldg(reinterpret_cast<const float4*>(xt + j * 8 + 4));
+                const float4 xa = *reinterpret_cast<const float4*>(xt + j * 8);
+                const float4 xb = *reinterpret_cast<const float4*>(xt + j * 8 + 4);
                 float a = acc[t];
                 a = fmaf(w0, xa.x, a); a = fmaf(w1, xa.y, a);
                 a = fmaf(w2, xa.z, a); a = fmaf(w3, xa.w, a);
@@ -173,8 +177,8 @@ __device__ __forceinline__ void gdn_ab_body(const int bx, const float* __restric
             for (int t = 0; t < MAX_T; ++t) {
                 if (!EXACT_T && t >= T) break;
                 const float* xt = x + (size_t) t * n;
-                const float4 xa = __ldg(reinterpret_cast<const float4*>(xt + j * 8));
-                const float4 xb = __ldg(reinterpret_cast<const float4*>(xt + j * 8 + 4));
+                const float4 xa = *reinterpret_cast<const float4*>(xt + j * 8);
+                const float4 xb = *reinterpret_cast<const float4*>(xt + j * 8 + 4);
                 float a = acc[t];
                 a = fmaf(w0, xa.x, a); a = fmaf(w1, xa.y, a);
                 a = fmaf(w2, xa.z, a); a = fmaf(w3, xa.w, a);
@@ -222,12 +226,17 @@ __device__ __forceinline__ void gdn_ab_body(const int bx, const float* __restric
 }
 
 template <int MAX_T = kVerifyNarrowT, bool EXACT_T = false>
-__global__ void __launch_bounds__(64) gdn_ab_multi_kernel(const float* __restrict__ x, const uint16_t* __restrict__ wa,
+__global__ void __launch_bounds__(64) gdn_ab_multi_kernel(const float* x_, const uint16_t* __restrict__ wa,
                                                           const uint16_t* __restrict__ wb,
                                                           const float* __restrict__ dt,
-                                                          const float* __restrict__ ssm_a, float* __restrict__ gate,
-                                                          float* __restrict__ beta, int n, int h_v, int T, int fast) {
+                                                          const float* __restrict__ ssm_a, float* gate_,
+                                                          float* beta_, int n, int h_v, int T, int fast) {
+    pdl_wait();
+    const float* STRATA_PDL_RESTRICT x = x_;
+    float* STRATA_PDL_RESTRICT gate = gate_;
+    float* STRATA_PDL_RESTRICT beta = beta_;
     gdn_ab_body<MAX_T, EXACT_T>(blockIdx.x, x, wa, wb, dt, ssm_a, gate, beta, n, h_v, T, fast);
+    pdl_trigger();
 }
 
 // Wide tiled-8 GDN alpha/beta kernel: blockIdx.y covers 8-token tiles -> ZERO register spill, 48*ceil(T/8) CTAs on all SMs!
@@ -1429,8 +1438,13 @@ struct ArgRow {
 };
 
 // grid (blocks, rows): block b scans [b * per_block, +per_block) of its row
-__global__ void argmax_rows_kernel(const float* __restrict__ logits, int n, int per_block, int idx_offset,
-                                   ArgRow* __restrict__ rows, float* __restrict__ out_val, int32_t* out) {
+__global__ void argmax_rows_kernel(const float* logits_, int n, int per_block, int idx_offset,
+                                   ArgRow* rows_, float* out_val_, int32_t* out_) {
+    pdl_wait();
+    const float* STRATA_PDL_RESTRICT logits = logits_;
+    ArgRow* STRATA_PDL_RESTRICT rows = rows_;
+    float* STRATA_PDL_RESTRICT out_val = out_val_;
+    int32_t* STRATA_PDL_RESTRICT out = out_;
     const int row = (int) blockIdx.y, b = (int) blockIdx.x, nb = (int) gridDim.x;
     unsigned* counter = &rows[row].counter;
     float* pv = rows[row].v;
@@ -1452,7 +1466,7 @@ __global__ void argmax_rows_kernel(const float* __restrict__ logits, int n, int 
         last = atomicAdd(counter, 1u) == (unsigned) (nb - 1);
     }
     __syncthreads();
-    if (!last) return;
+    if (!last) { pdl_trigger(); return; }
     __threadfence();
     bv = __int_as_float(0xff800000);
     bi = n;
@@ -1466,6 +1480,7 @@ __global__ void argmax_rows_kernel(const float* __restrict__ logits, int n, int 
         out[row] = bi < n ? (bi + idx_offset) : idx_offset;   // no value above -inf: first index in slice
         *counter = 0;
     }
+    pdl_trigger();
 }
 
 __global__ void argmax_merge_halves_kernel(const float* __restrict__ v0, const int32_t* __restrict__ i0,
@@ -1520,7 +1535,7 @@ void argmax_rows(const float* logits, int n_rows, int n, void* scratch, int32_t*
     if (n_rows <= 0) return;
     const int nb = std::min(kArgMaxBlocks, std::max(1, (n + 4095) / 4096));
     const int per_block = (n + nb - 1) / nb;
-    argmax_rows_kernel<<<dim3((unsigned) nb, (unsigned) n_rows), kArgThreads, 0, (cudaStream_t) stream>>>(
+    launch_pdl(argmax_rows_kernel, dim3((unsigned) nb, (unsigned) n_rows), dim3(kArgThreads), 0, (cudaStream_t) stream,
         logits, n, per_block, 0, (ArgRow*) scratch, nullptr, out);
     check("argmax_rows");
 }
@@ -1725,7 +1740,7 @@ void gdn_conv_l2_multi(const float* history, const float* qkv, const float* conv
         std::fprintf(stderr, "gdn_conv_l2_multi: invalid arguments\n");
         std::exit(1);
     }
-    gdn_conv_l2_multi_kernel<<<dim3((unsigned) (channels / S), (unsigned) n_tok), S, 0, (cudaStream_t) stream>>>(
+    launch_pdl(gdn_conv_l2_multi_kernel, dim3((unsigned) (channels / S), (unsigned) n_tok), dim3(S), 0, (cudaStream_t) stream,
         const_cast<float*>(history), qkv, conv_w, h, channels, qk_heads, eps, t_begin, commit);
     check("gdn_conv_l2_multi");
 }
@@ -1848,13 +1863,13 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
     const unsigned blocks = (unsigned) ((2 * h_v + 1) / 2);
     cudaStream_t st = (cudaStream_t) stream;
     switch (n_tok) {
-        case 1: gdn_ab_multi_kernel<1, true><<<blocks, 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, gdn_ab_fast()); break;
-        case 2: gdn_ab_multi_kernel<2, true><<<blocks, 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, gdn_ab_fast()); break;
-        case 3: gdn_ab_multi_kernel<3, true><<<blocks, 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, gdn_ab_fast()); break;
-        case 4: gdn_ab_multi_kernel<4, true><<<blocks, 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, gdn_ab_fast()); break;
-        case 5: gdn_ab_multi_kernel<5, true><<<blocks, 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, gdn_ab_fast()); break;
-        case 6: gdn_ab_multi_kernel<6, true><<<blocks, 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, gdn_ab_fast()); break;
-        default: gdn_ab_multi_kernel<kVerifyNarrowT, false><<<blocks, 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, gdn_ab_fast()); break;
+        case 1: launch_pdl(gdn_ab_multi_kernel<1, true>, dim3(blocks), dim3(64), 0, st, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, gdn_ab_fast()); break;
+        case 2: launch_pdl(gdn_ab_multi_kernel<2, true>, dim3(blocks), dim3(64), 0, st, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, gdn_ab_fast()); break;
+        case 3: launch_pdl(gdn_ab_multi_kernel<3, true>, dim3(blocks), dim3(64), 0, st, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, gdn_ab_fast()); break;
+        case 4: launch_pdl(gdn_ab_multi_kernel<4, true>, dim3(blocks), dim3(64), 0, st, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, gdn_ab_fast()); break;
+        case 5: launch_pdl(gdn_ab_multi_kernel<5, true>, dim3(blocks), dim3(64), 0, st, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, gdn_ab_fast()); break;
+        case 6: launch_pdl(gdn_ab_multi_kernel<6, true>, dim3(blocks), dim3(64), 0, st, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, gdn_ab_fast()); break;
+        default: launch_pdl(gdn_ab_multi_kernel<kVerifyNarrowT, false>, dim3(blocks), dim3(64), 0, st, x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok, gdn_ab_fast()); break;
     }
     check("gdn_ab_multi");
 }
@@ -3387,10 +3402,14 @@ bool pdl_supported() {
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
     int s = state[dev].load(std::memory_order_relaxed);
     if (s == 0) {
-        // STRATA_DF_PDL: 1 / 2 = on for every window graph, 0 = off; unset = on for a compute capability 12.0 card (STRATA_SM120_PERF=0 turns
-        // that off), where the verifier asks for it for the all-resident graph only (BW-MEASURE, E21: +0.3..+0.5% decode there, bit-identical;
-        // -1.6% .. -4.5% in the doorbell graph of a partly resident cache)
-        static const int env_mode = [] { const char* v = std::getenv("STRATA_DF_PDL"); return v == nullptr ? -1 : (std::atoi(v) != 0 ? 1 : 0); }();
+        // STRATA_VERIFY_PDL (kill switch, default ON on sm_90+); also honors STRATA_DF_PDL=0/1/2.
+        static const int env_mode = [] {
+            if (const char* vp = std::getenv("STRATA_VERIFY_PDL")) {
+                return std::atoi(vp) != 0 ? 1 : 0;
+            }
+            const char* v = std::getenv("STRATA_DF_PDL");
+            return v == nullptr ? -1 : (std::atoi(v) != 0 ? 1 : 0);
+        }();
         int major = 0, minor = 0;
         cudaFuncAttributes fa{};
         const bool on_attr = cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&

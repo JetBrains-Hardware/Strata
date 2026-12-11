@@ -24,6 +24,7 @@
 // SOFTWARE.
 #include "strata/kernels/native_rope.hpp"
 #include "strata/kernels/mrope.hpp"
+#include "strata/kernels/pdl.hpp"
 #include <cuda_runtime.h>
 #include <atomic>
 #include <cmath>
@@ -43,18 +44,23 @@ bool overlaps(const void* a, size_t an, const void* b, size_t bn) {
 // no table applies - the default - so the default kernel is 0.1.31's code exactly (the table read is not in it;
 // with it merely skipped at run time, the compiled default path changed its results).
 template <bool TAB>
-__global__ void apply(const float* x, float* out, int rows, int width,
+__global__ void apply(const float* x_, float* out_, int rows, int width,
                       int n_rot, float theta_scale, float freq_scale, float corr_low, float corr_high,
-                      float ext_factor, float mscale, const int* positions, const int32_t* mtab, RopeTab rt) {
+                      float ext_factor, float mscale, const int* positions_, const int32_t* mtab, RopeTab rt) {
+    pdl_wait();
+    const float* STRATA_PDL_RESTRICT x = x_;
+    float* STRATA_PDL_RESTRICT out = out_;
+    const int* STRATA_PDL_RESTRICT positions = positions_;
     const int row = blockIdx.y;
     const int pair = blockIdx.x * blockDim.x + threadIdx.x;
-    if (row >= rows || pair >= width / 2) return;
+    if (row >= rows || pair >= width / 2) { pdl_trigger(); return; }
     const size_t start = size_t(row) * width;
     if (pair >= n_rot / 2) {
         if (x != out) {
             out[start + 2 * pair] = x[start + 2 * pair];
             out[start + 2 * pair + 1] = x[start + 2 * pair + 1];
         }
+        pdl_trigger();
         return;
     }
     float c, s;
@@ -65,14 +71,19 @@ __global__ void apply(const float* x, float* out, int rows, int width,
     const float a = x[start + pair], b = x[start + pair + n_rot / 2];
     out[start + pair] = a * c - b * s;
     out[start + pair + n_rot / 2] = a * s + b * c;
+    pdl_trigger();
 }
 
 template <bool TAB>
-__global__ void norm_rope_kernel(const float* x, int in_stride, const float* __restrict__ gamma, float* out,
+__global__ void norm_rope_kernel(const float* x_, int in_stride, const float* __restrict__ gamma, float* out_,
                                  int n_cols, int n_rot, float epsilon, float theta_scale,
                                  float freq_scale, float corr_low, float corr_high,
-                                 float ext_factor, float mscale, const int* positions,
+                                 float ext_factor, float mscale, const int* positions_,
                                  const int32_t* mtab, RopeTab rt) {
+    pdl_wait();
+    const float* STRATA_PDL_RESTRICT x = x_;
+    float* STRATA_PDL_RESTRICT out = out_;
+    const int* STRATA_PDL_RESTRICT positions = positions_;
     const int tid = threadIdx.x;
     const int row = blockIdx.x;
     const float* in_row = x + size_t(row) * in_stride;
@@ -127,6 +138,7 @@ __global__ void norm_rope_kernel(const float* x, int in_stride, const float* __r
         out_row[pair + half_rot] = fmaf(a, s, bc);
 #endif
     }
+    pdl_trigger();
 }
 }
 // one table per device (a layer split runs the rope kernels on several): set and read for the current device
@@ -213,10 +225,10 @@ void native_rope_apply(const float* x, float* out, int rows, int head_dim,
     const unsigned threads = (x == out && n_rot == 64 && native_norm_rope_usable(head_dim, n_rot)) ? 32u : 128u;
     const dim3 grid(threads == 32u ? 1u : unsigned((head_dim / 2 + 127) / 128), rows);
     if (rt.cos != nullptr)
-        apply<true><<<grid, threads, 0, static_cast<cudaStream_t>(stream)>>>(x, out, rows, head_dim, n_rot, theta_scale,
+        launch_pdl(apply<true>, grid, dim3(threads), 0, static_cast<cudaStream_t>(stream), x, out, rows, head_dim, n_rot, theta_scale,
             k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor, positions, mrope_table(), rt);
     else
-        apply<false><<<grid, threads, 0, static_cast<cudaStream_t>(stream)>>>(x, out, rows, head_dim, n_rot, theta_scale,
+        launch_pdl(apply<false>, grid, dim3(threads), 0, static_cast<cudaStream_t>(stream), x, out, rows, head_dim, n_rot, theta_scale,
             k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor, positions, mrope_table(), rt);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
@@ -237,11 +249,11 @@ void native_qsa_rms_norm_rope(const float* x, int in_stride, const float* gamma,
     const RopeKernelArgs k = scaling.kernel_args(n_rot);
     const RopeTab rt = rope_table_for(scaling);
     if (rt.cos != nullptr)
-        norm_rope_kernel<true><<<unsigned(rows), 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        launch_pdl(norm_rope_kernel<true>, dim3(unsigned(rows)), dim3(256), 0, static_cast<cudaStream_t>(stream),
             x, in_stride, gamma, out, head_dim, n_rot, epsilon, theta_scale,
             k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor, positions, mrope_table(), rt);
     else
-        norm_rope_kernel<false><<<unsigned(rows), 256, 0, static_cast<cudaStream_t>(stream)>>>(
+        launch_pdl(norm_rope_kernel<false>, dim3(unsigned(rows)), dim3(256), 0, static_cast<cudaStream_t>(stream),
             x, in_stride, gamma, out, head_dim, n_rot, epsilon, theta_scale,
             k.freq_scale, k.corr_low, k.corr_high, k.ext_factor, k.attn_factor, positions, mrope_table(), rt);
     const auto error = cudaGetLastError();

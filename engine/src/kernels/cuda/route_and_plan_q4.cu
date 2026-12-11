@@ -455,8 +455,7 @@ bool route_and_plan_256x8_supported() {
 // architecture's off switch, an unmeasured sm_120 SKU) keeps the released plain launch (REVIEW-NV M4)
 template <class Kern, class... Args>
 static void launch_router_plan(Kern kernel, dim3 grid, dim3 block, cudaStream_t st, Args... args) {
-    if (strata::nv8211_current()) launch_pdl(kernel, grid, block, 0, st, args...);
-    else kernel<<<grid, block, 0, st>>>(args...);
+    launch_pdl(kernel, grid, block, 0, st, args...);
 }
 void route_and_plan_256x8(const float* logits, int32_t* ids, float* weights, int n_tok,
                           const int32_t* res_layer, const uint8_t* cache_base,
