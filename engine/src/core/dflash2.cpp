@@ -61,6 +61,7 @@ Dflash2Drafter::~Dflash2Drafter() {
     fr(fcy_); fr(hctx_); fr(kc_); fr(vc_); fr(h_); fr(xn_); fr(xc_); fr(dyn_); fr(q_); fr(qn_); fr(k_); fr(v_); fr(kblk_); fr(ao_); fr(o_);
     fr(gate_); fr(up_); fr(mlp_); fr(part_); fr(fn_); fr(logits_); fr(topval_); fr(hsel_); fr(toptok_); fr(topscratch_);
     if (!dhead_shared_ && !blob_shared_) { fr(dvocab_); fr(dhead_); }
+    if (h_ctx_ids_) { cudaFreeHost(h_ctx_ids_); h_ctx_ids_ = nullptr; }
     if (h_meta_) cudaFreeHost(h_meta_);
     if (h_out_) cudaFreeHost(h_out_);
     if (cs_) cudaStreamDestroy(cs_);
@@ -444,13 +445,15 @@ bool Dflash2Drafter::bind_raw(EmbedFn embed, const void* head_w, int head_type, 
     head_type_ = head_type;
     n_dvocab_ = head_rows;
     if (!vocab.empty()) {
-        n_dvocab_ = (int64_t) vocab.size();
+        n_dvocab_ = std::max<int64_t>(head_rows, (int64_t) vocab.size());
         if (dhead_shared_) {   // the MTP drafter's copy of the same vocabulary (checked in bind)
             dvocab_ = const_cast<int32_t*>(shared_.vocab_dev);
         } else {
-            if (cudaMalloc((void**) &dvocab_, vocab.size() * 4) != cudaSuccess) { err = "dflash2: draft vocabulary"; return false; }
-            vram_ += vocab.size() * 4;
+            if (cudaMalloc((void**) &dvocab_, (size_t) n_dvocab_ * 4) != cudaSuccess) { err = "dflash2: draft vocabulary"; return false; }
+            vram_ += (uint64_t) n_dvocab_ * 4;
             cudaMemcpy(dvocab_, vocab.data(), vocab.size() * 4, cudaMemcpyHostToDevice);
+            if (n_dvocab_ > (int64_t) vocab.size())
+                cudaMemset(dvocab_ + vocab.size(), 0xff, (size_t) (n_dvocab_ - (int64_t) vocab.size()) * 4);
         }
     }
     if ((n_dvocab_ + kernels::kDf2TopBlocks - 1) / kernels::kDf2TopBlocks > 4096) { err = "dflash2: the head has too many rows for the top-k"; return false; }
@@ -554,23 +557,51 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
         hw = dhead_;
         head_rows = (int64_t) vocab.size();
     } else if (!vocab.empty()) {
+        int64_t ctx_rows = 1024;
+        if (const char* ce = std::getenv("STRATA_DF2_CTX_ROWS"); ce != nullptr && ce[0] != '\0')
+            ctx_rows = std::max<int64_t>(0, std::atoll(ce));
+        const int64_t max_extra = std::max<int64_t>(0, head_rows - (int64_t) vocab.size());
+        ctx_rows = std::min(ctx_rows, max_extra);
+        const int64_t total_rows = (int64_t) vocab.size() + ctx_rows;
         int32_t* dv = nullptr;
-        if (cudaMalloc((void**) &dv, vocab.size() * 4) != cudaSuccess || cudaMalloc((void**) &dhead_, (size_t) ((int64_t) vocab.size() * row_bytes)) != cudaSuccess) {
+        if (cudaMalloc((void**) &dv, vocab.size() * 4) != cudaSuccess ||
+            cudaMalloc((void**) &dhead_, (size_t) (total_rows * row_bytes)) != cudaSuccess) {
             if (dv) cudaFree(dv);
             err = "dflash2: the draft vocabulary's head rows do not fit";
             return false;
         }
         cudaMemcpy(dv, vocab.data(), vocab.size() * 4, cudaMemcpyHostToDevice);
         kernels::gather_rows((const uint8_t*) hw, row_bytes, dv, (int64_t) vocab.size(), dhead_, nullptr);
+        if (ctx_rows > 0)
+            cudaMemset(dhead_ + (size_t) ((int64_t) vocab.size() * row_bytes), 0, (size_t) (ctx_rows * row_bytes));
         cudaDeviceSynchronize();
         cudaFree(dv);
-        vram_ += (uint64_t) ((int64_t) vocab.size() * row_bytes);
+        vram_ += (uint64_t) (total_rows * row_bytes);
+        if (ctx_rows > 0) {
+            full_head_w_ = hw;
+            head_row_bytes_ = row_bytes;
+            ctx_base_ = (int64_t) vocab.size();
+            ctx_cap_ = ctx_rows;
+            ctx_used_ = 0;
+            in_vocab_.assign((size_t) vocab_, 0);
+            for (int32_t id : vocab) in_vocab_[(size_t) id] = 1;
+            if (cudaHostAlloc((void**) &h_ctx_ids_, (size_t) ctx_cap_ * 4, cudaHostAllocDefault) != cudaSuccess) {
+                (void) cudaGetLastError();
+                h_ctx_ids_ = nullptr;
+            }
+        }
         hw = dhead_;
-        head_rows = (int64_t) vocab.size();
+        head_rows = total_rows;
     }
     if (!bind_raw(embed, hw, head->type(), head_rows, vocab, err)) return false;
-    std::fprintf(stderr, "strata dflash2: %lld-token draft head (%.1f MiB%s), drafter %.0f MiB of VRAM (%s weights)\n", (long long) n_dvocab_,
-                 (double) (n_dvocab_ * row_bytes) / 1048576.0, dhead_shared_ ? ", the MTP drafter's copy, no second one" : "", (double) vram_ / 1048576.0, q4_ ? "Q4_0" : "Q8_0");
+    if (ctx_cap_ > 0) {
+        std::fprintf(stderr, "strata dflash2: %lld-token draft head (%lld listed + %lld context rows, %.1f MiB), drafter %.0f MiB of VRAM (%s weights)\n",
+                     (long long) n_dvocab_, (long long) ctx_base_, (long long) ctx_cap_,
+                     (double) (n_dvocab_ * row_bytes) / 1048576.0, (double) vram_ / 1048576.0, q4_ ? "Q4_0" : "Q8_0");
+    } else {
+        std::fprintf(stderr, "strata dflash2: %lld-token draft head (%.1f MiB%s), drafter %.0f MiB of VRAM (%s weights)\n", (long long) n_dvocab_,
+                     (double) (n_dvocab_ * row_bytes) / 1048576.0, dhead_shared_ ? ", the MTP drafter's copy, no second one" : "", (double) vram_ / 1048576.0, q4_ ? "Q4_0" : "Q8_0");
+    }
     // the pack's selector codebooks as Q4_0 rows (tools/dflash2_pack.py --q4_0-selector; strata_control/drafting.py reads this text from the program to know it can use that pack)
     if (find("candidate_selector.predecessor_codebook").dtype == "q4_0")
         std::fprintf(stderr, "strata dflash2: selector codebooks: Q4_0 rows (about 174 MiB less than bf16)\n");
@@ -1028,8 +1059,59 @@ void Dflash2Drafter::init_ring_log() {
     }
 }
 
+void Dflash2Drafter::ctx_reset() {
+    if (ctx_cap_ <= 0) return;
+    if (ctx_used_ > 0 || !ctx_vocab_pend_.empty()) {
+        for (uint8_t& v : in_vocab_)
+            if (v == 2) v = 0;
+        ctx_used_ = 0;
+        ctx_vocab_pend_.clear();
+        ctx_needs_clear_ = true;
+    }
+}
+
+void Dflash2Drafter::ctx_note(int32_t tok) {
+    if (ctx_cap_ <= 0 || tok < 0 || tok >= vocab_) return;
+    if (in_vocab_[(size_t) tok] != 0) return;
+    if (ctx_used_ + (int64_t) ctx_vocab_pend_.size() >= ctx_cap_) return;
+    in_vocab_[(size_t) tok] = 2;
+    ctx_vocab_pend_.push_back(tok);
+}
+
+void Dflash2Drafter::ctx_update_request(const int32_t* ids, int64_t n, int64_t resume) {
+    if (ctx_cap_ <= 0 || ids == nullptr || n <= 0) return;
+    if (resume == 0) ctx_reset();
+    // Prioritize the most recent out-of-list tokens in the active conversation/codebase.
+    for (int64_t i = n; i-- > 0 && ctx_used_ + (int64_t) ctx_vocab_pend_.size() < ctx_cap_;) {
+        ctx_note(ids[i]);
+    }
+}
+
+void Dflash2Drafter::ctx_flush(cudaStream_t cs) {
+    if (ctx_cap_ <= 0 || full_head_w_ == nullptr || dhead_ == nullptr || dvocab_ == nullptr) return;
+    if (ctx_needs_clear_) {
+        cudaMemsetAsync(dvocab_ + ctx_base_, 0xff, (size_t) ctx_cap_ * 4, cs);
+        ctx_needs_clear_ = false;
+    }
+    if (ctx_vocab_pend_.empty()) return;
+    const int64_t m = std::min<int64_t>((int64_t) ctx_vocab_pend_.size(), ctx_cap_ - ctx_used_);
+    if (m <= 0) { ctx_vocab_pend_.clear(); return; }
+    const int64_t at = ctx_base_ + ctx_used_;
+    if (h_ctx_ids_ != nullptr) {
+        std::memcpy(h_ctx_ids_, ctx_vocab_pend_.data(), (size_t) m * 4);
+        cudaMemcpyAsync(dvocab_ + at, h_ctx_ids_, (size_t) m * 4, cudaMemcpyHostToDevice, cs);
+    } else {
+        cudaMemcpyAsync(dvocab_ + at, ctx_vocab_pend_.data(), (size_t) m * 4, cudaMemcpyHostToDevice, cs);
+    }
+    kernels::gather_rows((const uint8_t*) full_head_w_, head_row_bytes_, dvocab_ + at, m,
+                         dhead_ + (size_t) (at * head_row_bytes_), cs);
+    ctx_used_ += m;
+    ctx_vocab_pend_.clear();
+}
+
 void Dflash2Drafter::reset() {
     clear_deferred();
+    ctx_reset();
     have_ctx_ = 0;
     cur_ = Lineage{};
     stash_.clear();
@@ -1186,6 +1268,7 @@ bool Dflash2Drafter::rebuild(int64_t lo, int64_t hi, int64_t* rebuilt, int64_t* 
 
 bool Dflash2Drafter::begin_request(const int32_t* ids, int64_t n, int64_t resume, bool* cold) {
     resume = std::max<int64_t>(0, std::min(resume, n));
+    ctx_update_request(ids, n, resume);
     if (cold) *cold = false;
     ++ring_stats.requests;
     last_rebuilt = last_missing = 0;
@@ -1268,6 +1351,9 @@ bool Dflash2Drafter::begin_request(const int32_t* ids, int64_t n, int64_t resume
 }
 
 void Dflash2Drafter::note_rows(const int32_t* toks, int64_t n, int64_t pos0) {
+    if (toks != nullptr && n > 0) {
+        for (int64_t i = 0; i < n; ++i) ctx_note(toks[i]);
+    }
     if (pos0 < 0) return;
     if ((int64_t) cur_.hist.size() > pos0) { cur_.hist.resize((size_t) pos0); if (log_on_) cur_.truncate(pos0, N_); }
     if ((int64_t) cur_.hist.size() < pos0) return;   // a gap: the history stops being a prefix, so it stays where it is (the next begin_request starts over)
@@ -1432,6 +1518,8 @@ bool Dflash2Drafter::draft_launch(const float* taps, int n_new, int64_t pos0, in
     for (int i = 1; i < 8; ++i) h_meta_[24 + i] = mask_token_;
     for (int i = 0; i < kDrafts; ++i) { ((volatile int32_t*) h_out_)[i] = -1; }
     std::atomic_thread_fence(std::memory_order_seq_cst);
+    ctx_note(anchor);
+    ctx_flush(cs_);
     if (!wide) log_stage(pos0, n_new);
     if (timing_) cudaEventRecord(ev_a_, cs_);
     if (prof_) {   // the same round without its graph, an event after every stage

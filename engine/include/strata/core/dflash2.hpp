@@ -220,6 +220,20 @@ private:
     SharedHead shared_;             ///< offered by the MTP drafter (DF-05)
     bool dhead_shared_ = false;     ///< dhead_ / dvocab_ are the MTP drafter's, not freed here
     bool bound_ = false;
+    // Dynamic prompt-context rows appended at the tail of the static draft head (STRATA_DF2_CTX_ROWS, default 1024).
+    const void* full_head_w_ = nullptr;
+    int64_t head_row_bytes_ = 0;
+    int64_t ctx_base_ = 0;
+    int64_t ctx_cap_ = 0;
+    int64_t ctx_used_ = 0;
+    bool ctx_needs_clear_ = false;
+    std::vector<uint8_t> in_vocab_;
+    std::vector<int32_t> ctx_vocab_pend_;
+    int32_t* h_ctx_ids_ = nullptr;
+    void ctx_reset();
+    void ctx_note(int32_t tok);
+    void ctx_update_request(const int32_t* ids, int64_t n, int64_t resume);
+    void ctx_flush(cudaStream_t cs);
 
     // device buffers
     int32_t* d_meta_ = nullptr;     ///< [0..7] context positions, [8..15] block positions, [16] anchor token, [17] anchor position, [24..31] block tokens
