@@ -2196,6 +2196,22 @@ static void collect() {
         std::memset(&ctx, 0, sizeof ctx);
         ctx.ContextFlags = CONTEXT_FULL;
         if (GetThreadContext(th, &ctx)) {
+#if defined(_M_ARM64)
+            for (int k = 0; k < kMaxFrames && ctx.Pc != 0; ++k) {
+                s.pc[s.n++] = ctx.Pc;
+                ULONG_PTR base = 0;
+                PRUNTIME_FUNCTION fe = RtlLookupFunctionEntry((ULONG_PTR) ctx.Pc, &base, nullptr);
+                if (fe == nullptr) {                       // a leaf: the return address is in the link register
+                    if (ctx.Lr == 0 || ctx.Lr == ctx.Pc) break;
+                    ctx.Pc = ctx.Lr;
+                    ctx.Lr = 0;
+                } else {
+                    PVOID hd = nullptr;
+                    ULONG_PTR est = 0;
+                    RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, (ULONG_PTR) ctx.Pc, fe, &ctx, &hd, &est, nullptr);
+                }
+            }
+#else
             for (int k = 0; k < kMaxFrames && ctx.Rip != 0; ++k) {
                 s.pc[s.n++] = ctx.Rip;
                 DWORD64 base = 0;
@@ -2210,6 +2226,7 @@ static void collect() {
                     RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, ctx.Rip, fe, &ctx, &hd, &est, nullptr);
                 }
             }
+#endif
             ++g_nstacks;
         }
         ResumeThread(th);
