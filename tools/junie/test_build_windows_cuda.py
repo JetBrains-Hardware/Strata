@@ -1505,10 +1505,15 @@ class TestWindowsArm64Support(unittest.TestCase):
             # Upstream CPython arm64 archive includes x64-only vcruntime140_1.dll
             _write_minimal_pe(py_dir / "vcruntime140_1.dll", ["KERNEL32.dll"], machine=0x8664)
             _write_minimal_pe(py_dir / "Lib" / "site-packages" / "pip" / "_vendor" / "distlib" / "t64.exe", ["KERNEL32.dll"], machine=0x8664)
+            # Cross-target `pip install --target` writes host-arch console script wrappers into site-packages/bin/
+            _write_minimal_pe(py_dir / "Lib" / "site-packages" / "bin" / "f2py.exe", ["KERNEL32.dll"], machine=0x8664)
+            _write_minimal_pe(py_dir / "Lib" / "site-packages" / "bin" / "numpy-config.exe", ["KERNEL32.dll"], machine=0x8664)
 
             pruned = bwc.prune_bundled_python(py_dir, target_arch="arm64")
             self.assertIn("vcruntime140_1.dll", pruned)
+            self.assertIn("Lib/site-packages/bin", pruned)
             self.assertFalse((py_dir / "vcruntime140_1.dll").exists())
+            self.assertFalse((py_dir / "Lib" / "site-packages" / "bin").exists())
             self.assertTrue(bwc.is_pe_arch(py_dir / "python.exe", "arm64"))
             self.assertFalse(bwc.is_pe_arch(py_dir / "python.exe", "x64"))
 
