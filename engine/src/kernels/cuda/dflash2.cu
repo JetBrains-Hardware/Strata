@@ -2014,6 +2014,28 @@ bool df2_dev_is_sm120(int dev) {
         return strata::is_sm120(maj, mnr) && strata::nv8211_device(d);   // a #8211 part: opt-in, strata/core/nv8211.hpp
     });
 }
+
+bool df2_dev_is_sm120_hw(int dev) {
+    static strata::core::PerDeviceFlag<> sm120_hw;
+    return sm120_hw.get(dev, [](int d) {
+        int maj = 0, mnr = 0;
+        if (cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, d) != cudaSuccess ||
+            cudaDeviceGetAttribute(&mnr, cudaDevAttrComputeCapabilityMinor, d) != cudaSuccess) {
+            (void) cudaGetLastError();
+            return false;
+        }
+        return strata::is_sm120(maj, mnr);
+    });
+}
+
+bool df2_sm120_gemm_opt_on() {
+    static const bool on = [] {
+        const char* e = std::getenv("STRATA_DF2_SM120_GEMM");
+        if (e != nullptr && e[0] != '\0') return std::atoi(e) != 0;
+        return !strata::qwen_defaults_026();
+    }();
+    return on;
+}
 #endif
 
 }  // namespace
@@ -2185,10 +2207,13 @@ static int df2_q4_auto(int rows) {
     if (rdna34) return rows <= 640 ? 31 : 26;
 #elif !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
     int dev = 0;
-    if (df2_current_dev(dev) && df2_dev_is_sm120(dev)) {
-        // Measured RTX 5090 (sm_120) bitwise winners across all 16 Qwen4 & Flash-Next shapes:
-        // <=3072: v31 (1w x 1r), <=6144: v40, >6144: v45 (1w x 8r).
-        return rows <= 3072 ? 31 : rows <= 6144 ? 40 : 45;
+    if (df2_current_dev(dev)) {
+        if (df2_sm120_gemm_opt_on() && df2_dev_is_sm120_hw(dev)) {
+            return rows <= 3072 ? 31 : rows <= 6144 ? 40 : 41;
+        }
+        if (df2_dev_is_sm120(dev)) {
+            return rows <= 3072 ? 31 : rows <= 6144 ? 40 : 45;
+        }
     }
 #endif
     (void) rows;
@@ -2205,10 +2230,13 @@ static int df2_q4_auto(int rows) {
 static int df2_q8_auto(int rows) {
 #if !defined(STRATA_USE_HIP) && !defined(__HIPCC__)
     int dev = 0;
-    if (df2_current_dev(dev) && df2_dev_is_sm120(dev)) {
-        // Measured RTX 5090 (sm_120) bitwise winners across all 16 Qwen4 & Flash-Next shapes:
-        // <=3072: v24 (1w x 1r u2, 0 spill), >3072: v26 (1w x 1r u8, 0 spill; eliminates 12288-row cliff).
-        return rows <= 3072 ? 24 : 26;
+    if (df2_current_dev(dev)) {
+        if (df2_sm120_gemm_opt_on() && df2_dev_is_sm120_hw(dev)) {
+            return rows <= 3072 ? 24 : 15;
+        }
+        if (df2_dev_is_sm120(dev)) {
+            return rows <= 3072 ? 24 : 26;
+        }
     }
 #endif
     return rows <= 1024  ? 20
