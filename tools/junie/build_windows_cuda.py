@@ -608,6 +608,14 @@ def ccache_cmake_args(ccache_exe: str | None) -> list[str]:
     ]
 
 
+def _is_windows_host() -> bool:
+    return os.name == "nt"
+
+
+def _cmake_path(path: Path) -> str:
+    return path.as_posix().replace("\\", "/")
+
+
 def _windows_cuda_flags(target_arch: str) -> str:
     arch = parse_target_arch(target_arch)
     if arch == "arm64":
@@ -618,7 +626,7 @@ def _windows_cuda_flags(target_arch: str) -> str:
 def _windows_toolchain_args(repo: Path, target_arch: str) -> list[str]:
     arch = parse_target_arch(target_arch)
     if arch == "arm64":
-        toolchain = (repo / WIN_ARM64_TOOLCHAIN_REL).as_posix()
+        toolchain = _cmake_path(repo / WIN_ARM64_TOOLCHAIN_REL)
         return [f"-DCMAKE_TOOLCHAIN_FILE={toolchain}"]
     return []
 
@@ -634,8 +642,8 @@ def strata_configure_cmd(
     ccache_exe: str | None = None,
 ) -> list[str]:
     """Build the CMake configure command for `strata.exe` (Qwen4-35B-A3B `q4_lite` geometry)."""
-    cu = cuda.root.as_posix()
-    nvcc = cuda.nvcc.as_posix()
+    cu = _cmake_path(cuda.root)
+    nvcc = _cmake_path(cuda.nvcc)
     # When ccache is enabled, turn on STRATA_KEEP_SYMBOLS so engine/cmake/strata_symbols.cmake
     # emits MSVC /Z7 instead of /Zi (engine/CMakeLists.txt), allowing ccache to cache host C++ TUs.
     ccache_extra = ["-DSTRATA_KEEP_SYMBOLS=ON"] if ccache_exe else []
@@ -674,8 +682,8 @@ def inkling_configure_cmd(
     ccache_exe: str | None = None,
 ) -> list[str]:
     """Build the CMake configure command for `strata-inkling.exe` (standalone `engine/src/inkling2/`)."""
-    cu = cuda.root.as_posix()
-    nvcc = cuda.nvcc.as_posix()
+    cu = _cmake_path(cuda.root)
+    nvcc = _cmake_path(cuda.nvcc)
     return [
         cmake,
         "-G", "Ninja",
@@ -705,8 +713,8 @@ def vision_configure_cmd(
     ccache_exe: str | None = None,
 ) -> list[str]:
     """Build the CMake configure command for `strata-vision.exe` (`terminal/tools/vision/`)."""
-    cu = cuda.root.as_posix()
-    nvcc = cuda.nvcc.as_posix()
+    cu = _cmake_path(cuda.root)
+    nvcc = _cmake_path(cuda.nvcc)
     return [
         cmake,
         "-G", "Ninja",
@@ -2007,7 +2015,7 @@ def run_build(
         if args.use_ccache:
             ccache_exe = which_fn("ccache", path=env.get("PATH")) or "ccache"
     else:
-        if os.name != "nt":
+        if not _is_windows_host():
             raise BuildError(f"build_windows_cuda.py builds Windows {target_arch} CUDA binaries and must run on Windows (use --dry-run elsewhere).")
         cuda = find_cuda(cuda_version, environ=environ, runner=runner)
         env = discover_msvc_env(target_arch=target_arch, environ=environ, runner=runner, which_fn=which_fn)

@@ -1026,7 +1026,7 @@ class TestEndToEndMockedPackaging(unittest.TestCase):
         ]
         patched_pin = {**bwc.BUNDLED_PYTHON_PIN, "sha256": fake_py_sha}
         with (
-            mock.patch.object(os, "name", "nt"),
+            mock.patch.object(bwc, "_is_windows_host", return_value=True),
             mock.patch.object(bwc, "BUNDLED_PYTHON_PIN", patched_pin),
             redirect_stdout(io.StringIO()),
         ):
@@ -1561,7 +1561,7 @@ class TestWindowsArm64Support(unittest.TestCase):
                 "arm64": {**bwc.BUNDLED_PYTHON_PINS["arm64"], "sha256": fake_py_sha},
             }
             with (
-                mock.patch.object(os, "name", "nt"),
+                mock.patch.object(bwc, "_is_windows_host", return_value=True),
                 mock.patch.object(bwc, "BUNDLED_PYTHON_PINS", patched_pins),
                 redirect_stdout(io.StringIO()),
             ):
