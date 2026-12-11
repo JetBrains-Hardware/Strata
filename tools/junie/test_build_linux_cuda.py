@@ -318,6 +318,12 @@ class TestLinuxPythonExtractionAndPruning(unittest.TestCase):
                 machine=62,
                 runpath=None,
             )
+            _write_minimal_elf(
+                py_dir / "lib" / "python3.12" / "site-packages" / "PIL" / "_imaging.cpython-312-x86_64-linux-gnu.so",
+                ["libc.so.6", "libz.so.1"],
+                machine=62,
+                runpath=None,
+            )
             # Non-runtime bloat that must be pruned
             (py_dir / "include").mkdir(parents=True)
             (py_dir / "include" / "Python.h").write_text("", encoding="utf-8")

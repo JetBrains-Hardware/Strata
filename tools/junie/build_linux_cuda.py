@@ -73,8 +73,9 @@ PYTHON_LOCK_REL_BY_ARCH: dict[str, str] = {
     "arm64": "tools/packaging/locks/runtime-linux-aarch64-cp312.txt",
 }
 
-# Optional Linux stdlib module (`_crypt`) dependency not listed in `binary_deps.LINUX_OS`.
-PYTHON_EXTRA_LINUX_OS: frozenset[str] = frozenset({"libcrypt.so.1", "libcrypt.so.2"})
+# Linux OS/manylinux ABI libraries allowed inside bundled `python/` (CPython stdlib `_crypt`
+# and PEP 600 / auditwheel manylinux wheels such as Pillow's `libz.so.1`), not listed in `binary_deps.LINUX_OS`.
+PYTHON_EXTRA_LINUX_OS: frozenset[str] = frozenset({"libcrypt.so.1", "libcrypt.so.2", "libz.so.1"})
 
 # CUDA toolkit shared library patterns: never copied into the Strata archive (the 3 runtime .so files live in cudart).
 CUDA_SO_PATTERNS: tuple[str, ...] = (
