@@ -1389,6 +1389,17 @@ def stage_server_tree(repo: Path, server_stage: Path) -> list[str]:
         shutil.copy2(src_file, tools_dst / mod)
         staged.append(f"tools/{mod}")
 
+    # Bundle DFlash2/MTP draft vocabulary subsets (e.g. draft_vocab_en.bin) so
+    # `--draft-vocab en` works out of the box in packaged runtime ZIPs.
+    data_src = repo / "terminal" / "data"
+    vocab_files = sorted(data_src.glob("draft_vocab*.bin")) if data_src.is_dir() else []
+    if vocab_files:
+        data_dst = server_stage / "data"
+        data_dst.mkdir(parents=True, exist_ok=True)
+        for src_file in vocab_files:
+            shutil.copy2(src_file, data_dst / src_file.name)
+            staged.append(f"data/{src_file.name}")
+
     return staged
 
 

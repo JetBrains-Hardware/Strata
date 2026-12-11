@@ -352,6 +352,8 @@ class TestServerStagingAndImports(unittest.TestCase):
             self.assertIn("tools/inkling_tokenizer.py", files)
             self.assertIn("tools/hy4_tokenizer.py", files)
             self.assertIn("tools/ling32_tokenizer.py", files)
+            self.assertIn("data/draft_vocab_en.bin", files)
+            self.assertIn("data/draft_vocab.bin", files)
 
             # Verify excluded files/dirs are completely absent
             all_paths = list(staged_server.rglob("*"))
