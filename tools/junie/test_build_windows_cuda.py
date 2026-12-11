@@ -395,10 +395,11 @@ class TestServerStagingAndImports(unittest.TestCase):
                 "    sys.modules['regex'] = r\n"
                 "if importlib.util.find_spec('numpy') is None:\n"
                 "    sys.modules['numpy'] = types.ModuleType('numpy')\n"
-                "import strata_server, serve.server, strata_tokenizer, gguf_reader, inkling_tokenizer, hy4_tokenizer, ling32_tokenizer, dflash2_pack\n"
+                "import strata_server, prepare_qwen4_gguf, package_qwen4_hf, package_dflash2_hf, serve.server, strata_tokenizer, gguf_reader, inkling_tokenizer, hy4_tokenizer, ling32_tokenizer, dflash2_pack, qwen4_split_gguf, iq_pack\n"
                 "from tools.gguf_reader import GGUFFile\n"
                 "from tools import inkling_tokenizer as pkg_ink_tok\n"
-                "mods = [strata_server, serve.server, strata_tokenizer, gguf_reader, inkling_tokenizer, hy4_tokenizer, ling32_tokenizer, dflash2_pack, pkg_ink_tok]\n"
+                "mods = [strata_server, prepare_qwen4_gguf, package_qwen4_hf, package_dflash2_hf, serve.server, strata_tokenizer, gguf_reader, inkling_tokenizer, hy4_tokenizer, ling32_tokenizer, dflash2_pack, qwen4_split_gguf, iq_pack, pkg_ink_tok]\n"
+                "assert (srv / 'tools' / 'qwen4_neutral_profile.py').is_file()\n"
                 "for m in mods:\n"
                 "    p = pathlib.Path(m.__file__).resolve()\n"
                 "    assert p.is_relative_to(srv), f'{m.__name__} imported from {p}, expected under {srv}'\n"
@@ -681,12 +682,12 @@ class TestBundledPythonHelpers(unittest.TestCase):
         self.assertEqual(names, list(bwc.SERVER_PYTHON_PACKAGES))
 
         # Every selected package block carries a 64-hex SHA-256 hash
-        self.assertEqual(len(specs), 6)
-        self.assertGreaterEqual(filtered.count("--hash=sha256:"), 6)
+        self.assertEqual(len(specs), len(bwc.SERVER_PYTHON_PACKAGES))
+        self.assertGreaterEqual(filtered.count("--hash=sha256:"), len(bwc.SERVER_PYTHON_PACKAGES))
 
         # Non-server TUI/CLI packages must be excluded
         low = filtered.lower()
-        for excluded in ("textual==", "rich==", "numpy==", "requests==", "tqdm==", "pyyaml==", "colorama=="):
+        for excluded in ("textual==", "rich==", "requests==", "tqdm==", "pyyaml==", "colorama=="):
             self.assertNotIn(excluded, low)
 
         # Missing required package raises BuildError clearly
@@ -1098,12 +1099,18 @@ class TestEndToEndMockedPackaging(unittest.TestCase):
             for mod in (
                 "serve.server",
                 "jinja2",
+                "numpy",
                 "regex",
                 "PIL",
                 "from PIL import Image",
                 "psutil",
                 "zstandard",
                 "strata_tokenizer",
+                "prepare_qwen4_gguf",
+                "package_dflash2_hf",
+                "qwen4_split_gguf",
+                "iq_pack",
+                "dflash2_pack",
                 "ssl",
                 "sqlite3",
                 "ctypes",
@@ -1126,6 +1133,14 @@ class TestEndToEndMockedPackaging(unittest.TestCase):
                 self.assertIn("strata.exe", names)
                 self.assertIn("strata-inkling.exe", names)
                 self.assertIn("strata-vision.exe", names)
+                self.assertIn("run-strata.ps1", names)
+                self.assertIn("server/prepare_qwen4_gguf.py", names)
+                self.assertIn("server/package_qwen4_hf.py", names)
+                self.assertIn("server/package_dflash2_hf.py", names)
+                self.assertIn("server/tools/qwen4_split_gguf.py", names)
+                self.assertIn("server/tools/iq_pack.py", names)
+                self.assertIn("server/tools/qwen4_neutral_profile.py", names)
+                self.assertIn("server/tools/dflash2_pack.py", names)
                 self.assertIn("build-info.json", names)
                 self.assertIn("LICENSE", names)
                 for notice in (

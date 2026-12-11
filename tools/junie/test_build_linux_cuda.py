@@ -520,7 +520,14 @@ class TestLinuxEndToEndMockedPackaging(unittest.TestCase):
                         self.assertIn(notice, names)
                     self.assertNotIn("licenses/QWEN4-35B-A3B-APACHE-2.0.txt", names)
                     self.assertNotIn("licenses/INKLING-2-MINI-DFLASH2-APACHE-2.0.txt", names)
-                    for bin_name in ("strata", "strata-inkling", "strata-vision", "python/bin/python3"):
+                    self.assertIn("run-strata.sh", names)
+                    self.assertIn("server/prepare_qwen4_gguf.py", names)
+                    self.assertIn("server/package_qwen4_hf.py", names)
+                    self.assertIn("server/package_dflash2_hf.py", names)
+                    self.assertIn("server/tools/qwen4_split_gguf.py", names)
+                    self.assertIn("server/tools/iq_pack.py", names)
+                    self.assertIn("server/tools/dflash2_pack.py", names)
+                    for bin_name in ("strata", "strata-inkling", "strata-vision", "run-strata.sh", "python/bin/python3"):
                         self.assertTrue(tf.getmember(bin_name).mode & 0o111, f"{bin_name} not executable")
                     info = json.loads(tf.extractfile("build-info.json").read().decode("utf-8"))
                     self.assertEqual(info["platform"], f"linux-{arch}")

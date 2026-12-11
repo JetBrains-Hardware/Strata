@@ -959,10 +959,14 @@ def run_smoke_test_linux(
             "sys.path.insert(0, str(srv / 'tools'))\n"
             "sys.path.insert(0, str(srv))\n"
             "import ssl, sqlite3, ctypes, multiprocessing\n"
-            "import jinja2, regex, PIL, psutil, zstandard, strata_tokenizer, serve.server\n"
+            "import jinja2, numpy, regex, PIL, psutil, zstandard, strata_tokenizer, serve.server\n"
+            "import prepare_qwen4_gguf, package_qwen4_hf, package_dflash2_hf\n"
+            "import qwen4_split_gguf, iq_pack, dflash2_pack\n"
+            "assert (srv / 'tools' / 'qwen4_neutral_profile.py').is_file()\n"
             "from PIL import Image\n"
             "print('bundled imports ok:', "
             "f'jinja2={jinja2.__version__}', "
+            "f'numpy={numpy.__version__}', "
             "f'regex={regex.__version__}', "
             "f'PIL={PIL.__version__}', "
             "f'psutil={psutil.__version__}', "
@@ -1398,6 +1402,7 @@ def run_build(
             bundled_python_ver = BUNDLED_PYTHON_VERSION
 
         bwc.stage_server_tree(repo, strata_stage / "server")
+        bwc.stage_launcher_script(repo, strata_stage, "run-strata.sh")
         bwc.stage_engine_notices(repo, strata_stage, include_vc_notice=False)
         audit_combined_elf(
             strata_stage,
@@ -1435,7 +1440,11 @@ def run_build(
             )
             print(f"[smoke-test] {smoke_output}", flush=True)
 
-        strata_artifact = write_tar_gz_atomic(strata_stage, strata_tar, executable_paths=staged_binaries)
+        strata_artifact = write_tar_gz_atomic(
+            strata_stage,
+            strata_tar,
+            executable_paths=[*staged_binaries, "run-strata.sh"],
+        )
         arch_probs = elf_check.archive_problems(strata_artifact.path, entrypoint="strata")
         if arch_probs:
             raise BuildError("Archive permission audit failed:\n  " + "\n  ".join(arch_probs))

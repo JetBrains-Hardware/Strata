@@ -95,6 +95,7 @@ PYTHON_LOCK_REL_BY_ARCH: dict[str, str] = {
 SERVER_PYTHON_PACKAGES: tuple[str, ...] = (
     "jinja2",
     "markupsafe",
+    "numpy",
     "regex",
     "pillow",
     "psutil",
@@ -115,14 +116,34 @@ ENGINE_NOTICE_FILES: tuple[str, ...] = (
 )
 VC_RUNTIME_NOTICE_REL: str = "tools/packaging/notices/microsoft-vc-runtime.txt"
 
-# Curated `terminal/tools/` helper modules imported by `strata_server.py`, `serve/`, and `strata_control/`.
+# Junie launcher + preparation scripts staged into `<runtime>/server/`.
+SERVER_JUNIE_SCRIPTS: tuple[str, ...] = (
+    "strata_server.py",
+    "prepare_qwen4_gguf.py",
+    "package_qwen4_hf.py",
+    "package_dflash2_hf.py",
+)
+
+# Curated `terminal/tools/` helper modules imported by `strata_server.py`, `serve/`,
+# `strata_control/`, `prepare_qwen4_gguf.py`, and `package_dflash2_hf.py`.
 SERVER_TOOLS_FILES: tuple[str, ...] = (
-    "strata_tokenizer.py",
-    "gguf_reader.py",
-    "inkling_tokenizer.py",
-    "hy4_tokenizer.py",
-    "ling32_tokenizer.py",
+    "_paths.py",
     "dflash2_pack.py",
+    "exit_with_parent.py",
+    "gguf_reader.py",
+    "hy4_tokenizer.py",
+    "inkling_tokenizer.py",
+    "iq_pack.py",
+    "ling32_tokenizer.py",
+    "mtp_pack.py",
+    "qwen4_mtp_rt.py",
+    "qwen4_neutral_profile.py",
+    "qwen4_split_gguf.py",
+    "strata_gguf.py",
+    "strata_gguf_core.py",
+    "strata_quant_tables.py",
+    "strata_quants.py",
+    "strata_tokenizer.py",
 )
 
 SERVER_EXCLUDED_DIRS: frozenset[str] = frozenset({"__pycache__", "fixtures", "web"})
@@ -1634,16 +1655,26 @@ def stage_engine_notices(
     return staged
 
 
+def stage_launcher_script(repo: Path, strata_stage: Path, filename: str) -> str:
+    """Copy a top-level runtime launcher script (`run-strata.ps1` / `run-strata.sh`) into `<strata_stage>/`."""
+    src = repo / "tools" / "junie" / filename
+    if not src.is_file():
+        raise BuildError(f"Missing runtime launcher script: {src}")
+    shutil.copy2(src, strata_stage / filename)
+    return filename
+
+
 def stage_server_tree(repo: Path, server_stage: Path) -> list[str]:
-    """Stage `server/` (`strata_server.py`, `serve/`, `strata_control/`, and curated `tools/`)."""
+    """Stage `server/` (`strata_server.py`, prepare/package scripts, `serve/`, `strata_control/`, and curated `tools/`)."""
     server_stage.mkdir(parents=True, exist_ok=True)
     staged: list[str] = []
 
-    launcher_src = repo / "tools" / "junie" / "strata_server.py"
-    if not launcher_src.is_file():
-        raise BuildError(f"Missing server launcher: {launcher_src}")
-    shutil.copy2(launcher_src, server_stage / "strata_server.py")
-    staged.append("strata_server.py")
+    for script_name in SERVER_JUNIE_SCRIPTS:
+        script_src = repo / "tools" / "junie" / script_name
+        if not script_src.is_file():
+            raise BuildError(f"Missing server script: {script_src}")
+        shutil.copy2(script_src, server_stage / script_name)
+        staged.append(script_name)
 
     for subdir in ("serve", "strata_control"):
         src = repo / "terminal" / subdir
@@ -1792,10 +1823,14 @@ def run_smoke_test(
             "sys.path.insert(0, str(srv / 'tools'))\n"
             "sys.path.insert(0, str(srv))\n"
             "import ssl, sqlite3, ctypes, multiprocessing\n"
-            "import jinja2, regex, PIL, psutil, zstandard, strata_tokenizer, serve.server\n"
+            "import jinja2, numpy, regex, PIL, psutil, zstandard, strata_tokenizer, serve.server\n"
+            "import prepare_qwen4_gguf, package_qwen4_hf, package_dflash2_hf\n"
+            "import qwen4_split_gguf, iq_pack, dflash2_pack\n"
+            "assert (srv / 'tools' / 'qwen4_neutral_profile.py').is_file()\n"
             "from PIL import Image\n"
             "print('bundled imports ok:', "
             "f'jinja2={jinja2.__version__}', "
+            "f'numpy={numpy.__version__}', "
             "f'regex={regex.__version__}', "
             "f'PIL={PIL.__version__}', "
             "f'psutil={psutil.__version__}', "
@@ -2229,6 +2264,7 @@ def run_build(
             bundled_python_ver = BUNDLED_PYTHON_VERSION
 
         stage_server_tree(repo, strata_stage / "server")
+        stage_launcher_script(repo, strata_stage, "run-strata.ps1")
         stage_engine_notices(repo, strata_stage, include_vc_notice=bool(bundled_dlls))
         audit_combined_dlls(strata_stage, cudart_stage, target_arch=target_arch)
 
