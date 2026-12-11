@@ -1682,7 +1682,7 @@ native_kernel(const BatchOf<NT> b, const NativeGeom geo, const Tables tb, const 
                             continue;
                         }
                     }
-                    if constexpr (has_min(WT) || (kKqDownGeo && WT == T_IQ4_XS)) {   // (kKqDownGeo: UD-IQ4_XS's IQ4_XS gate/up feeds a Q4_K down, which has a minimum: the sums are written behind it too)
+                    if constexpr (has_min(WT) || (kKqDownGeo && (WT == T_IQ4_XS || WT == T_IQ3_S))) {   // (kKqDownGeo: UD-IQ4_XS / UD-Q3_K_XL IQ4_XS or IQ3_S gate/up feeds a Q4_K down, which has a minimum: the sums are written behind it too)
                         // (K-quant gate/up, STRATA_PF_FUSED_KQ=1, CUDA) the down formats with a minimum (Q5_1) read the codes' sum
                         // per 32 values from the H block's spare bytes 72-79, as quant_act_nat_kernel writes them for the
                         // activations and HIP's native_w11_kernel for H: the same codes, summed over the warp's 32 features
@@ -4268,6 +4268,11 @@ bool native_supported(int gu_type, int d_type) {
             const DevInfo& d = dev_info();
             return d.ok && d.kq && d.kqd4 && !d.t75 && d.occ_nt <= 0 && !d.ws;
         }
+        if (gu_type == T_IQ3_S && d_type == T_Q4_K) {   // UD-Q3_K_XL: IQ3_S gate/up writes the code sums the Q4_K down's minimum reads (STRATA_PF_FUSED_IQ3S_Q4K=0 disables)
+            static const bool iq3s_q4k_on = [] { const char* v = std::getenv("STRATA_PF_FUSED_IQ3S_Q4K"); return v == nullptr || v[0] != '0'; }();
+            const DevInfo& d = dev_info();
+            return iq3s_q4k_on && d.ok && d.kq && d.kqd4 && !d.t75 && d.occ_nt <= 0 && !d.ws;
+        }
     }
     if (gu_type == T_Q4_K || gu_type == T_Q5_K || d_type == T_Q5_1 || d_type == T_Q8_0) {
         const DevInfo& d = dev_info();
@@ -4490,7 +4495,7 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
 #endif
 #if !defined(__HIPCC__)
     // (d_covered_on says nothing for a K-quant down by itself: behind an i-quant gate/up it has no code sums to read, native_supported only takes it behind Q4_K / Q5_K)
-    const bool kqd_pair = kKqDownGeo && d.kqd && ((g.gu_type == T_Q4_K || g.gu_type == T_Q5_K) && (g.d_type == T_Q5_K || g.d_type == T_Q6_K) || (g.gu_type == T_Q6_K && g.d_type == T_Q6_K && d.q6k) || (g.gu_type == T_IQ4_XS && g.d_type == T_Q4_K && d.kqd4));
+    const bool kqd_pair = kKqDownGeo && d.kqd && ((g.gu_type == T_Q4_K || g.gu_type == T_Q5_K) && (g.d_type == T_Q5_K || g.d_type == T_Q6_K) || (g.gu_type == T_Q6_K && g.d_type == T_Q6_K && d.q6k) || ((g.gu_type == T_IQ4_XS || g.gu_type == T_IQ3_S) && g.d_type == T_Q4_K && d.kqd4));
 #else
     constexpr bool kqd_pair = false;
 #endif
