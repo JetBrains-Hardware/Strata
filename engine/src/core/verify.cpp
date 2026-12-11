@@ -83,6 +83,12 @@ bool nv8211_batch_wide() {
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/megakernel.hpp"
 #include "strata/kernels/vhead_bitplane.hpp"
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+#include "strata/kernels/dense_tc.hpp"
+#include "strata/kernels/gdn_window.hpp"
+#include "strata/kernels/mid_chain.hpp"
+#include "strata/kernels/wait_abort.hpp"
+#endif
 #include "strata/core/dispatch_stats.hpp"
 #include "strata/kernels/native_gr_postops.hpp"
 #include "strata/kernels/native_ple_postops.hpp"
@@ -648,6 +654,9 @@ void diag_active_verifier(std::FILE* f) {
 constexpr int kLiveMax = 16;
 std::atomic<Verifier*> g_live[kLiveMax];
 void release_live_verifiers(std::FILE* f) {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    strata::kernels::wait_abort_release();
+#endif
     for (auto& slot : g_live)
         if (Verifier* v = slot.load()) {
             const Clock::time_point t0 = Clock::now();
@@ -661,6 +670,9 @@ void release_live_verifiers(std::FILE* f) {
 }
 // the same, silent, with one bound for all of them (kfd_quiet.hpp, EXIT: an integrated gfx11's stop on a signal)
 bool release_live_verifiers_within(int ms) {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    strata::kernels::wait_abort_release();
+#endif
     const Clock::time_point t0 = Clock::now();
     bool all = true;
     for (auto& slot : g_live)
@@ -1180,6 +1192,9 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     if (!ok) { err = "verify: mapped staging allocation failed " + strata::core::pin_exhausted_hint(); return false; }
     if (h_mk_stall_ != nullptr) *h_mk_stall_ = 0u;
     if (g_megakernel() && mk_counters_ == nullptr) mk_counters_ = strata::kernels::mk_counters_alloc();
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    if (strata::kernels::mid_chain_enabled()) strata::kernels::mid_chain_init();
+#endif
     // DFlash2 taps: set_taps (the drafter) or STRATA_TAP_FILE (the research dump); off, and nothing is allocated or captured, otherwise
     const char* tap_path = std::getenv("STRATA_TAP_FILE");
     if (tap_path != nullptr && tap_path[0] == '\0') tap_path = nullptr;
@@ -2064,6 +2079,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #endif
     int64_t kv_pf_pending_qsa = -1;
     int64_t kv_pf_idx_pending_qsa = -1;
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    int mid_ord = 0;
+#endif
 
 #ifdef STRATA_WITH_LOOP
     // ---------------------------------------------------------------- pre(sidx, group): up to the ring
@@ -2463,6 +2481,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             il_ready = false;
         };
         auto mm = [&](const WeightRef* w, float* out, int n_in, int n_out) {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+            if (strata::kernels::dense_tc_enabled() && n >= 1 && n <= 8 &&
+                strata::kernels::dense_tc_supported(w->native_type, n_in, n_out, w->native_data)) {
+                strata::kernels::dense_tc(w->native_type, w->native_data, xq_, out, n_in, n_out, n, cs);
+                return;
+            }
+#endif
             if (g_mmvq_il() && strata::kernels::native_mmvq_il_supported(w->native_type, n, n_out)) {
                 if (!il_ready && n >= 2) {   // one column reads the plain q8_1 blocks
                     strata::kernels::native_q8_1_interleave(xq_, xil_, n_in, n, cs);
@@ -2526,6 +2551,90 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                     stamp(l, 2, grp); stamp(l, 3, grp); stamp(l, 4, grp); stamp(l, 5, grp); stamp(l, 6, grp);
                     il_ready = false;
                 } else {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                bool gdn_fast_done = false;
+                {
+#ifdef STRATA_WITH_LOOP
+                    const bool gdn_no_lora = !has_gdn_l && !has_ab_l;
+#else
+                    const bool gdn_no_lora = true;
+#endif
+                    if (gdn_no_lora && G == 1 && tb == 0 && !batch_rec_ && !tree_rec_ && kv_pf_pending_qsa < 0 &&
+                        n >= 1 && n <= strata::kernels::kMidChainMaxT && strata::kernels::mid_chain_enabled()) {
+                        strata::kernels::MidChainArgs ma;
+                        ma.T = n;
+                        ma.xq = xq_;
+                        ma.wq = wqkv->native_data;
+                        ma.wz = wg->native_data;
+                        ma.wo = wout->native_data;
+                        ma.type_q = wqkv->native_type;
+                        ma.type_z = wg->native_type;
+                        ma.type_o = wout->native_type;
+                        ma.rec.state = state;
+                        ma.rec.qkv = qkv;
+                        ma.rec.conv_w = (const float*) wc->data;
+                        ma.rec.x = xm;
+                        ma.rec.w_alpha = (const uint16_t*) wa->data;
+                        ma.rec.w_beta = (const uint16_t*) wb->data;
+                        ma.rec.dt = (const float*) wdt->data;
+                        ma.rec.ssm_a = (const float*) wsa->data;
+                        ma.rec.z = z_;
+                        ma.rec.gamma = (const float*) wnm->data;
+                        ma.rec.h = hb;
+                        ma.rec.gate = gate;
+                        ma.rec.beta = beta;
+                        ma.rec.yq = xq_;
+                        ma.rec.C = (int) C;
+                        ma.rec.n_embd = (int) N;
+                        ma.rec.h_k = (int) HK;
+                        ma.rec.h_v = (int) HV;
+                        ma.rec.eps = EPS;
+                        ma.rec.gate_act = strata::kernels::GdnGate::Sigmoid;
+                        ma.bo = bo_;
+                        ma.out = strata::kernels::mid_chain_out_exact(ma.type_o, ma.wo, (int) ZV, (int) N);
+                        ma.in_place = (n == 1 && self_commit);
+                        ma.rec_flags = strata::kernels::mid_chain_rec_flags_enabled();
+                        if (strata::kernels::mid_chain_supported(ma)) {
+                            if (!q8_attn) quant_in(xm, (int) N);
+                            ss.flush_gdn_deferred_layer(gi, cs);
+                            ma.ord = mid_ord++;
+                            strata::kernels::mid_chain(ma, cs);
+                            stamp(l, 2, grp); stamp(l, 3, grp); stamp(l, 4, grp); stamp(l, 5, grp); stamp(l, 6, grp);
+                            il_ready = false;
+                            if (!ma.out) mm(wout, bo_, (int) ZV, (int) N);
+                            gdn_fast_done = true;
+                        }
+                    }
+                    if (!gdn_fast_done && gdn_no_lora && tb == 0 && !batch_rec_ && !tree_rec_ && !self_commit &&
+                        n >= 1 && n <= strata::kernels::kDecMaxT && strata::kernels::dec_gdn_rec_enabled() &&
+                        strata::kernels::dec_gdn_rec_supported((int) N) && strata::kernels::dense_tc_enabled() &&
+                        strata::kernels::dense_tc_pair_supported(wqkv->native_type, wg->native_type, (int) N) &&
+                        ((uintptr_t) wqkv->native_data & 15) == 0 && ((uintptr_t) wg->native_data & 15) == 0 &&
+                        strata::kernels::dense_tc_supported(wqkv->native_type, (int) N, (int) C, wqkv->native_data) &&
+                        strata::kernels::dense_tc_supported(wg->native_type, (int) N, (int) ZV, wg->native_data)) {
+                        if (!q8_attn) quant_in(xm, (int) N);
+                        strata::kernels::dense_tc_pair(wqkv->native_type, wqkv->native_data, qkv, (int) C,
+                                                       wg->native_type, wg->native_data, z_, (int) ZV,
+                                                       xq_, (int) N, n, cs);
+                        stamp(l, 2, grp); stamp(l, 3, grp); stamp(l, 4, grp); stamp(l, 5, grp);
+                        ss.flush_gdn_deferred_layer(gi, cs);
+                        strata::kernels::DecRecArgs ra;
+                        ra.state = state; ra.qkv = qkv; ra.conv_w = (const float*) wc->data; ra.x = xm;
+                        ra.w_alpha = (const uint16_t*) wa->data; ra.w_beta = (const uint16_t*) wb->data;
+                        ra.dt = (const float*) wdt->data; ra.ssm_a = (const float*) wsa->data; ra.z = z_;
+                        ra.gamma = (const float*) wnm->data; ra.h = hb; ra.gate = gate; ra.beta = beta;
+                        ra.yq = xq_; ra.C = (int) C; ra.n_embd = (int) N; ra.h_k = (int) HK; ra.h_v = (int) HV;
+                        ra.eps = EPS; ra.gate_act = strata::kernels::GdnGate::Sigmoid;
+                        ra.early_trigger = pdl_on;
+                        strata::kernels::dec_gdn_rec(ra, n, cs);
+                        stamp(l, 6, grp);
+                        il_ready = false;
+                        mm(wout, bo_, (int) ZV, (int) N);
+                        gdn_fast_done = true;
+                    }
+                }
+                if (!gdn_fast_done) {
+#endif
 #ifdef STRATA_WITH_LOOP
                 if (gdn_sidem) {   // the gates (a few blocks, latency-bound) beside the projections, joined below
 #else
@@ -2783,6 +2892,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 mm(wout, bo_ + tb * N, (int) ZV, (int) N);
 #ifdef STRATA_WITH_LOOP
                 if (has_gdn_l) loop_lora_add(y_ + (size_t) tb * ZV, (int) ZV, bo_ + (size_t) tb * N, (int) N, pass, l, LoopTarget::kGdnOut, n, cs);
+#endif
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                }
 #endif
                 }
             } else {
@@ -3109,10 +3221,21 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 // the attention's queries: the projection (mm on cs, which may read F4's interleaved copy; on a branch
                 // F4's kernel too, its copy written on cs before the fork - bitwise the same), the q/gate
                 // split with norm and RoPE, the rotation
-                const bool q_il = side_proj && g_mmvq_il() &&
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                const bool q_dtc = strata::kernels::dense_tc_enabled() && n >= 1 && n <= 8 &&
+                                   strata::kernels::dense_tc_supported(wq->native_type, (int) N, (int) (NH * 2 * HD),
+                                                                       wq->native_data);
+#else
+                const bool q_dtc = false;
+#endif
+                const bool q_il = !q_dtc && side_proj && g_mmvq_il() &&
                                   strata::kernels::native_mmvq_il_supported(wq->native_type, n, (int) (NH * 2 * HD));
                 auto q_chain = [&](cudaStream_t ns) -> bool {
                     if (ns == cs) mm(wq, qfull_ + tb * NH * 2 * HD, (int) N, (int) (NH * 2 * HD));
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+                    else if (q_dtc) strata::kernels::dense_tc(wq->native_type, wq->native_data, xq_,
+                                                              qfull_ + tb * NH * 2 * HD, (int) N, (int) (NH * 2 * HD), n, ns);
+#endif
                     else if (q_il) strata::kernels::native_mmvq_il(wq->native_type, wq->native_data, xq_, xil_,
                                                                    qfull_ + tb * NH * 2 * HD, (int) N, (int) (NH * 2 * HD), n, ns);
                     else native_mmvq(wq->native_type, wq->native_data, xq_, qfull_ + tb * NH * 2 * HD, (int) N,
@@ -5032,6 +5155,14 @@ bool Verifier::adapt_gate_wait(int32_t layer, std::string& err) {
 }
 
 bool Verifier::handoff_failed(std::string& err) const {
+#if !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL)
+    const unsigned long long wcode = strata::kernels::wait_abort_code();
+    if (wcode != 0ull) {
+        err = "verify: a device wait timed out (" + strata::kernels::wait_abort_text(wcode) +
+              "); the window was not used; restart the engine";
+        return true;
+    }
+#endif
     if (herr_h_ == nullptr || *(const volatile uint32_t*) herr_h_ == 0) return false;
     err = "verify: layer split: the hand-off into layer " + std::to_string(lb_) + " did not arrive within " +
           std::to_string(g_split_wait_ns / 1000000ull) + " ms (STRATA_SPLIT_WAIT_MS); the window was not used. "
