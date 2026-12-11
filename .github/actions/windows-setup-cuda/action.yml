@@ -1,19 +1,19 @@
 name: "Windows - Setup CUDA Toolkit"
-description: "Install CUDA Toolkit 13.5 for Windows x64 from NVIDIA redistributable archives"
+description: "Install CUDA Toolkit 13.5 for Windows x64 or ARM64 from NVIDIA redistributable archives"
 inputs:
   cuda_version:
     description: "CUDA toolkit version (supported: 13.5)"
     required: false
     default: "13.5"
   cuda_arch:
-    description: "CUDA target architecture (supported: x64)"
+    description: "CUDA target architecture (supported: x64, arm64)"
     required: false
     default: "x64"
 
 runs:
   using: "composite"
   steps:
-    - name: Install CUDA Toolkit 13.5 (x64)
+    - name: Install CUDA Toolkit 13.5
       shell: pwsh
       env:
         INPUT_CUDA_VERSION: ${{ inputs.cuda_version }}
@@ -24,12 +24,15 @@ runs:
 
         $cudaVersion = ([string]$env:INPUT_CUDA_VERSION).Trim()
         $cudaArch = ([string]$env:INPUT_CUDA_ARCH).Trim().ToLowerInvariant()
-        if ($cudaVersion -ne '13.5' -or $cudaArch -ne 'x64') {
-          throw "Unsupported CUDA setup request: cuda_version='$cudaVersion', cuda_arch='$cudaArch'. Only cuda_version='13.5' and cuda_arch='x64' are supported."
+        if ($cudaVersion -ne '13.5' -or $cudaArch -notin @('x64', 'arm64')) {
+          throw "Unsupported CUDA setup request: cuda_version='$cudaVersion', cuda_arch='$cudaArch'. Supported: cuda_version='13.5', cuda_arch='x64'|'arm64'."
         }
 
         function Test-Cuda135Install {
-          param([Parameter(Mandatory = $true)][string]$Root)
+          param(
+            [Parameter(Mandatory = $true)][string]$Root,
+            [Parameter(Mandatory = $true)][string]$Arch
+          )
           $nvcc = Join-Path $Root 'bin\nvcc.exe'
           if (-not (Test-Path -LiteralPath $nvcc -PathType Leaf)) {
             return $false
@@ -50,7 +53,16 @@ runs:
               return $false
             }
           }
-          $dllDirs = @((Join-Path $Root 'bin\x64'), (Join-Path $Root 'bin'))
+          if ($Arch -eq 'arm64') {
+            $dllDirs = @((Join-Path $Root 'bin\arm64'))
+            foreach ($lib in @('lib\arm64\cudart.lib', 'lib\arm64\cublas.lib', 'lib\arm64\cublasLt.lib', 'lib\arm64\cuda.lib')) {
+              if (-not (Test-Path -LiteralPath (Join-Path $Root $lib) -PathType Leaf)) {
+                return $false
+              }
+            }
+          } else {
+            $dllDirs = @((Join-Path $Root 'bin\x64'), (Join-Path $Root 'bin'))
+          }
           foreach ($dll in @('cudart64_13.dll', 'cublas64_13.dll', 'cublasLt64_13.dll')) {
             $found = $false
             foreach ($dir in $dllDirs) {
@@ -66,37 +78,54 @@ runs:
           return $true
         }
 
-        $cudaRoot = 'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.5'
+        $cudaRoot = if ($cudaArch -eq 'arm64') {
+          'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.5-arm64'
+        } else {
+          'C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.5'
+        }
+
         $existingCandidate = $null
-        if (-not [string]::IsNullOrWhiteSpace($env:CUDA_PATH_V13_5) -and (Test-Cuda135Install -Root $env:CUDA_PATH_V13_5)) {
+        if ($cudaArch -eq 'x64' -and -not [string]::IsNullOrWhiteSpace($env:CUDA_PATH_V13_5) -and (Test-Cuda135Install -Root $env:CUDA_PATH_V13_5 -Arch $cudaArch)) {
           $existingCandidate = $env:CUDA_PATH_V13_5
-        } elseif (Test-Cuda135Install -Root $cudaRoot) {
+        } elseif (Test-Cuda135Install -Root $cudaRoot -Arch $cudaArch) {
           $existingCandidate = $cudaRoot
         }
 
         if ($null -ne $existingCandidate) {
           $cudaRoot = $existingCandidate
-          Write-Host "Reusing existing CUDA 13.5 installation at: $cudaRoot"
+          Write-Host "Reusing existing CUDA 13.5 ($cudaArch) installation at: $cudaRoot"
         } else {
           New-Item -ItemType Directory -Force -Path $cudaRoot | Out-Null
 
           # Exact NVIDIA redistrib archive URLs mirroring JetBrains-Hardware/llama.cpp
-          $urls = @(
-            'https://developer.download.nvidia.com/compute/cuda/redist/cuda_crt/windows-x86_64/cuda_crt-windows-x86_64-13.5.37-archive.zip'
-            'https://developer.download.nvidia.com/compute/cuda/redist/cuda_cudart/windows-x86_64/cuda_cudart-windows-x86_64-13.5.37-archive.zip'
-            'https://developer.download.nvidia.com/compute/cuda/redist/cuda_nvcc/windows-x86_64/cuda_nvcc-windows-x86_64-13.5.37-archive.zip'
-            'https://developer.download.nvidia.com/compute/cuda/redist/cuda_nvrtc/windows-x86_64/cuda_nvrtc-windows-x86_64-13.5.37-archive.zip'
-            'https://developer.download.nvidia.com/compute/cuda/redist/libcublas/windows-x86_64/libcublas-windows-x86_64-13.10.0.20-archive.zip'
-            'https://developer.download.nvidia.com/compute/cuda/redist/libnvvm/windows-x86_64/libnvvm-windows-x86_64-13.5.37-archive.zip'
-            'https://developer.download.nvidia.com/compute/cuda/redist/cuda_nvtx/windows-x86_64/cuda_nvtx-windows-x86_64-13.5.25-archive.zip'
-            'https://developer.download.nvidia.com/compute/cuda/redist/cuda_profiler_api/windows-x86_64/cuda_profiler_api-windows-x86_64-13.5.25-archive.zip'
-            'https://developer.download.nvidia.com/compute/cuda/redist/visual_studio_integration/windows-x86_64/visual_studio_integration-windows-x86_64-13.5.25-archive.zip'
-            'https://developer.download.nvidia.com/compute/cuda/redist/cccl/windows-x86_64/cccl-windows-x86_64-13.3.5.0.6-archive.zip'
-            'https://developer.download.nvidia.com/compute/cuda/redist/cuda_nvml_dev/windows-x86_64/cuda_nvml_dev-windows-x86_64-13.5.37-archive.zip'
-          )
+          if ($cudaArch -eq 'arm64') {
+            $urls = @(
+              'https://developer.download.nvidia.com/compute/cuda/redist/cccl/windows-x86_64/cccl-windows-x86_64-13.3.5.0.6-archive.zip'
+              'https://developer.download.nvidia.com/compute/cuda/redist/cuda_crt/windows-x86_64/cuda_crt-windows-x86_64-13.5.37-archive.zip'
+              'https://developer.download.nvidia.com/compute/cuda/redist/cuda_nvcc/windows-x86_64/cuda_nvcc-windows-x86_64-13.5.37-archive.zip'
+              'https://developer.download.nvidia.com/compute/cuda/redist/libnvvm/windows-x86_64/libnvvm-windows-x86_64-13.5.37-archive.zip'
+              'https://developer.download.nvidia.com/compute/cuda/redist/cuda_cudart/windows-arm64/cuda_cudart-windows-arm64-13.5.37-archive.zip'
+              'https://developer.download.nvidia.com/compute/cuda/redist/libcublas/windows-arm64/libcublas-windows-arm64-13.10.0.20-archive.zip'
+              'https://developer.download.nvidia.com/compute/cuda/redist/cuda_nvml_dev/windows-arm64/cuda_nvml_dev-windows-arm64-13.5.37-archive.zip'
+            )
+          } else {
+            $urls = @(
+              'https://developer.download.nvidia.com/compute/cuda/redist/cuda_crt/windows-x86_64/cuda_crt-windows-x86_64-13.5.37-archive.zip'
+              'https://developer.download.nvidia.com/compute/cuda/redist/cuda_cudart/windows-x86_64/cuda_cudart-windows-x86_64-13.5.37-archive.zip'
+              'https://developer.download.nvidia.com/compute/cuda/redist/cuda_nvcc/windows-x86_64/cuda_nvcc-windows-x86_64-13.5.37-archive.zip'
+              'https://developer.download.nvidia.com/compute/cuda/redist/cuda_nvrtc/windows-x86_64/cuda_nvrtc-windows-x86_64-13.5.37-archive.zip'
+              'https://developer.download.nvidia.com/compute/cuda/redist/libcublas/windows-x86_64/libcublas-windows-x86_64-13.10.0.20-archive.zip'
+              'https://developer.download.nvidia.com/compute/cuda/redist/libnvvm/windows-x86_64/libnvvm-windows-x86_64-13.5.37-archive.zip'
+              'https://developer.download.nvidia.com/compute/cuda/redist/cuda_nvtx/windows-x86_64/cuda_nvtx-windows-x86_64-13.5.25-archive.zip'
+              'https://developer.download.nvidia.com/compute/cuda/redist/cuda_profiler_api/windows-x86_64/cuda_profiler_api-windows-x86_64-13.5.25-archive.zip'
+              'https://developer.download.nvidia.com/compute/cuda/redist/visual_studio_integration/windows-x86_64/visual_studio_integration-windows-x86_64-13.5.25-archive.zip'
+              'https://developer.download.nvidia.com/compute/cuda/redist/cccl/windows-x86_64/cccl-windows-x86_64-13.3.5.0.6-archive.zip'
+              'https://developer.download.nvidia.com/compute/cuda/redist/cuda_nvml_dev/windows-x86_64/cuda_nvml_dev-windows-x86_64-13.5.37-archive.zip'
+            )
+          }
 
           $tempBase = if (-not [string]::IsNullOrWhiteSpace($env:RUNNER_TEMP)) { $env:RUNNER_TEMP } else { [System.IO.Path]::GetTempPath() }
-          $workDir = Join-Path $tempBase ("cuda-13.5-setup-" + [System.Guid]::NewGuid().ToString('N'))
+          $workDir = Join-Path $tempBase ("cuda-13.5-$cudaArch-setup-" + [System.Guid]::NewGuid().ToString('N'))
           $downloadDir = Join-Path $workDir 'downloads'
           $extractRoot = Join-Path $workDir 'extract'
           New-Item -ItemType Directory -Force -Path $downloadDir, $extractRoot | Out-Null
@@ -158,8 +187,8 @@ runs:
             Remove-Item -LiteralPath $workDir -Recurse -Force -ErrorAction SilentlyContinue
           }
 
-          if (-not (Test-Cuda135Install -Root $cudaRoot)) {
-            throw "CUDA 13.5 installation verification failed under '$cudaRoot'."
+          if (-not (Test-Cuda135Install -Root $cudaRoot -Arch $cudaArch)) {
+            throw "CUDA 13.5 ($cudaArch) installation verification failed under '$cudaRoot'."
           }
         }
 
@@ -173,7 +202,8 @@ runs:
         [System.IO.File]::AppendAllText($env:GITHUB_ENV, "CUDA_PATH=$cudaRoot`n", $utf8NoBom)
         [System.IO.File]::AppendAllText($env:GITHUB_ENV, "CUDA_PATH_V13_5=$cudaRoot`n", $utf8NoBom)
 
-        foreach ($binSub in @('bin', 'bin\x64')) {
+        $binSubdirs = if ($cudaArch -eq 'arm64') { @('bin', 'bin\arm64') } else { @('bin', 'bin\x64') }
+        foreach ($binSub in $binSubdirs) {
           $binPath = Join-Path $cudaRoot $binSub
           if (Test-Path -LiteralPath $binPath -PathType Container) {
             [System.IO.File]::AppendAllText($env:GITHUB_PATH, "$binPath`n", $utf8NoBom)
