@@ -56,19 +56,19 @@ Default `--kv auto` remains all-VRAM FP8 (stock behavior). Pass `--kv kvq` (or `
 
 ---
 
-### 1.2 Qwen4-35B-A3B (`UD-Q4_K_XL`, `q4_lite`, CUDA)
+### 1.2 Qwen4-35B-A3B (`UD-Q3_K_XL` / `UD-Q4_K_XL`, `q4_lite`, CUDA)
 
 To prepare a self-contained Qwen4-35B-A3B bundle (or `.zip`) from Hugging Face ahead of time, see [QWEN4_PREPARE_BUNDLE.md](QWEN4_PREPARE_BUNDLE.md).
 
 Default `--kv-resident 0` keeps full KV in VRAM (early prefetch stays inactive with zero overhead). Passing `--kv-resident N` enables streamed KV with early speculative KV prefetch active by default (`--kv-early-pf on|off` toggles it explicitly).
 
-- **16 GB / 12 GB GPU (recommended low-RAM recipe -- rolling 1 GiB shadow pool + `--ple-io direct` + `--adapt-every 1 --adapt-decay 0.85 --adapt-nowait on` + `hc8` PDL + dense slab + `incoai/Qwen4-35B-A3B-DFlash2` `q4_0-selq4` + `--draft-vocab en` + `1,024` dynamic context rows; `UD-Q3_K_XL`: `9.40 GiB` RAM / `414-435 t/s` on 16 GB, `13.39 GiB` RAM / `304.7 t/s` on 12 GB):**
+- **16 GB / 12 GB GPU (recommended low-RAM recipe -- rolling 1 GiB shadow pool + `--ple-io direct` + `--adapt-every 1 --adapt-decay 0.85 --adapt-nowait on` + Tier-1 VRAM recovery + P0-P3 CUDA decode kernels + `incoai/Qwen4-35B-A3B-DFlash2` `q4_0-selq4` + `--draft-vocab en`; `UD-Q3_K_XL`: `7,362` GPU experts / `14.45 GiB` VRAM / `9.17 GiB` RAM / `7.31-7.44 ms/win` (`508.5 t/s` @ 0-ULP) on 16 GB with `--spec 8`, `4,637` GPU experts / `10.45 GiB` VRAM / `13.18 GiB` RAM / `8.73 ms/win` (`349.7 t/s`) on 12 GB with `--spec 6`):**
   ```bash
-  # One-time pack of incoai/Qwen4-35B-A3B-DFlash2 (Apache-2.0, long-context fine-tuned DFlash2, 222.7 MB / 292 MiB VRAM with en vocab):
+  # One-time pack of incoai/Qwen4-35B-A3B-DFlash2 (Apache-2.0, long-context fine-tuned DFlash2, 222.7 MB):
   python terminal/tools/dflash2_pack.py incoai-dflash2/model.safetensors incoai-dflash2/config.json \
     qwen4-35b-a3b-dflash2-incoai.q4_0-selq4.pack --q4_0 --q4_0-selector
 
-  # Direct strata (q4_lite):
+  # Direct strata (q4_lite; use --spec 8 on 16 GB, --spec 6 on 12 GB):
   strata --serve --pack <pack> --native trunk40.gguf --native-dense-gguf trunk40.gguf \
     --ple-gguf <ple.gguf> --expert-profile expert-profile-40x256.bin \
     --expert-cache auto --prefill 4096 --kv int8 --max-context 311296 \
@@ -77,10 +77,10 @@ Default `--kv-resident 0` keeps full KV in VRAM (early prefetch stays inactive w
     --resident-experts --exchange-rotate on --resident-shadow-mb 1024 --shadow-bg-d2h 32 \
     --adapt-every 1 --adapt-decay 0.85 --adapt-nowait on --ple-io direct \
     --draft dflash2 --draft-model qwen4-35b-a3b-dflash2-incoai.q4_0-selq4.pack \
-    --draft-tap block-input --draft-fallback none --spec 6 --draft-conf 0.35 \
+    --draft-tap block-input --draft-fallback none --spec 8 --draft-conf 0.35 \
     --mtp-draft-vocab terminal/data/draft_vocab_en.bin
 
-  # Via tools/junie/strata_server.py:
+  # Via tools/junie/strata_server.py (add --spec 8 on 16 GB or --spec 6 on 12 GB):
   python tools/junie/strata_server.py --model <qwen4-bundle-dir> \
     --kv-cache int8 --ctx-size 311296 \
     --kv-resident 16384 --kv-early-pf on --kv-early-lead 1 --kv-early-max-miss 512 \
@@ -89,12 +89,23 @@ Default `--kv-resident 0` keeps full KV in VRAM (early prefetch stays inactive w
     --adapt-every 1 --adapt-decay 0.85 --adapt-nowait on --ple-io direct \
     --draft-model qwen4-35b-a3b-dflash2-incoai.q4_0-selq4.pack --draft-vocab en
   # Notes:
-  # - Built-in by default on CUDA: repacked hc8 hyper-connection PDL (-0.25 to -0.37 ms/step, STRATA_HC8_NV=0 disables)
-  #   and single-slab NativeDense VRAM allocation (+~570 MiB VRAM / +340 GPU experts on WDDM, STRATA_DENSE_SLAB=0 disables).
-  # - --draft-vocab en (40k English+code) + built-in 1,024 dynamic prompt-context rows (STRATA_DF2_CTX_ROWS=1024 default)
-  #   saves 105 MiB VRAM (+~110 GPU experts) while capturing active repo/conversation symbols (+4.3-4.5% acc/prop).
-  # - Keep q4_0-selq4 (222.7 MB) on 12/16 GB: Q8_0+BF16 (539 MB) raises acc/prop to 63-64% but costs ~205 GPU experts,
-  #   which is slower on 12 GB (288.6 vs 304.7 t/s) and trails q4_0-selq4 --spec 8 on 16 GB (423.1 vs 435.1 t/s).
+  # - Built-in default-on CUDA VRAM recovery (~+445 GPU experts / ~670 MiB on UD-Q3_K_XL):
+  #   * single-slab NativeDense VRAM allocation (STRATA_DENSE_SLAB=0 disables),
+  #   * indexed DFlash2 draft head sharing the target LM head (STRATA_DF2_INDEXED_HEAD=0 disables),
+  #   * host-mapped full selector codebooks with 41.5k pruned listed rows cached in VRAM (12.4 MiB VRAM;
+  #     STRATA_DF2_CB_PRUNED_VRAM=0 disables VRAM cache, STRATA_DF2_CB_HOST=0 keeps full 68.2 MiB in VRAM),
+  #   * --draft-vocab en (40k English+code) + 1,024 dynamic prompt-context rows (STRATA_DF2_CTX_ROWS=1024).
+  # - Built-in default-on CUDA decode/verify speed stack (sm_90+/sm_120, ~-0.82 ms/win on 16 GB):
+  #   * P0: pruned 41.5k DFlash2 selector codebook VRAM cache (-0.11 ms/win, 0-ULP),
+  #   * P1: q4_lite 16-lane sub-warp MoE (#7993), STRATA_IQ3_SH9 (-0.23 ms/win), STRATA_GDN_PIPE_T8,
+  #     STRATA_KV_STREAM_FAST, STRATA_DF2_SM120_GEMM (-0.04 ms/win), Free-Half QSA prefill (#9160),
+  #     0-ULP router parity (#9187), state-only GDN commit (#9204) -- all strictly 0-ULP,
+  #   * P2: verify-graph PDL (STRATA_VERIFY_PDL=1 default, auto-fallback on capture error, 0-ULP),
+  #   * P3: persistent GDN mid_chain + fused dec_gdn_rec + INT8 TC dense_tc (STRATA_GDN_MID_CHAIN=1,
+  #     STRATA_DENSE_TC=1, STRATA_GDN_FUSED_REC=1; -0.20 to -0.42 ms/win, 0 spills, KL 0.00035 at T=8).
+  #     For strict 0-ULP bit-exactness vs stock GDN/MMVQ, set:
+  #     STRATA_GDN_MID_CHAIN=0 STRATA_DENSE_TC=0 STRATA_GDN_FUSED_REC=0
+  # - Keep q4_0-selq4 (222.7 MB) on 12/16 GB: Q8_0+BF16 (539 MB) costs ~205 GPU experts and is slower on 12/16 GB.
   # - --adapt-every 1 --adapt-decay 0.85 --adapt-nowait on eliminates blocking sync-D2H and adapt_wait stalls.
   ```
 
@@ -129,6 +140,26 @@ CLI flags override their matching environment variables. `strata_server.py` vali
 | `--shadow-bg-d2h N` | `STRATA_SHADOW_BG_D2H` | `32` | Max quiet-PCIe async D2H pre-shadows batched per adaptive round on non-blocking `shadow_stream` (`0` = off) | Single O(N) pass per round, GPU-ordered after `adapt_stream`, zero CPU sync |
 | `--ple-io direct\|mmap\|ram` | `STRATA_PLE_AUTO_RAM` | omitted *(auto: `ram` if free RAM suffices, else `direct`)* | Per-Layer Embedding table (`10.7 GiB`): `direct` = unbuffered NVMe + 95 MB row cache, `mmap` = OS page cache, `ram` = lock `10.7 GiB` in RAM | `--ple-io direct` works on **all VRAM tiers (12/16/32 GB)** and cuts `10.7 GiB` RAM at `< 1.2%` decode overhead on NVMe |
 | `--vram-reserve-mib N` | *(CLI only)* | `512` | VRAM kept free after expert cache allocation | Also useful to emulate 16 GB (`16735`) / 12 GB (`20831`) on a 32 GB card |
+
+**Qwen4 CUDA decode / VRAM kernel switches (default ON unless noted):**
+
+| Env Var | Default | Parity | Effect / Notes |
+|---|---|---|---|
+| `STRATA_HC8_NV` | `1` (`sm_90+`) | 0-ULP | Repacked int8+fp16 hyper-connection read with PDL (`-0.25 to -0.37 ms/win`) |
+| `STRATA_DENSE_SLAB` | `1` (CUDA) | 0-ULP | Pack dense + `hc_q8` weights into one contiguous VRAM slab (`+~570 MiB` on WDDM) |
+| `STRATA_DF2_INDEXED_HEAD` | `1` (CUDA) | 0-ULP | Zero-copy indexed DFlash2 draft head over target LM head (`0 MiB` draft head VRAM) |
+| `STRATA_DF2_CB_HOST` | `1` (CUDA) | 0-ULP | Host-mapped full 248k DFlash2 selector codebooks (`68.2 MiB` pinned RAM, `0 MiB` VRAM) |
+| `STRATA_DF2_CB_PRUNED_VRAM` | `1` (CUDA) | 0-ULP | Cache only the `41.5k` pruned listed-token codebook rows in VRAM (`12.4 MiB`, `-0.11 ms/win` draft) |
+| `STRATA_IQ3_SH9` | `1` (CUDA) | 0-ULP | Fused `q4_lite` shared expert + MoE path (`-0.23 ms/win`, `-6 MiB` VRAM) |
+| `STRATA_GDN_PIPE_T8` | `1` (CUDA) | 0-ULP | Zero-spill GDN recurrence pipeline for `T <= 8` (`-0.03 ms/win`) |
+| `STRATA_KV_STREAM_FAST` | `1` (CUDA) | 0-ULP | Fast streamed KV resolve/prefetch kernels (`-0.03 ms/win`) |
+| `STRATA_DF2_SM120_GEMM` | `1` (`sm_120`) | 0-ULP | Tuned Blackwell DFlash2 Q4_0 GEMM (`-0.04 ms/win` draft) |
+| `STRATA_VERIFY_PDL` | `1` (`sm_90+`) | 0-ULP | Verify-graph Programmatic Dependent Launch (`821-1,100` PDL edges, auto-fallback, `-0.09 ms/win`) |
+| `STRATA_GDN_MID_CHAIN` | `1` (`sm_90+`) | KL `0.00035` | Persistent 1-launch cooperative GDN middle (`qkv+z + conv + ab + rec + norm + q8_1 + out_proj`, `0` spills, `+4 MiB` scratch, `-0.20 to -0.42 ms/win`) |
+| `STRATA_DENSE_TC` | `1` (`sm_90+`) | KL `0.00035` | Persistent `cp.async` + PDL INT8 Tensor Core `dense_tc` / `dense_tc_pair` (`Q8_0` + K-quants + IQ3_S/IQ4_XS) |
+| `STRATA_GDN_FUSED_REC` | `1` (`sm_90+`) | KL `0.00035` | 1-launch cluster fused `dec_gdn_rec` (used on layers where early KV prefetch side stream is open) |
+| `STRATA_SELECT_LONG` | `0` (opt-in) | 0-ULP | Multi-CTA QSA top-k + `block_scores_dx` (`#8516+#8527`, compiled on all CUDA builds; useful past `150k` ctx or on smaller GPUs) |
+| `STRATA_IQ512_DOWN` | `0` (opt-in) | 0-ULP | AVX-512 multi-token IQ down dispatch (`#9292`, `=1` `iq512x_rows`, `=2` `iq512_rows`) |
 
 **How Qwen4 early KV prefetch executes:**
 - Forks a lowest-priority side stream (`kv_pf_stream_`) inside the verify CUDA graph at layer `l_target - lead`.
@@ -217,9 +248,12 @@ Setup: `--kv int8 --max-context 311296 --prefill 4096 --mtp --spec 4`, 2 reps (r
 | **Strata `UD-Q3_K_XL`** (`BEFORE` 3 engine wins: shadow + `ae=1` + DFlash2 IncoAI) | **16 GB** | `7.4 s` | `10.06 GiB` | `10,186` | `8,192 tok` (`22.6 s`, cap) | `362.6 t/s` (`7.88 ms`, `2.86`) | `97.5%` | `6,467` GPU exp (`0` sync) |
 | **Strata `UD-Q3_K_XL` (ALL 3 WINS + static `en` vocab)** | **16 GB** | **`7.3 s`** | **`9.40 GiB`** | `10,417` | `4,539 tok` (`11.5 s`, stop) | `394.1 t/s` (**`7.07 ms`**, `2.78`, `55.4%`) | **`98.3%`** | `6,917` GPU exp |
 | **+ `1,024` dynamic context rows (`--spec 6` / `--spec 8`)** | **16 GB** | **`7.6 s`** | **`9.40 GiB`** | `10,334` | `3,177` / `8,192 tok` | **`414.1` / `435.1 t/s`** (`7.29`/`7.67 ms`, **`3.02`/`3.34`**) | **`98.1%`** | **`6,917` GPU exp** |
+| **+ Tier-1 lossless VRAM recovery (`b69c9fa62`, `--spec 8`)** | **16 GB** | **`6.5 s`** | **`9.12 GiB`** | `10,478` | `8,192 tok` (`17.0 s`, cap) | **`483.3 t/s`** (`8.13 ms`, `3.93`, `draft 0.84`) | **`98.2%`** | **`7,362` GPU exp** (`14,780 MiB`) |
+| **+ P0+P1+P2 (`3b501361f`, strict 0-ULP, `--spec 8`)** | **16 GB** | **`6.5 s`** | **`9.16 GiB`** | `10,580` | `8,192 tok` (`16.1 s`, cap) | **`508.5 t/s`** (**`7.44 ms`**, `3.78`, **`draft 0.64`**) | **`98.8%`** | **`7,362` GPU exp** (`14,794 MiB`) |
+| **+ P3 GDN `mid_chain` + `dense_tc` (`d5727ed53`, `--spec 8`)** | **16 GB** | **`6.5 s`** | **`9.17 GiB`** | `10,579` | `5,339 tok` (`12.0 s`, stop)* | `445.2 t/s`* (**`7.31 ms`**, `GPU-reach 5.12`, `draft 0.66`) | **`98.7%`** | **`7,362` GPU exp** (`14,796 MiB`) |
 | *Same with `Q8_0+BF16` DFlash2 (`539 MB`, `--spec 6`)* | *16 GB* | *`7.4 s`* | *`9.70 GiB`* | *`10,420`* | *`8,192 tok` (`19.4 s`)* | *`423.1 t/s` (`7.60 ms`, `3.22`, `62.9%`)* | *`97.6%`* | *`-205` GPU exp* |
 | **Strata `UD-Q4_K_XL` (ALL 3 WINS + `1,024` ctx rows)** | **16 GB** | **`8.5 s`** | **`14.94 GiB`** | `11,815` | `6,782 tok` (`21.4 s`, stop) | **`317.3 t/s`** (`8.22 ms`, `2.61`) | **`95.7%`** | **`5,220` (`+341`) GPU exp** |
-| *Reference: Basalt v0.7.2 NVFP4 (`15,352 MiB` VRAM, `dmtp`, `6,490` GPU exp)* | *16 GB* | *`10.5 s`* | *`21.16 GiB`* | *`14,201`* | *`8,192 tok` (`16.5 s`)* | *`496.6 t/s` (`7.14 ms`, `3.54`)* | *`97.8%`* | *n/a* |
+| *Reference: Basalt v0.7.2 NVFP4 (`15,352 MiB` VRAM, `dflash2`, `6,490` GPU exp)* | *16 GB* | *`10.5 s`* | *`21.16 GiB`* | *`14,201`* | *`8,192 tok` (`16.5 s`)* | *`496.6 t/s` (`7.14-7.28 ms`, `3.54`, `draft 0.97`)* | *`97.8%`* | *n/a* |
 | Default (`arena_src`, `--ple-io ram`, MTP) | 12 GB | `13.5 s` | `35.58 GiB` | `10,311` | `7,503 tok` (`43.7 s`, stop) | **`171.7 t/s`** (`14.40 ms`, `2.47`) | `83.7%` | n/a |
 | **Shadow Pool** (`--resident-experts --exchange-rotate on --resident-shadow-mb 1024`, MTP) | **12 GB** | `14.1 s` | **`30.56 GiB` (`-5.0 GiB`)** | `10,294` | `8,192 tok` (`48.8 s`, cap) | **`167.8 t/s`** (`15.45 ms`, `2.59`, `97.7%`) | `82.4%` | `72,348 / 96` (`99.87%`!) |
 | **Shadow Pool + `--ple-io direct` (MTP)** | **12 GB** | **`9.0 s`** | **`19.92 GiB` (`-15.7 GiB`!)** | `9,697` | `8,192 tok` (`48.8 s`, cap) | **`167.7 t/s`** (`16.40 ms`, `2.75`, `97.7%`) | `81.2%` | `72,059 / 123` (`99.83%`!) |
@@ -228,8 +262,14 @@ Setup: `--kv int8 --max-context 311296 --prefill 4096 --mtp --spec 4`, 2 reps (r
 | **Strata `UD-Q3_K_XL`** (`BEFORE` 3 engine wins: shadow + `ae=1` + DFlash2 IncoAI) | **12 GB** | `7.5 s` | `14.06 GiB` | `9,721` | `5,286 tok` (`21.0 s`, stop) | `252.2 t/s` (`10.20 ms`, `2.57`) | `91.4%` | `3,742` GPU exp (`3` sync) |
 | **Strata `UD-Q3_K_XL` (ALL 3 WINS + static `en` vocab)** | **12 GB** | **`7.3 s`** | **`13.40 GiB`** | `10,040` | `6,807 tok` (`24.3 s`, stop) | `280.5 t/s` (`9.57 ms`, `2.68`, `55.3%`) | `91.9%` | `4,192` GPU exp |
 | **+ `1,024` dynamic context rows (`--spec 6`)** | **12 GB** | **`7.4 s`** | **`13.39 GiB`** | `10,027` | `4,431 tok` (`14.5 s`, stop) | **`304.7 t/s`** (**`9.43 ms`**, **`2.87`**, **`59.6%`**) | **`92.2%`** | **`4,192` GPU exp** |
+| **+ Tier-1 lossless VRAM recovery (`b69c9fa62`, `--spec 6`)** | **12 GB** | **`6.4 s`** | **`13.11 GiB`** | `10,050` | `4,230 tok` (`13.0 s`, stop) | **`325.4 t/s`** (`8.94 ms`, `2.91`, `draft 0.88`) | **`93.7%`** | **`4,637` GPU exp** (`10,684 MiB`) |
+| **+ P0+P1+P2 (`3b501361f`, strict 0-ULP, `--spec 6`)** | **12 GB** | **`6.4 s`** | **`13.16 GiB`** | `10,170` | `8,042 tok` (`25.3 s`, stop) | `318.5 t/s` (`9.04 ms`, `2.88`, `draft 0.77`) | `93.4%` | **`4,637` GPU exp** (`10,698 MiB`) |
+| **+ P3 GDN `mid_chain` + `dense_tc` (`d5727ed53`, `--spec 6`)** | **12 GB** | **`6.4 s`** | **`13.18 GiB`** | `10,172` | `8,192 tok` (`23.4 s`, cap) | **`349.7 t/s`** (**`8.73 ms`**, `3.05`, **`GPU-reach 4.41`**) | **`94.2%`** | **`4,637` GPU exp** (`10,700 MiB`) |
+| *Reference: Basalt v0.7.2 NVFP4 (`11,256 MiB` VRAM, `--spec 8`, `4,063` GPU exp)* | *12 GB* | *`10.5 s`* | *`21.99 GiB`* | *`13,800`* | *`7,062 tok` (`22.2 s`)* | *`317.7 t/s` (`9.21 ms`, `2.93`)* | *`91.4%`* | *n/a* |
 | *Same with `Q8_0+BF16` DFlash2 (`539 MB`, `--spec 6`)* | *12 GB* | *`7.4 s`* | *`13.69 GiB`* | *`9,991`* | *`4,119 tok` (`14.3 s`)* | *`288.6 t/s` (`11.11 ms`, `3.21`, `64.2%`)* | *`89.7%`* | *`-205` GPU exp* |
 | **Strata `UD-Q4_K_XL` (ALL 3 WINS + static `en` vocab)** | **12 GB** | **`8.4 s`** | **`18.94 GiB`** | `10,407` | `8,066 tok` (`39.5 s`, stop) | **`204.0 t/s`** (`12.29 ms`, `2.51`) | `87.3%` | **`3,163` (`+339`) GPU exp** |
+
+*\*P0+P1+P2 (`3b501361f`) is strictly 0-ULP bit-identical (`100/100` on `ref_32k`, `512/512` on `ref_76k` T1). P3 (`d5727ed53`) adds `mid_chain`/`dense_tc`/`dec_gdn_rec` (teacher-forced KL `N=100, V=248,320`: `T=8` `100/100` top-1, mean KL `0.000348`; `T=1` `99/100` top-1, mean KL `0.000647`; vs `llama.cpp` exact f16 teacher `T=1` mean KL `0.008541` vs `0.009804` stock); on 16 GB T5 its 1-ULP tie hit natural EOS at `5,339` tok (`AL=3.25`, `7.31 ms/win`, `-0.20 ms` `GPU-reach wait` vs `3b501361f`), while on 12 GB T5 it ran the full `8,192` tok at `8.73 ms/win` (`349.7 t/s`, `+10.1%` faster than Basalt v0.7.2). On 32 GB T1 (`46,919`), `d5727ed53` runs `5.68 ms/win` (`draft 0.61 ms`, warm-up `T=1..8: 4..6 ms`) vs `6.18 ms/win` on `b69c9fa62` and `5.91 ms/win` on Basalt v0.7.2.*
 
 *On 12 GB over 8,192 continuous tokens (48.8 s decode), the 1 GiB rolling shadow pool eliminates `99.83-99.87%` of blocking sync-D2H swaps (`72k` zero-D2H vs `~100` sync-D2H), delivering `97.7%` of full-RAM TG while cutting `15.7 GiB` RAM with `--ple-io direct`. On 16 GB, `Shadow Pool + --ple-io direct` cuts `19.7 GiB` RAM (`35.6 -> 15.9 GiB`) at `95.9%` of full-RAM TG (`246.9` vs `257.4 t/s`).*
 
