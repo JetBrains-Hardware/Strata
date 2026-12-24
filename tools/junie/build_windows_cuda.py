@@ -3,9 +3,9 @@
 
 Supports both Inkling-2-Mini GGUF (`strata-inkling.exe`) and Qwen4-35B-A3B GGUF
 (`strata.exe` built with `-DSTRATA_GEOMETRY=q4_lite` + optional `strata-vision.exe`),
-packaged alongside the standalone `server/` wrapper (`strata_server.py`, `serve/`,
-`strata_control/`, and required `tools/` helpers) and a pinned self-contained
-CPython 3.12 runtime with hash-locked server wheels in `python/`.
+packaged alongside the standalone `server/` wrapper (`strata_server.py`, `serve/` including the
+`serve/web/` UI assets, `strata_control/`, `strata_cli/`, and required `tools/` helpers) and a
+pinned self-contained CPython 3.12 runtime with hash-locked server wheels in `python/`.
 
 Outputs in `--out` (default `<repo>/dist`):
   - `strata-<build>-bin-win-cuda-<cuda>-<arch>.zip` (+ `.sha256`)
@@ -146,7 +146,11 @@ SERVER_TOOLS_FILES: tuple[str, ...] = (
     "strata_tokenizer.py",
 )
 
-SERVER_EXCLUDED_DIRS: frozenset[str] = frozenset({"__pycache__", "fixtures", "web"})
+# NOTE: `web` must NOT be excluded here. serve/server.py serves the chat UI (`/`) and the
+# API-monitor page from `serve/web/` (index.html, monitor.html, app.js, locales, fonts,
+# vendored KaTeX) on every request; excluding it made packaged runtimes raise
+# FileNotFoundError on `/` (every junie build so far, e.g. release junie-0385cd90c).
+SERVER_EXCLUDED_DIRS: frozenset[str] = frozenset({"__pycache__", "fixtures"})
 SERVER_EXCLUDED_GLOBS: tuple[str, ...] = ("test_*.py", "test_*.js", "*.pyc", "*.pyo", "*.bak", ".DS_Store")
 
 # Redistributable Visual C++ / OpenMP runtime DLL patterns allowed in the Strata runtime ZIP.
@@ -1668,7 +1672,7 @@ def stage_launcher_script(repo: Path, strata_stage: Path, filename: str) -> str:
 
 
 def stage_server_tree(repo: Path, server_stage: Path) -> list[str]:
-    """Stage `server/` (`strata_server.py`, prepare/package scripts, `serve/`, `strata_control/`, and curated `tools/`)."""
+    """Stage `server/` (`strata_server.py`, prepare/package scripts, `serve/`, `strata_control/`, `strata_cli/`, and curated `tools/`)."""
     server_stage.mkdir(parents=True, exist_ok=True)
     staged: list[str] = []
 
@@ -1679,7 +1683,13 @@ def stage_server_tree(repo: Path, server_stage: Path) -> list[str]:
         shutil.copy2(script_src, server_stage / script_name)
         staged.append(script_name)
 
-    for subdir in ("serve", "strata_control"):
+    # `strata_cli` is a runtime dependency of the staged server, not just of the terminal app:
+    # serve/server.py's /v1/telemetry handler does `from strata_cli.client import normalize_legacy`
+    # (the endpoint `strata monitor` probes first), and strata_control/ lazily imports
+    # strata_cli.{bench,cli,client,launch.*}. Omitting it made the handler raise
+    # ModuleNotFoundError per request, dropping the connection (RemoteDisconnected) and
+    # breaking `strata monitor` against every packaged runtime.
+    for subdir in ("serve", "strata_control", "strata_cli"):
         src = repo / "terminal" / subdir
         dst = server_stage / subdir
         rels = _copy_filtered_tree(src, dst)
@@ -1826,10 +1836,12 @@ def run_smoke_test(
             "sys.path.insert(0, str(srv / 'tools'))\n"
             "sys.path.insert(0, str(srv))\n"
             "import ssl, sqlite3, ctypes, multiprocessing\n"
-            "import jinja2, numpy, regex, PIL, psutil, zstandard, strata_tokenizer, serve.server\n"
+            "import jinja2, numpy, regex, PIL, psutil, zstandard, strata_tokenizer, serve.server, strata_cli.client\n"
             "import prepare_qwen4_gguf, package_qwen4_hf, package_dflash2_hf\n"
             "import qwen4_split_gguf, iq_pack, dflash2_pack\n"
             "assert (srv / 'tools' / 'qwen4_neutral_profile.py').is_file()\n"
+            "assert (srv / 'serve' / 'web' / 'index.html').is_file()\n"
+            "assert (srv / 'strata_cli' / 'client.py').is_file()\n"
             "from PIL import Image\n"
             "print('bundled imports ok:', "
             "f'jinja2={jinja2.__version__}', "

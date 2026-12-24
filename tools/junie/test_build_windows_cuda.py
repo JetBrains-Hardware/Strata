@@ -368,13 +368,18 @@ class TestServerStagingAndImports(unittest.TestCase):
             self.assertIn("tools/ling32_tokenizer.py", files)
             self.assertIn("data/draft_vocab_en.bin", files)
             self.assertIn("data/draft_vocab.bin", files)
+            # The chat/monitor UI and the telemetry client are part of the runtime: the server
+            # serves serve/web/* per request and /v1/telemetry imports strata_cli.client.
+            self.assertIn("serve/web/index.html", files)
+            self.assertIn("serve/web/monitor.html", files)
+            self.assertIn("strata_cli/__init__.py", files)
+            self.assertIn("strata_cli/client.py", files)
 
             # Verify excluded files/dirs are completely absent
             all_paths = list(staged_server.rglob("*"))
             for p in all_paths:
                 rel = p.relative_to(staged_server).as_posix()
                 self.assertNotIn("__pycache__", p.parts, f"__pycache__ leaked: {rel}")
-                self.assertNotIn("web", p.parts, f"serve/web leaked: {rel}")
                 self.assertNotIn("fixtures", p.parts, f"fixtures leaked: {rel}")
                 if p.is_file():
                     self.assertFalse(p.name.startswith("test_"), f"test file leaked: {rel}")
@@ -431,11 +436,13 @@ class TestServerStagingAndImports(unittest.TestCase):
                 "    for _fn in ('array', 'asarray', 'frombuffer', 'zeros', 'ones', 'arange'):\n"
                 "        setattr(np_mod, _fn, lambda *a, **kw: _StubArr())\n"
                 "    sys.modules['numpy'] = np_mod\n"
-                "import strata_server, prepare_qwen4_gguf, package_qwen4_hf, package_dflash2_hf, serve.server, strata_tokenizer, gguf_reader, inkling_tokenizer, hy4_tokenizer, ling32_tokenizer, dflash2_pack, qwen4_split_gguf, iq_pack\n"
+                "import strata_server, prepare_qwen4_gguf, package_qwen4_hf, package_dflash2_hf, serve.server, strata_cli.client, strata_tokenizer, gguf_reader, inkling_tokenizer, hy4_tokenizer, ling32_tokenizer, dflash2_pack, qwen4_split_gguf, iq_pack\n"
                 "from tools.gguf_reader import GGUFFile\n"
                 "from tools import inkling_tokenizer as pkg_ink_tok\n"
-                "mods = [strata_server, prepare_qwen4_gguf, package_qwen4_hf, package_dflash2_hf, serve.server, strata_tokenizer, gguf_reader, inkling_tokenizer, hy4_tokenizer, ling32_tokenizer, dflash2_pack, qwen4_split_gguf, iq_pack, pkg_ink_tok]\n"
+                "mods = [strata_server, prepare_qwen4_gguf, package_qwen4_hf, package_dflash2_hf, serve.server, strata_cli.client, strata_tokenizer, gguf_reader, inkling_tokenizer, hy4_tokenizer, ling32_tokenizer, dflash2_pack, qwen4_split_gguf, iq_pack, pkg_ink_tok]\n"
                 "assert (srv / 'tools' / 'qwen4_neutral_profile.py').is_file()\n"
+                "assert (srv / 'serve' / 'web' / 'index.html').is_file()\n"
+                "assert (srv / 'strata_cli' / 'client.py').is_file()\n"
                 "for m in mods:\n"
                 "    p = pathlib.Path(m.__file__).resolve()\n"
                 "    assert p.is_relative_to(srv), f'{m.__name__} imported from {p}, expected under {srv}'\n"
@@ -1134,6 +1141,7 @@ class TestEndToEndMockedPackaging(unittest.TestCase):
             probe_src = smoke_calls[1]["cmd"][smoke_calls[1]["cmd"].index("-c") + 1]
             for mod in (
                 "serve.server",
+                "strata_cli.client",
                 "jinja2",
                 "numpy",
                 "regex",
@@ -1205,7 +1213,13 @@ class TestEndToEndMockedPackaging(unittest.TestCase):
                 self.assertIn("vcruntime140.dll", low_names)
                 self.assertIn("vcruntime140_1.dll", low_names)
                 self.assertFalse(any(bwc.is_cuda_dll(Path(n).name) for n in names))
-                self.assertFalse(any("__pycache__" in n or "/test_" in n or "/web/" in n for n in names))
+                self.assertFalse(any("__pycache__" in n or "/test_" in n for n in names))
+                # The runtime must carry the web UI and the telemetry client (regression:
+                # SERVER_EXCLUDED_DIRS once dropped serve/web, strata_cli was never staged).
+                self.assertIn("server/serve/web/index.html", names)
+                self.assertIn("server/serve/web/monitor.html", names)
+                self.assertIn("server/strata_cli/__init__.py", names)
+                self.assertIn("server/strata_cli/client.py", names)
                 self.assertFalse(any(n.startswith(("python/Scripts/", "python/include/", "python/libs/", "python/tcl/")) for n in names))
                 self.assertFalse(any(n.endswith(".pdb") for n in names))
 
